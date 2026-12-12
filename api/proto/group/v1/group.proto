@@ -1,0 +1,165 @@
+syntax = "proto3";
+
+package im.group.v1;
+
+import "common/v1/types.proto";
+
+service GroupService {
+  rpc CreateGroup(CreateGroupRequest) returns (CreateGroupResponse);
+  rpc GetGroup(GetGroupRequest) returns (GetGroupResponse);
+  rpc InviteMembers(InviteMembersRequest) returns (InviteMembersResponse);
+  rpc KickMember(KickMemberRequest) returns (KickMemberResponse);
+  rpc LeaveGroup(LeaveGroupRequest) returns (LeaveGroupResponse);
+  rpc MuteMember(MuteMemberRequest) returns (MuteMemberResponse);
+  rpc SetMuteAll(SetMuteAllRequest) returns (SetMuteAllResponse);
+  rpc TransferOwner(TransferOwnerRequest) returns (TransferOwnerResponse);
+  rpc CheckCanSendGroup(CheckCanSendGroupRequest) returns (CheckCanSendGroupResponse);
+  rpc ListMemberIDs(ListMemberIDsRequest) returns (ListMemberIDsResponse);
+  rpc ListGroupMembers(ListGroupMembersRequest) returns (ListGroupMembersResponse);
+  rpc ListUserGroups(ListUserGroupsRequest) returns (ListUserGroupsResponse);
+  rpc GetMemberRole(GetMemberRoleRequest) returns (GetMemberRoleResponse);
+}
+
+message GroupInfo {
+  uint64                  group_id     = 1;
+  string                  name         = 2;
+  string                  avatar       = 3;
+  uint64                  owner_id     = 4;
+  uint32                  member_count = 5;
+  uint32                  max_members  = 6;
+  im.common.v1.FanoutMode fanout_mode  = 7;
+  bool                    mute_all     = 8;
+  string                  status       = 9;
+}
+
+message CreateGroupRequest {
+  uint64          owner_id   = 1;
+  string          name       = 2;
+  string          avatar     = 3;
+  repeated uint64 member_ids = 4;
+}
+
+message CreateGroupResponse {
+  GroupInfo group = 1;
+}
+
+message GetGroupRequest {
+  uint64 group_id = 1;
+}
+
+message GetGroupResponse {
+  GroupInfo group = 1;
+}
+
+message InviteMembersRequest {
+  uint64          group_id    = 1;
+  uint64          operator_id = 2;
+  repeated uint64 member_ids  = 3;
+}
+
+message InviteMembersResponse {
+  GroupInfo group = 1;
+}
+
+message KickMemberRequest {
+  uint64 group_id       = 1;
+  uint64 operator_id    = 2;
+  uint64 target_user_id = 3;
+}
+
+message KickMemberResponse {
+  bool ok = 1;
+}
+
+message LeaveGroupRequest {
+  uint64 group_id = 1;
+  uint64 user_id  = 2;
+}
+
+message LeaveGroupResponse {
+  bool ok = 1;
+}
+
+message MuteMemberRequest {
+  uint64 group_id        = 1;
+  uint64 operator_id     = 2;
+  uint64 target_user_id  = 3;
+  int64  muted_until_ms  = 4;
+}
+
+message MuteMemberResponse {
+  bool ok = 1;
+}
+
+message SetMuteAllRequest {
+  uint64 group_id    = 1;
+  uint64 operator_id = 2;
+  bool   mute_all    = 3;
+}
+
+message SetMuteAllResponse {
+  bool ok = 1;
+}
+
+message TransferOwnerRequest {
+  uint64 group_id     = 1;
+  uint64 owner_id     = 2;
+  uint64 new_owner_id = 3;
+}
+
+message TransferOwnerResponse {
+  bool ok = 1;
+}
+
+message CheckCanSendGroupRequest {
+  uint64 group_id  = 1;
+  uint64 sender_id = 2;
+}
+
+message CheckCanSendGroupResponse {
+  bool                    allowed     = 1;
+  string                  reason      = 2;
+  im.common.v1.FanoutMode fanout_mode = 3;
+}
+
+message ListMemberIDsRequest {
+  uint64 group_id = 1;
+}
+
+message ListMemberIDsResponse {
+  repeated uint64         member_ids  = 1;
+  im.common.v1.FanoutMode fanout_mode = 2;
+}
+
+message GroupMemberInfo {
+  uint64                 user_id        = 1;
+  im.common.v1.GroupRole role           = 2;
+  int64                  muted_until_ms = 3;
+  int64                  joined_at_ms   = 4;
+}
+
+message ListGroupMembersRequest {
+  uint64 group_id = 1;
+}
+
+message ListGroupMembersResponse {
+  repeated GroupMemberInfo members = 1;
+}
+
+message ListUserGroupsRequest {
+  uint64 user_id = 1;
+}
+
+message ListUserGroupsResponse {
+  repeated GroupInfo groups = 1;
+}
+
+message GetMemberRoleRequest {
+  uint64 group_id = 1;
+  uint64 user_id  = 2;
+}
+
+message GetMemberRoleResponse {
+  bool                   is_member = 1;
+  im.common.v1.GroupRole role      = 2;
+}

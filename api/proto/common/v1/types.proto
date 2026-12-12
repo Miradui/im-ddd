@@ -1,0 +1,103 @@
+syntax = "proto3";
+
+package im.common.v1;
+
+enum Platform {
+  PLATFORM_UNSPECIFIED = 0;
+  PLATFORM_WEB         = 1;
+  PLATFORM_IOS         = 2;
+  PLATFORM_ANDROID     = 3;
+  PLATFORM_DESKTOP     = 4;
+}
+
+enum ConversationType {
+  CONVERSATION_TYPE_UNSPECIFIED = 0;
+  CONVERSATION_TYPE_SINGLE      = 1; // c2c:<min_uid>_<max_uid>
+  CONVERSATION_TYPE_GROUP       = 2; // grp:<group_id>
+}
+
+enum FanoutMode {
+  FANOUT_MODE_UNSPECIFIED = 0;
+  FANOUT_MODE_WRITE       = 1; // 单聊 & 普通群 (<= 500)
+  FANOUT_MODE_READ        = 2; // 大群 (> 500)
+}
+
+enum MessageType {
+  MESSAGE_TYPE_UNSPECIFIED = 0;
+  MESSAGE_TYPE_TEXT        = 1;
+  MESSAGE_TYPE_IMAGE       = 2;
+  MESSAGE_TYPE_VOICE       = 3;
+  MESSAGE_TYPE_FILE        = 4;
+  MESSAGE_TYPE_SYSTEM      = 10;
+}
+
+enum MessageStatus {
+  MESSAGE_STATUS_UNSPECIFIED = 0;
+  MESSAGE_STATUS_NORMAL      = 1;
+  MESSAGE_STATUS_RECALLED    = 2;
+}
+
+enum GroupRole {
+  GROUP_ROLE_UNSPECIFIED = 0;
+  GROUP_ROLE_MEMBER      = 1;
+  GROUP_ROLE_ADMIN       = 2;
+  GROUP_ROLE_OWNER       = 3;
+}
+
+message MessagePayload {
+  oneof body {
+    TextBody   text   = 1;
+    ImageBody  image  = 2;
+    VoiceBody  voice  = 3;
+    FileBody   file   = 4;
+    SystemBody system = 5;
+  }
+  map<string, string> ext = 15;
+}
+
+message TextBody {
+  string          content            = 1;
+  repeated uint64 mentioned_user_ids = 2;
+  bool            mention_all        = 3;
+}
+
+message ImageBody {
+  string media_id   = 1;
+  uint32 width      = 2;
+  uint32 height     = 3;
+  string mime_type  = 4;
+  uint64 size_bytes = 5;
+}
+
+message VoiceBody {
+  string media_id     = 1;
+  uint32 duration_sec = 2;
+  uint64 size_bytes   = 3;
+}
+
+message FileBody {
+  string media_id   = 1;
+  string file_name  = 2;
+  string mime_type  = 3;
+  uint64 size_bytes = 4;
+}
+
+message SystemBody {
+  string event_code  = 1;
+  bytes  params_json = 2;
+}
+
+message MessageItem {
+  uint64           msg_id          = 1;
+  string           conversation_id = 2;
+  ConversationType conv_type       = 3;
+  uint64           seq             = 4;
+  uint64           sender_id       = 5;
+  string           client_msg_id   = 6;
+  MessageType      msg_type        = 7;
+  MessagePayload   payload         = 8;
+  MessageStatus    status          = 9;
+  uint64           recalled_by     = 10;
+  int64            recalled_at_ms  = 11;
+  int64            created_at_ms   = 12;
+}

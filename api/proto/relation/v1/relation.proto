@@ -1,0 +1,103 @@
+syntax = "proto3";
+
+package im.relation.v1;
+
+service RelationService {
+  rpc SendFriendRequest(SendFriendRequestRequest) returns (SendFriendRequestResponse);
+  rpc DecideFriendRequest(DecideFriendRequestRequest) returns (DecideFriendRequestResponse);
+  rpc ListFriendRequests(ListFriendRequestsRequest) returns (ListFriendRequestsResponse);
+  rpc ListFriends(ListFriendsRequest) returns (ListFriendsResponse);
+  rpc RemoveFriend(RemoveFriendRequest) returns (RemoveFriendResponse);
+  rpc BlockUser(BlockUserRequest) returns (BlockUserResponse);
+  rpc UnblockUser(UnblockUserRequest) returns (UnblockUserResponse);
+  rpc CheckCanSendSingle(CheckCanSendSingleRequest) returns (CheckCanSendSingleResponse);
+}
+
+message FriendRequestItem {
+  uint64 request_id   = 1;
+  uint64 from_user_id = 2;
+  uint64 to_user_id   = 3;
+  string message      = 4;
+  string status       = 5; // PENDING / ACCEPTED / REJECTED
+  int64  created_at   = 6;
+}
+
+message FriendItem {
+  uint64 user_id    = 1;
+  string remark     = 2;
+  bool   is_blocked = 3;
+  int64  updated_at = 4;
+}
+
+message SendFriendRequestRequest {
+  uint64 from_user_id = 1;
+  uint64 to_user_id   = 2;
+  string message      = 3;
+}
+
+message SendFriendRequestResponse {
+  FriendRequestItem request = 1;
+}
+
+message DecideFriendRequestRequest {
+  uint64 operator_id = 1;
+  uint64 request_id  = 2;
+  bool   accept      = 3;
+}
+
+message DecideFriendRequestResponse {
+  FriendRequestItem request = 1;
+}
+
+message ListFriendRequestsRequest {
+  uint64 user_id = 1;
+}
+
+message ListFriendRequestsResponse {
+  repeated FriendRequestItem requests = 1;
+}
+
+message ListFriendsRequest {
+  uint64 user_id = 1;
+}
+
+message ListFriendsResponse {
+  repeated FriendItem friends = 1;
+}
+
+message RemoveFriendRequest {
+  uint64 user_id = 1;
+  uint64 peer_id = 2;
+}
+
+message RemoveFriendResponse {
+  bool ok = 1;
+}
+
+message BlockUserRequest {
+  uint64 user_id = 1;
+  uint64 peer_id = 2;
+}
+
+message BlockUserResponse {
+  bool ok = 1;
+}
+
+message UnblockUserRequest {
+  uint64 user_id = 1;
+  uint64 peer_id = 2;
+}
+
+message UnblockUserResponse {
+  bool ok = 1;
+}
+
+message CheckCanSendSingleRequest {
+  uint64 sender_id    = 1;
+  uint64 recipient_id = 2;
+}
+
+message CheckCanSendSingleResponse {
+  bool   allowed = 1;
+  string reason  = 2;
+}

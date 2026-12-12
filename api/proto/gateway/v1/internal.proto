@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package im.gateway.v1;
+
+import "gateway/v1/frame.proto";
+
+service GatewayInternalService {
+  rpc BatchPush(BatchPushRequest) returns (BatchPushResponse);
+  rpc KickConnection(KickConnectionRequest) returns (KickConnectionResponse);
+}
+
+message PushTarget {
+  string conn_id = 1;
+  Frame  frame   = 2;
+}
+
+message BatchPushRequest {
+  repeated PushTarget targets = 1;
+}
+
+message BatchPushResponse {
+  uint32          delivered_count = 1;
+  repeated string failed_conn_ids = 2;
+}
+
+message KickConnectionRequest {
+  string conn_id   = 1;
+  string reason    = 2;
+  string by_device = 3;
+}
+
+message KickConnectionResponse {
+  bool kicked = 1;
+}

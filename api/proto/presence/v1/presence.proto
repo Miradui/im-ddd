@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package im.presence.v1;
+
+import "common/v1/types.proto";
+
+service PresenceService {
+  rpc RegisterSession(RegisterSessionRequest) returns (RegisterSessionResponse);
+  rpc UnregisterSession(UnregisterSessionRequest) returns (UnregisterSessionResponse);
+  rpc RefreshHeartbeat(RefreshHeartbeatRequest) returns (RefreshHeartbeatResponse);
+  rpc BatchQueryOnlineSessions(BatchQueryOnlineSessionsRequest) returns (BatchQueryOnlineSessionsResponse);
+  rpc KickUserPlatform(KickUserPlatformRequest) returns (KickUserPlatformResponse);
+}
+
+message OnlineSession {
+  uint64                user_id      = 1;
+  string                device_id    = 2;
+  im.common.v1.Platform platform     = 3;
+  string                gateway_id   = 4;
+  string                conn_id      = 5;
+  int64                 connected_at = 6;
+}
+
+message RegisterSessionRequest {
+  uint64                user_id    = 1;
+  string                device_id  = 2;
+  im.common.v1.Platform platform   = 3;
+  string                gateway_id = 4;
+  string                conn_id    = 5;
+}
+
+message RegisterSessionResponse {
+  bool          ok             = 1;
+  OnlineSession kicked_session = 2;
+}
+
+message UnregisterSessionRequest {
+  uint64                user_id    = 1;
+  string                device_id  = 2;
+  im.common.v1.Platform platform   = 3;
+  string                conn_id    = 4;
+}
+
+message UnregisterSessionResponse {
+  bool removed = 1;
+}
+
+message RefreshHeartbeatRequest {
+  uint64                user_id   = 1;
+  string                device_id = 2;
+  im.common.v1.Platform platform  = 3;
+  string                conn_id   = 4;
+}
+
+message RefreshHeartbeatResponse {
+  bool ok = 1;
+}
+
+message BatchQueryOnlineSessionsRequest {
+  repeated uint64 user_ids = 1;
+}
+
+message UserSessions {
+  uint64                 user_id  = 1;
+  repeated OnlineSession sessions = 2;
+}
+
+message BatchQueryOnlineSessionsResponse {
+  repeated UserSessions users = 1;
+}
+
+message KickUserPlatformRequest {
+  uint64                user_id    = 1;
+  im.common.v1.Platform platform   = 2;
+  string                by_device  = 3;
+  string                reason     = 4;
+}
+
+message KickUserPlatformResponse {
+  bool kicked = 1;
+}

@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package im.events.v1;
+
+import "common/v1/types.proto";
+
+message EventEnvelope {
+  string event_id       = 1;
+  string event_type     = 2;
+  string aggregate_id   = 3;
+  string trace_id       = 4;
+  int64  occurred_at_ms = 5;
+  bytes  payload        = 6;
+}
+
+message MessageAcceptedEvent {
+  im.common.v1.MessageItem message         = 1;
+  uint64                   target_id       = 2; // 单聊对方ID 或 群ID
+  im.common.v1.FanoutMode  fanout_mode     = 3;
+  string                   source_device_id = 4;
+}
+
+message MessageRecalledEvent {
+  string                        conversation_id = 1;
+  im.common.v1.ConversationType conv_type       = 2;
+  uint64                        target_id       = 3;
+  uint64                        msg_id          = 4;
+  uint64                        seq             = 5;
+  uint64                        sender_id       = 6;
+  uint64                        operator_id     = 7;
+  int64                         recalled_at_ms  = 8;
+}
+
+message ConversationReadEvent {
+  uint64                        user_id          = 1;
+  string                        conversation_id  = 2;
+  im.common.v1.ConversationType conv_type        = 3;
+  uint64                        peer_id          = 4;
+  uint64                        read_seq         = 5;
+  string                        source_device_id = 6;
+  int64                         read_at_ms       = 7;
+}
+
+message GroupMemberChangedEvent {
+  uint64          group_id    = 1;
+  string          action      = 2; // CREATED / JOINED / LEFT / KICKED / DISMISSED
+  uint64          operator_id = 3;
+  repeated uint64 member_ids  = 4;
+  uint32          member_count = 5;
+}
+
+message GroupScaleModeChangedEvent {
+  uint64                  group_id    = 1;
+  im.common.v1.FanoutMode old_mode    = 2;
+  im.common.v1.FanoutMode new_mode    = 3;
+  uint32                  member_count = 4;
+}
+
+message DeviceKickedEvent {
+  uint64                user_id       = 1;
+  im.common.v1.Platform platform      = 2;
+  string                old_device_id = 3;
+  string                new_device_id = 4;
+  string                reason        = 5;
+}
+
+message RelationChangedEvent {
+  string action        = 1; // FRIEND_REQUEST / FRIEND_ACCEPTED / FRIEND_REMOVED / BLOCKED / UNBLOCKED
+  uint64 from_user_id  = 2;
+  uint64 to_user_id    = 3;
+  string message       = 4;
+}
+
+message OfflinePushEvent {
+  uint64 user_id         = 1;
+  string conversation_id = 2;
+  uint64 msg_id          = 3;
+  string title           = 4;
+  string body            = 5;
+}

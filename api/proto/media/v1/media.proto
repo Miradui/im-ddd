@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package im.media.v1;
+
+service MediaService {
+  rpc CreatePresignedUpload(CreatePresignedUploadRequest) returns (CreatePresignedUploadResponse);
+  rpc CompleteUpload(CompleteUploadRequest) returns (CompleteUploadResponse);
+  rpc GetDownloadURL(GetDownloadURLRequest) returns (GetDownloadURLResponse);
+  rpc VerifyMediaReady(VerifyMediaReadyRequest) returns (VerifyMediaReadyResponse);
+}
+
+message CreatePresignedUploadRequest {
+  uint64 uploader_id = 1;
+  string kind        = 2; // image / voice / video / file
+  string file_name   = 3;
+  string mime_type   = 4;
+  uint64 size_bytes  = 5;
+  string sha256      = 6;
+}
+
+message CreatePresignedUploadResponse {
+  string media_id      = 1;
+  bool   instant_hit   = 2; // 秒传命中
+  string upload_url    = 3;
+  int64  expires_at_ms = 4;
+}
+
+message CompleteUploadRequest {
+  uint64 uploader_id = 1;
+  string media_id    = 2;
+  bytes  meta_json   = 3;
+}
+
+message CompleteUploadResponse {
+  bool ok = 1;
+}
+
+message GetDownloadURLRequest {
+  uint64 user_id  = 1;
+  string media_id = 2;
+}
+
+message GetDownloadURLResponse {
+  string download_url  = 1;
+  int64  expires_at_ms = 2;
+}
+
+message VerifyMediaReadyRequest {
+  string media_id = 1;
+}
+
+message VerifyMediaReadyResponse {
+  bool   ready     = 1;
+  string mime_type = 2;
+  uint64 size_bytes = 3;
+}

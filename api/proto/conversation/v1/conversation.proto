@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package im.conversation.v1;
+
+import "common/v1/types.proto";
+
+service ConversationService {
+  rpc SyncConversations(SyncConversationsRequest) returns (SyncConversationsResponse);
+  rpc MarkRead(MarkReadRequest) returns (MarkReadResponse);
+  rpc UpdateSettings(UpdateSettingsRequest) returns (UpdateSettingsResponse);
+  rpc ClearHistory(ClearHistoryRequest) returns (ClearHistoryResponse);
+  rpc GetUserMuteStatus(GetUserMuteStatusRequest) returns (GetUserMuteStatusResponse);
+  rpc ListUserAccessibleConversations(ListUserAccessibleConversationsRequest) returns (ListUserAccessibleConversationsResponse);
+}
+
+message ConversationItem {
+  string                        conversation_id  = 1;
+  im.common.v1.ConversationType conv_type        = 2;
+  im.common.v1.FanoutMode       fanout_mode      = 3;
+  uint64                        peer_id          = 4;
+  uint64                        read_seq         = 5;
+  uint64                        max_seq          = 6;
+  uint64                        min_visible_seq  = 7;
+  uint32                        unread_count     = 8;
+  bool                          is_pinned        = 9;
+  bool                          is_muted         = 10;
+  string                        draft            = 11;
+  uint64                        last_msg_id      = 12;
+  string                        last_msg_preview = 13;
+  int64                         last_msg_at_ms   = 14;
+  uint64                        sync_version     = 15;
+}
+
+message SyncConversationsRequest {
+  uint64 user_id       = 1;
+  uint64 since_version = 2;
+  uint32 limit         = 3;
+}
+
+message SyncConversationsResponse {
+  repeated ConversationItem conversations  = 1;
+  uint64                    latest_version = 2;
+  bool                      has_more       = 3;
+}
+
+message MarkReadRequest {
+  uint64 user_id          = 1;
+  string conversation_id  = 2;
+  uint64 read_seq         = 3;
+  string source_device_id = 4;
+}
+
+message MarkReadResponse {
+  uint64 read_seq     = 1;
+  uint32 unread_count = 2;
+}
+
+message UpdateSettingsRequest {
+  uint64          user_id         = 1;
+  string          conversation_id = 2;
+  optional bool   is_pinned       = 3;
+  optional bool   is_muted        = 4;
+  optional string draft           = 5;
+}
+
+message UpdateSettingsResponse {
+  ConversationItem conversation = 1;
+}
+
+message ClearHistoryRequest {
+  uint64 user_id         = 1;
+  string conversation_id = 2;
+}
+
+message ClearHistoryResponse {
+  uint64 min_visible_seq = 1;
+}
+
+message GetUserMuteStatusRequest {
+  string          conversation_id = 1;
+  repeated uint64 user_ids        = 2;
+}
+
+message GetUserMuteStatusResponse {
+  map<uint64, bool> muted_by_user = 1;
+}
+
+message AccessibleConversation {
+  string conversation_id = 1;
+  uint64 min_visible_seq = 2;
+}
+
+message ListUserAccessibleConversationsRequest {
+  uint64 user_id = 1;
+}
+
+message ListUserAccessibleConversationsResponse {
+  repeated AccessibleConversation conversations = 1;
+}

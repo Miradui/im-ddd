@@ -1,0 +1,19 @@
+version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/hxf/im-ddd/api/gen/go
+plugins:
+  - local: .tools/bin/protoc-gen-go
+    out: api/gen/go
+    opt:
+      - paths=source_relative
+  - local: .tools/bin/protoc-gen-go-grpc
+    out: api/gen/go
+    opt:
+      - paths=source_relative
+  - local: web/node_modules/.bin/protoc-gen-es
+    out: web/src/gen/proto
+    opt:
+      - target=ts

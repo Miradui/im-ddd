@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package im.gateway.v1;
+
+import "common/v1/types.proto";
+
+enum Command {
+  COMMAND_UNSPECIFIED         = 0;
+
+  // 连接管理
+  COMMAND_AUTH_REQ            = 1;
+  COMMAND_AUTH_RESP           = 2;
+  COMMAND_PING                = 3;
+  COMMAND_PONG                = 4;
+  COMMAND_KICK_NOTIFY         = 5;
+
+  // 消息收发（推拉结合）
+  COMMAND_SEND_MSG_REQ        = 10;
+  COMMAND_SEND_MSG_ACK        = 11;
+  COMMAND_PUSH_MSG            = 12;
+  COMMAND_CLIENT_ACK          = 13;
+  COMMAND_SYNC_NOTIFY         = 14;
+
+  // 会话与状态同步
+  COMMAND_MARK_READ_REQ       = 20;
+  COMMAND_READ_RECEIPT_NOTIFY = 21;
+  COMMAND_RECALL_NOTIFY       = 22;
+
+  // 社交与在线状态通知
+  COMMAND_SYSTEM_NOTIFY       = 30;
+  COMMAND_PRESENCE_NOTIFY     = 31;
+
+  COMMAND_ERROR               = 99;
+}
+
+message Frame {
+  uint32  version    = 1;
+  Command command    = 2;
+  string  request_id = 3;
+  int64   timestamp  = 4;
+  uint32  flags      = 5;
+  bytes   payload    = 6;
+}
+
+message AuthReq {
+  string             access_token = 1;
+  string             device_id    = 2;
+  im.common.v1.Platform platform  = 3;
+}
+
+message AuthResp {
+  bool   success      = 1;
+  uint64 user_id      = 2;
+  string gateway_id   = 3;
+  string conn_id      = 4;
+  int64  server_ts_ms = 5;
+  string error_msg    = 6;
+}
+
+message PingPayload {
+  int64 client_ts_ms = 1;
+}
+
+message PongPayload {
+  int64 client_ts_ms = 1;
+  int64 server_ts_ms = 2;
+}
+
+message KickNotify {
+  string reason      = 1;
+  string by_device   = 2;
+  int64  kicked_at_ms = 3;
+}
+
+message SendMsgReq {
+  string                        client_msg_id   = 1;
+  string                        conversation_id = 2;
+  im.common.v1.ConversationType conv_type       = 3;
+  uint64                        target_id       = 4; // 单聊对方 user_id 或群 group_id
+  im.common.v1.MessageType      msg_type        = 5;
+  im.common.v1.MessagePayload   payload         = 6;
+}
+
+message SendMsgAck {
+  string client_msg_id   = 1;
+  string conversation_id = 2;
+  uint64 msg_id          = 3;
+  uint64 seq             = 4;
+  int64  server_ts_ms    = 5;
+}
+
+message PushMsg {
+  im.common.v1.MessageItem message = 1;
+  bool                     is_self_sync = 2; // 发送者多端自同步标记
+}
+
+message ClientAck {
+  string conversation_id = 1;
+  uint64 seq             = 2;
+}
+
+message SyncNotify {
+  string conversation_id = 1;
+  uint64 max_seq         = 2;
+  int64  updated_at_ms   = 3;
+}
+
+message MarkReadReq {
+  string conversation_id = 1;
+  uint64 read_seq        = 2;
+}
+
+message ReadReceiptNotify {
+  string conversation_id = 1;
+  uint64 reader_user_id  = 2;
+  uint64 read_seq        = 3;
+  bool   is_self_sync    = 4;
+  int64  read_at_ms      = 5;
+}
+
+message RecallNotify {
+  string conversation_id = 1;
+  uint64 msg_id          = 2;
+  uint64 seq             = 3;
+  uint64 operator_id     = 4;
+  int64  recalled_at_ms  = 5;
+}
+
+message SystemNotify {
+  string event_type  = 1;
+  bytes  params_json = 2;
+  int64  occurred_at_ms = 3;
+}
+
+message PresenceNotify {
+  uint64 user_id = 1;
+  bool   online  = 2;
+  int64  ts_ms   = 3;
+}
+
+message ErrorPayload {
+  uint32 code    = 1;
+  string message = 2;
+}

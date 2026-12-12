@@ -1,0 +1,117 @@
+syntax = "proto3";
+
+package im.identity.v1;
+
+import "common/v1/types.proto";
+
+service IdentityService {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc RefreshToken(RefreshTokenRequest) returns (RefreshTokenResponse);
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+  rpc GetUsersProfile(GetUsersProfileRequest) returns (GetUsersProfileResponse);
+  rpc FindUserByUsername(FindUserByUsernameRequest) returns (FindUserByUsernameResponse);
+  rpc UpdateProfile(UpdateProfileRequest) returns (UpdateProfileResponse);
+  rpc RegisterPushToken(RegisterPushTokenRequest) returns (RegisterPushTokenResponse);
+  rpc GetPublicKey(GetPublicKeyRequest) returns (GetPublicKeyResponse);
+}
+
+message UserProfile {
+  uint64 user_id  = 1;
+  string username = 2;
+  string nickname = 3;
+  string avatar   = 4;
+  string bio      = 5;
+}
+
+message RegisterRequest {
+  string username = 1;
+  string password = 2;
+  string nickname = 3;
+}
+
+message RegisterResponse {
+  UserProfile profile = 1;
+}
+
+message LoginRequest {
+  string                username  = 1;
+  string                password  = 2;
+  string                device_id = 3;
+  im.common.v1.Platform platform  = 4;
+}
+
+message LoginResponse {
+  UserProfile profile            = 1;
+  string      access_token       = 2;
+  string      refresh_token      = 3;
+  int64       access_expires_at  = 4;
+}
+
+message RefreshTokenRequest {
+  string                refresh_token = 1;
+  string                device_id     = 2;
+  im.common.v1.Platform platform      = 3;
+}
+
+message RefreshTokenResponse {
+  string access_token      = 1;
+  string refresh_token     = 2;
+  int64  access_expires_at = 3;
+}
+
+message LogoutRequest {
+  uint64                user_id   = 1;
+  string                device_id = 2;
+  im.common.v1.Platform platform  = 3;
+  string                jti       = 4;
+}
+
+message LogoutResponse {
+  bool ok = 1;
+}
+
+message GetUsersProfileRequest {
+  repeated uint64 user_ids = 1;
+}
+
+message GetUsersProfileResponse {
+  repeated UserProfile profiles = 1;
+}
+
+message FindUserByUsernameRequest {
+  string username = 1;
+}
+
+message FindUserByUsernameResponse {
+  UserProfile profile = 1;
+}
+
+message UpdateProfileRequest {
+  uint64 user_id  = 1;
+  string nickname = 2;
+  string avatar   = 3;
+  string bio      = 4;
+}
+
+message UpdateProfileResponse {
+  UserProfile profile = 1;
+}
+
+message RegisterPushTokenRequest {
+  uint64                user_id    = 1;
+  string                device_id  = 2;
+  im.common.v1.Platform platform   = 3;
+  string                push_token = 4;
+}
+
+message RegisterPushTokenResponse {
+  bool ok = 1;
+}
+
+message GetPublicKeyRequest {}
+
+message GetPublicKeyResponse {
+  string algorithm = 1;
+  string pem       = 2;
+}

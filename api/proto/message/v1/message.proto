@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package im.message.v1;
+
+import "common/v1/types.proto";
+
+service MessageService {
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc RecallMessage(RecallMessageRequest) returns (RecallMessageResponse);
+  rpc SyncMessagesByRange(SyncMessagesByRangeRequest) returns (SyncMessagesByRangeResponse);
+  rpc GetMessagesByIDs(GetMessagesByIDsRequest) returns (GetMessagesByIDsResponse);
+}
+
+message SendMessageRequest {
+  uint64                        sender_id        = 1;
+  string                        client_msg_id    = 2;
+  string                        conversation_id  = 3;
+  im.common.v1.ConversationType conv_type        = 4;
+  uint64                        target_id        = 5;
+  im.common.v1.MessageType      msg_type         = 6;
+  im.common.v1.MessagePayload   payload          = 7;
+  string                        source_device_id = 8;
+}
+
+message SendMessageResponse {
+  uint64 msg_id          = 1;
+  string conversation_id = 2;
+  uint64 seq             = 3;
+  int64  server_ts_ms    = 4;
+  bool   deduplicated    = 5;
+}
+
+message RecallMessageRequest {
+  uint64 operator_id = 1;
+  uint64 msg_id      = 2;
+}
+
+message RecallMessageResponse {
+  bool   ok             = 1;
+  int64  recalled_at_ms = 2;
+}
+
+message SyncMessagesByRangeRequest {
+  uint64 user_id         = 1;
+  string conversation_id = 2;
+  uint64 from_seq        = 3; // inclusive
+  uint64 to_seq          = 4; // inclusive; 0 means latest
+  uint32 limit           = 5; // default 50, max 200
+}
+
+message SyncMessagesByRangeResponse {
+  repeated im.common.v1.MessageItem messages = 1;
+  bool                              has_more = 2;
+}
+
+message GetMessagesByIDsRequest {
+  repeated uint64 msg_ids = 1;
+}
+
+message GetMessagesByIDsResponse {
+  repeated im.common.v1.MessageItem messages = 1;
+}

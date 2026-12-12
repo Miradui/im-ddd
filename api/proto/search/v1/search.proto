@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package im.search.v1;
+
+import "common/v1/types.proto";
+
+service SearchService {
+  rpc SearchMessages(SearchMessagesRequest) returns (SearchMessagesResponse);
+}
+
+message SearchMessagesRequest {
+  uint64 user_id         = 1;
+  string conversation_id = 2; // 可选：为空表示全局搜索
+  string query           = 3;
+  uint32 limit           = 4;
+  string cursor          = 5;
+}
+
+message SearchHit {
+  im.common.v1.MessageItem message   = 1;
+  string                   highlight = 2;
+}
+
+message SearchMessagesResponse {
+  repeated SearchHit hits        = 1;
+  string             next_cursor = 2;
+}
