@@ -1,0 +1,987 @@
+import {
+  IMHttpClient,
+  makeGroupConversationId,
+  parseGroupConversationId,
+  parseSingleConversationPeerId,
+  PLATFORM_WEB,
+  uploadMediaFile,
+  type GroupInfoDTO,
+  type LoginResponse,
+  type MediaUploadStage,
+  type RegisterRequest,
+  type SearchMessageHitDTO,
+  type SearchMessagesParams,
+  type SearchMessagesResponse,
+  type UpdateConversationSettingsRequest,
+  type UserProfileDTO,
+} from '@/core/api/http-client';
+import { IMClient, type ChatMessage, type SystemNotifyEvent } from '@/core/im-client';
+import { useAuthStore } from '@/stores/authStore';
+import { useConnectionStore } from '@/stores/connectionStore';
+import { useConversationStore } from '@/stores/conversationStore';
+import { useMessageStore } from '@/stores/messageStore';
+import { useSocialStore } from '@/stores/socialStore';
+
+const httpClient = new IMHttpClient();
+const imClient = new IMClient({ httpClient });
+
+httpClient.setAuthHooks({
+  getAccessToken: () => useAuthStore.getState().accessToken,
+  getRefreshToken: () => useAuthStore.getState().refreshToken,
+  getDeviceId: () => useAuthStore.getState().deviceId,
+  onTokensRefreshed: (tokens) => {
+    useAuthStore.getState().updateTokens(tokens);
+    imClient.setAccessToken(tokens.access_token);
+  },
+  onAuthExpired: () => {
+    void teardownSession(true);
+  },
+});
+
+let boundUnsubs: Array<() => void> = [];
+let activeSessionKey: string | null = null;
+const lastMarkedReadSeq = new Map<string, number>();
+const fetchingUserProfiles = new Set<string>();
+const mediaUrlCache = new Map<string, { url: string; expiresAtMs: number }>();
+const inflightMediaUrlRequests = new Map<string, Promise<string>>();
+
+export function getHttpClient(): IMHttpClient {
+  return httpClient;
+}
+
+export function getIMClient(): IMClient {
+  return imClient;
+}
+
+export async function ensureUserProfilesLoaded(userIds: readonly string[]): Promise<void> {
+  const existingMap = useConversationStore.getState().userProfiles;
+  const missing = Array.from(
+    new Set(
+      userIds.filter(
+        (id) => id && id !== '0' && !existingMap[id] && !fetchingUserProfiles.has(id),
+      ),
+    ),
+  );
+  if (missing.length === 0) {
+    return;
+  }
+
+  for (const id of missing) {
+    fetchingUserProfiles.add(id);
+  }
+  try {
+    const resp = await httpClient.batchGetUsers(missing);
+    if (resp.profiles?.length) {
+      useConversationStore.getState().upsertProfiles(resp.profiles);
+    }
+  } catch {
+    // 忽略资料补拉瞬时错误，保留 userId 兜底展示
+  } finally {
+    for (const id of missing) {
+      fetchingUserProfiles.delete(id);
+    }
+  }
+}
+
+export async function markConversationRead(
+  conversationId: string,
+  targetSeq: number,
+): Promise<void> {
+  if (!conversationId || targetSeq <= 0) {
+    return;
+  }
+  const prev = lastMarkedReadSeq.get(conversationId) ?? 0;
+  if (targetSeq <= prev) {
+    return;
+  }
+  lastMarkedReadSeq.set(conversationId, targetSeq);
+
+  const result = await imClient.markRead(conversationId, targetSeq);
+  if (result) {
+    useConversationStore
+      .getState()
+      .applyLocalMarkRead(conversationId, result.readSeq, result.unreadCount);
+  } else {
+    lastMarkedReadSeq.set(conversationId, prev);
+  }
+}
+
+// ==================== 社交与群组刷新函数 ====================
+
+export async function refreshFriends(): Promise<void> {
+  const social = useSocialStore.getState();
+  social.setLoadingFriends(true);
+  try {
+    const resp = await httpClient.listFriends();
+    const list = resp.friends ?? [];
+    useSocialStore.getState().setFriends(list);
+    await ensureUserProfilesLoaded(list.map((f) => f.user_id));
+  } catch {
+    // 保留现有数据
+  } finally {
+    useSocialStore.getState().setLoadingFriends(false);
+  }
+}
+
+export async function refreshFriendRequests(): Promise<void> {
+  const social = useSocialStore.getState();
+  social.setLoadingRequests(true);
+  try {
+    const resp = await httpClient.listFriendRequests();
+    const list = resp.requests ?? [];
+    useSocialStore.getState().setFriendRequests(list);
+    const ids = list.flatMap((r) => [r.from_user_id, r.to_user_id]);
+    await ensureUserProfilesLoaded(ids);
+  } catch {
+    // 保留现有数据
+  } finally {
+    useSocialStore.getState().setLoadingRequests(false);
+  }
+}
+
+export async function refreshGroups(): Promise<void> {
+  const social = useSocialStore.getState();
+  social.setLoadingGroups(true);
+  try {
+    const resp = await httpClient.listGroups();
+    const list = resp.groups ?? [];
+    useSocialStore.getState().setGroups(list);
+    useConversationStore.getState().syncGroupMetadata(list);
+  } catch {
+    // 保留现有数据
+  } finally {
+    useSocialStore.getState().setLoadingGroups(false);
+  }
+}
+
+export async function refreshGroupDetail(groupId: string): Promise<GroupInfoDTO | null> {
+  if (!groupId) {
+    return null;
+  }
+  useSocialStore.getState().setLoadingGroupMembers(groupId, true);
+  try {
+    const [groupRes, membersRes] = await Promise.all([
+      httpClient.getGroup(groupId),
+      httpClient.listGroupMembers(groupId),
+    ]);
+    const group = groupRes.group ?? null;
+    if (group) {
+      useSocialStore.getState().upsertGroup(group);
+      useConversationStore.getState().syncGroupMetadata([group]);
+    }
+    const members = membersRes.members ?? [];
+    useSocialStore.getState().setGroupMembers(groupId, members);
+    await ensureUserProfilesLoaded(members.map((m) => m.user_id));
+    return group;
+  } catch {
+    return null;
+  } finally {
+    useSocialStore.getState().setLoadingGroupMembers(groupId, false);
+  }
+}
+
+export async function refreshSocialData(): Promise<void> {
+  await Promise.all([refreshFriends(), refreshFriendRequests(), refreshGroups()]);
+}
+
+function handleSystemNotifyEvent(event: SystemNotifyEvent, selfUserId: string): void {
+  const typeUpper = event.eventType.toUpperCase();
+  const params = event.params;
+
+  // 1. 好友与黑名单事件
+  if (
+    typeUpper.includes('FRIEND') ||
+    typeUpper.includes('RELATION') ||
+    typeUpper.includes('BLOCK')
+  ) {
+    void refreshFriendRequests();
+    void refreshFriends();
+    return;
+  }
+
+  // 2. 大群扩散模式切换事件（WriteFanout <-> ReadFanout）
+  const rawGroupId = params.group_id ?? params.groupId;
+  const groupId = rawGroupId !== undefined && rawGroupId !== null ? String(rawGroupId) : '';
+  const rawNewMode = params.new_mode ?? params.newMode ?? params.fanout_mode ?? params.fanoutMode;
+  if (
+    typeUpper.includes('SCALE_MODE') ||
+    typeUpper.includes('FANOUT') ||
+    rawNewMode !== undefined
+  ) {
+    const numericMode =
+      rawNewMode === 2 || rawNewMode === '2' || String(rawNewMode).toUpperCase().includes('READ')
+        ? 2
+        : rawNewMode === 1 || rawNewMode === '1' || String(rawNewMode).toUpperCase().includes('WRITE')
+          ? 1
+          : 0;
+    if (groupId && numericMode > 0) {
+      useSocialStore.getState().updateGroupFanoutMode(groupId, numericMode);
+      useConversationStore
+        .getState()
+        .updateGroupFanoutMode(groupId, numericMode === 2 ? 'read' : 'write');
+    }
+    void refreshGroups();
+    if (groupId) {
+      void refreshGroupDetail(groupId);
+    }
+    return;
+  }
+
+  // 3. 群成员 / 建群 / 禁言 / 踢人 / 退群 / 转让群主事件
+  if (typeUpper.includes('GROUP')) {
+    const action = String(params.action ?? '').toUpperCase();
+    const memberIds = Array.isArray(params.member_ids)
+      ? params.member_ids.map(String)
+      : Array.isArray(params.memberIds)
+        ? params.memberIds.map(String)
+        : [];
+    const targetUid = String(params.target_user_id ?? params.targetUserId ?? '');
+
+    if (
+      groupId &&
+      (action === 'KICKED' || typeUpper.includes('KICKED')) &&
+      (memberIds.includes(selfUserId) || targetUid === selfUserId)
+    ) {
+      useSocialStore.getState().removeGroup(groupId);
+      useConversationStore.getState().removeConversation(makeGroupConversationId(groupId));
+    }
+
+    void refreshGroups();
+    void imClient.syncAll('manual');
+    if (groupId) {
+      const activeId = useConversationStore.getState().activeConversationId;
+      if (
+        activeId === makeGroupConversationId(groupId) ||
+        Boolean(useSocialStore.getState().groupMembersByGroupId[groupId])
+      ) {
+        void refreshGroupDetail(groupId);
+      }
+    }
+    return;
+  }
+
+  // 兜底刷新
+  void refreshSocialData();
+}
+
+function bindClientToStores(selfUserId: string): void {
+  for (const unsub of boundUnsubs) {
+    unsub();
+  }
+  boundUnsubs = [];
+
+  boundUnsubs.push(useConnectionStore.getState().bindClient(imClient));
+
+  boundUnsubs.push(
+    imClient.on('authenticated', () => {
+      void refreshSocialData();
+    }),
+
+    imClient.on('conversationsSynced', ({ conversations, latestVersion, profiles }) => {
+      useConversationStore
+        .getState()
+        .applySyncedConversations(conversations, latestVersion, profiles, selfUserId);
+
+      // 立刻用本地已拉到的群元信息补全群名与扩散模式
+      const cachedGroups = useSocialStore.getState().groups;
+      if (cachedGroups.length > 0) {
+        useConversationStore.getState().syncGroupMetadata(cachedGroups);
+      }
+
+      const activeId = useConversationStore.getState().activeConversationId;
+      if (activeId) {
+        const activeConv = useConversationStore.getState().conversations[activeId];
+        if (activeConv && (activeConv.unreadCount > 0 || activeConv.serverMaxSeq > activeConv.readSeq)) {
+          const seq = Math.max(activeConv.serverMaxSeq, activeConv.localSeq);
+          if (seq > 0) {
+            void markConversationRead(activeId, seq);
+          }
+        }
+      }
+    }),
+
+    imClient.on('messageUpserted', ({ message, isSelfSync }) => {
+      useMessageStore.getState().upsertMessage(message);
+
+      const localSeq = imClient.getGapTracker().getLocalSeq(message.conversationId);
+      useConversationStore.getState().onMessageActivity({
+        message,
+        selfUserId,
+        localSeq,
+        isSelfSync,
+      });
+
+      const isGroup = message.convType === 'group' || message.conversationId.startsWith('grp:');
+      if (isGroup) {
+        if (message.senderId && message.senderId !== selfUserId) {
+          void ensureUserProfilesLoaded([message.senderId]);
+        }
+        const groupId = parseGroupConversationId(message.conversationId);
+        if (groupId && !useSocialStore.getState().groupsById[groupId]) {
+          void refreshGroups();
+        }
+      } else {
+        const peerId = parseSingleConversationPeerId(message.conversationId, selfUserId);
+        if (peerId) {
+          void ensureUserProfilesLoaded([peerId]);
+        }
+      }
+
+      // 如果正在查看当前会话且收到对方的新消息，自动标记已读
+      const activeId = useConversationStore.getState().activeConversationId;
+      if (
+        activeId === message.conversationId &&
+        message.seq > 0 &&
+        message.senderId !== selfUserId &&
+        !isSelfSync
+      ) {
+        void markConversationRead(message.conversationId, message.seq);
+      }
+    }),
+
+    imClient.on('messageAck', (ack) => {
+      useMessageStore.getState().markMessageAck(ack);
+      const localSeq = imClient.getGapTracker().getLocalSeq(ack.conversationId);
+      const nextSeq = Math.max(localSeq, ack.seq);
+      useConversationStore.getState().updateLocalSeq(ack.conversationId, nextSeq);
+      const conv = useConversationStore.getState().conversations[ack.conversationId];
+      if (conv && nextSeq > conv.readSeq) {
+        useConversationStore.getState().applyLocalMarkRead(ack.conversationId, nextSeq, conv.unreadCount);
+      }
+    }),
+
+    imClient.on('messageFailed', ({ conversationId, clientMsgId, reason }) => {
+      useMessageStore.getState().markMessageFailed(conversationId, clientMsgId, reason);
+    }),
+
+    imClient.on('messageRecalled', (event) => {
+      useMessageStore.getState().markMessageRecalled(event);
+      useConversationStore.getState().applyMessageRecalled(event);
+      if (event.operatorId && event.operatorId !== selfUserId) {
+        void ensureUserProfilesLoaded([event.operatorId]);
+      }
+    }),
+
+    imClient.on('messagesSynced', ({ conversationId, messages, localSeq }) => {
+      useMessageStore.getState().upsertMessages(conversationId, messages);
+      useConversationStore.getState().updateLocalSeq(conversationId, localSeq);
+
+      // 群消息批量懒加载发送者昵称
+      if (conversationId.startsWith('grp:')) {
+        const senderIds = messages
+          .map((m) => m.senderId)
+          .filter((id) => id && id !== selfUserId);
+        if (senderIds.length > 0) {
+          void ensureUserProfilesLoaded(senderIds);
+        }
+      }
+
+      const lastMsg = messages[messages.length - 1];
+      if (lastMsg) {
+        useConversationStore.getState().onMessageActivity({
+          message: lastMsg,
+          selfUserId,
+          localSeq,
+        });
+      }
+
+      const activeId = useConversationStore.getState().activeConversationId;
+      if (activeId === conversationId && localSeq > 0) {
+        const conv = useConversationStore.getState().conversations[conversationId];
+        if (conv && (conv.unreadCount > 0 || conv.readSeq < localSeq)) {
+          void markConversationRead(conversationId, localSeq);
+        }
+      }
+    }),
+
+    imClient.on('syncNotify', ({ conversationId, maxSeq }) => {
+      useConversationStore.getState().updateServerMaxSeq(conversationId, maxSeq, 'read');
+      const groupId = parseGroupConversationId(conversationId);
+      if (groupId) {
+        useSocialStore.getState().updateGroupFanoutMode(groupId, 2);
+      }
+    }),
+
+    imClient.on('systemNotify', (event) => {
+      handleSystemNotifyEvent(event, selfUserId);
+    }),
+
+    imClient.on('readReceipt', (event) => {
+      useConversationStore.getState().applyReadReceipt(event, selfUserId);
+      if (event.isSelfSync || event.readerUserId === selfUserId) {
+        const prev = lastMarkedReadSeq.get(event.conversationId) ?? 0;
+        if (event.readSeq > prev) {
+          lastMarkedReadSeq.set(event.conversationId, event.readSeq);
+        }
+      }
+    }),
+  );
+}
+
+/**
+ * 启动已登录用户的 IM 运行时：初始化隔离 IndexedDB、绑定事件、连接选定 Gateway 节点。
+ */
+export async function bootstrapSession(): Promise<void> {
+  const { profile, accessToken, deviceId, selectedGatewayId } = useAuthStore.getState();
+  if (!profile || !accessToken) {
+    return;
+  }
+
+  const sessionKey = `${profile.user_id}:${deviceId}`;
+  if (
+    activeSessionKey === sessionKey &&
+    imClient.getStatus() !== 'idle' &&
+    imClient.getStatus() !== 'disconnected'
+  ) {
+    return;
+  }
+  activeSessionKey = sessionKey;
+  lastMarkedReadSeq.clear();
+
+  bindClientToStores(profile.user_id);
+
+  const storedConversations = await imClient.initSession({
+    userId: profile.user_id,
+    deviceId,
+    accessToken,
+  });
+
+  useConversationStore.getState().hydrateFromDb(storedConversations);
+  imClient.connect(selectedGatewayId);
+
+  // 异步刷新自身最新 Profile 与社交/群组基础数据
+  void httpClient
+    .getMe()
+    .then((res) => {
+      if (res.profile) {
+        useAuthStore.getState().updateProfile(res.profile);
+      }
+    })
+    .catch(() => {
+      // 忽略首次拉取资料失败，401 已由 httpClient 处理
+    });
+
+  void refreshSocialData();
+}
+
+export async function loginWithPassword(
+  username: string,
+  password: string,
+  gatewayId: string,
+): Promise<LoginResponse> {
+  const { deviceId, setSelectedGatewayId, setSession } = useAuthStore.getState();
+  setSelectedGatewayId(gatewayId);
+
+  const resp = await httpClient.login({
+    username: username.trim(),
+    password,
+    device_id: deviceId,
+    platform: PLATFORM_WEB,
+  });
+
+  setSession({
+    profile: resp.profile,
+    accessToken: resp.access_token,
+    refreshToken: resp.refresh_token,
+    accessExpiresAt: resp.access_expires_at,
+  });
+
+  await bootstrapSession();
+  return resp;
+}
+
+export async function registerAndLogin(
+  req: RegisterRequest,
+  gatewayId: string,
+): Promise<LoginResponse> {
+  await httpClient.register({
+    username: req.username.trim(),
+    password: req.password,
+    nickname: req.nickname.trim() || req.username.trim(),
+  });
+  return loginWithPassword(req.username.trim(), req.password, gatewayId);
+}
+
+export async function teardownSession(expired = false): Promise<void> {
+  activeSessionKey = null;
+  lastMarkedReadSeq.clear();
+  fetchingUserProfiles.clear();
+  mediaUrlCache.clear();
+  inflightMediaUrlRequests.clear();
+
+  for (const unsub of boundUnsubs) {
+    unsub();
+  }
+  boundUnsubs = [];
+
+  imClient.disconnect();
+  imClient.setAccessToken(null);
+
+  useConversationStore.getState().reset();
+  useMessageStore.getState().reset();
+  useSocialStore.getState().reset();
+  useConnectionStore.getState().reset();
+  useAuthStore.getState().clearSession();
+
+  if (expired) {
+    useAuthStore.getState().setAuthError('登录凭证已过期，请重新登录');
+  }
+}
+
+export async function logoutCurrentSession(): Promise<void> {
+  try {
+    if (useAuthStore.getState().accessToken) {
+      await httpClient.logout();
+    }
+  } catch {
+    // 即使网络异常或 token 失效也保证本地彻底退出
+  } finally {
+    await teardownSession(false);
+  }
+}
+
+export async function selectConversation(conversationId: string): Promise<void> {
+  const convStore = useConversationStore.getState();
+  convStore.setActiveConversation(conversationId);
+
+  const groupId = parseGroupConversationId(conversationId);
+  if (groupId) {
+    void refreshGroupDetail(groupId);
+  }
+
+  const conv = convStore.conversations[conversationId];
+  const msgStore = useMessageStore.getState();
+  msgStore.setLoading(conversationId, true);
+
+  try {
+    const messages = await imClient.loadConversationMessages(
+      conversationId,
+      conv?.serverMaxSeq ?? 0,
+      conv?.minVisibleSeq ?? 0,
+    );
+    msgStore.upsertMessages(conversationId, messages);
+
+    if (groupId && messages.length > 0) {
+      const selfId = useAuthStore.getState().profile?.user_id ?? '';
+      void ensureUserProfilesLoaded(
+        messages.map((m) => m.senderId).filter((id) => id && id !== selfId),
+      );
+    }
+
+    const latestConv = useConversationStore.getState().conversations[conversationId];
+    const localSeq = imClient.getGapTracker().getLocalSeq(conversationId);
+    if (localSeq > 0) {
+      useConversationStore.getState().updateLocalSeq(conversationId, localSeq);
+    }
+
+    const readTarget = Math.max(latestConv?.serverMaxSeq ?? 0, localSeq);
+    if (
+      readTarget > 0 &&
+      ((latestConv?.unreadCount ?? 0) > 0 || (latestConv?.readSeq ?? 0) < readTarget)
+    ) {
+      void markConversationRead(conversationId, readTarget);
+    }
+  } finally {
+    msgStore.setLoading(conversationId, false);
+  }
+}
+
+export async function lookupAndOpenDirectChat(username: string): Promise<UserProfileDTO> {
+  const selfProfile = useAuthStore.getState().profile;
+  if (!selfProfile) {
+    throw new Error('请先登录');
+  }
+  const trimmed = username.trim();
+  if (!trimmed) {
+    throw new Error('请输入对方用户名');
+  }
+  if (trimmed === selfProfile.username) {
+    throw new Error('暂不支持与自己开启单聊，请使用另一标签页登录其他账号');
+  }
+
+  const res = await httpClient.lookupUserByUsername(trimmed);
+  const peer = res.profile;
+  if (!peer || !peer.user_id) {
+    throw new Error(`未找到用户 "${trimmed}"`);
+  }
+  if (peer.user_id === selfProfile.user_id) {
+    throw new Error('不能与自己发起单聊');
+  }
+
+  const convId = useConversationStore.getState().openDirectChat(selfProfile.user_id, peer);
+  await selectConversation(convId);
+  return peer;
+}
+
+export async function openDirectChatByUserId(userId: string): Promise<void> {
+  const selfProfile = useAuthStore.getState().profile;
+  if (!selfProfile) {
+    throw new Error('请先登录');
+  }
+  await ensureUserProfilesLoaded([userId]);
+  const cached = useConversationStore.getState().userProfiles[userId];
+  const peer: UserProfileDTO = cached ?? {
+    user_id: userId,
+    username: '',
+    nickname: `用户 ${userId}`,
+    avatar: '',
+    bio: '',
+  };
+  const convId = useConversationStore.getState().openDirectChat(selfProfile.user_id, peer);
+  await selectConversation(convId);
+}
+
+// ==================== 好友与黑名单操作 ====================
+
+export async function sendFriendRequestByUsername(
+  username: string,
+  message: string,
+): Promise<UserProfileDTO> {
+  const selfProfile = useAuthStore.getState().profile;
+  if (!selfProfile) {
+    throw new Error('请先登录');
+  }
+  const trimmed = username.trim();
+  if (!trimmed) {
+    throw new Error('请输入对方用户名');
+  }
+  const lookup = await httpClient.lookupUserByUsername(trimmed);
+  const peer = lookup.profile;
+  if (!peer || !peer.user_id) {
+    throw new Error(`未找到用户 "${trimmed}"`);
+  }
+  if (peer.user_id === selfProfile.user_id) {
+    throw new Error('不能添加自己为好友');
+  }
+  useConversationStore.getState().upsertProfiles([peer]);
+  await httpClient.sendFriendRequest(peer.user_id, message.trim() || `你好，我是 ${selfProfile.nickname || selfProfile.username}`);
+  await refreshFriendRequests();
+  return peer;
+}
+
+export async function decideFriendRequest(requestId: string, accept: boolean): Promise<void> {
+  await httpClient.decideFriendRequest(requestId, accept);
+  await Promise.all([refreshFriendRequests(), refreshFriends()]);
+}
+
+export async function removeFriend(userId: string): Promise<void> {
+  await httpClient.removeFriend(userId);
+  await refreshFriends();
+}
+
+export async function blockUser(userId: string): Promise<void> {
+  await httpClient.blockUser(userId);
+  await refreshFriends();
+}
+
+export async function unblockUser(userId: string): Promise<void> {
+  await httpClient.unblockUser(userId);
+  await refreshFriends();
+}
+
+// ==================== 群组操作 ====================
+
+export async function createGroupAndOpen(
+  name: string,
+  memberIds: readonly string[],
+  avatar?: string,
+): Promise<GroupInfoDTO> {
+  const trimmedName = name.trim();
+  if (!trimmedName) {
+    throw new Error('请输入群聊名称');
+  }
+  const res = await httpClient.createGroup({
+    name: trimmedName,
+    avatar,
+    member_ids: Array.from(new Set(memberIds.filter(Boolean))),
+  });
+  const group = res.group;
+  useSocialStore.getState().upsertGroup(group);
+  const convId = useConversationStore.getState().openGroupChat(group);
+  await selectConversation(convId);
+  return group;
+}
+
+export async function openGroupChat(group: GroupInfoDTO): Promise<void> {
+  useSocialStore.getState().upsertGroup(group);
+  const convId = useConversationStore.getState().openGroupChat(group);
+  await selectConversation(convId);
+}
+
+export async function inviteGroupMemberByUsername(
+  groupId: string,
+  username: string,
+): Promise<GroupInfoDTO> {
+  const trimmed = username.trim();
+  if (!trimmed) {
+    throw new Error('请输入要邀请的用户名');
+  }
+  const lookup = await httpClient.lookupUserByUsername(trimmed);
+  const peer = lookup.profile;
+  if (!peer || !peer.user_id) {
+    throw new Error(`未找到用户 "${trimmed}"`);
+  }
+  useConversationStore.getState().upsertProfiles([peer]);
+  return inviteGroupMembers(groupId, [peer.user_id]);
+}
+
+export async function inviteGroupMembers(
+  groupId: string,
+  memberIds: readonly string[],
+): Promise<GroupInfoDTO> {
+  const res = await httpClient.inviteGroupMembers(groupId, memberIds);
+  const group = res.group;
+  useSocialStore.getState().upsertGroup(group);
+  useConversationStore.getState().syncGroupMetadata([group]);
+  await refreshGroupDetail(groupId);
+  return group;
+}
+
+export async function kickGroupMember(groupId: string, uid: string): Promise<void> {
+  await httpClient.kickGroupMember(groupId, uid);
+  await refreshGroupDetail(groupId);
+}
+
+export async function muteGroupMember(
+  groupId: string,
+  targetUserId: string,
+  durationMs: number,
+): Promise<void> {
+  const mutedUntilMs = durationMs > 0 ? Date.now() + durationMs : 0;
+  await httpClient.muteGroupMember(groupId, targetUserId, mutedUntilMs);
+  await refreshGroupDetail(groupId);
+}
+
+export async function setGroupMuteAll(groupId: string, muteAll: boolean): Promise<void> {
+  await httpClient.setGroupMuteAll(groupId, muteAll);
+  useSocialStore.getState().updateGroupMuteAll(groupId, muteAll);
+  await refreshGroupDetail(groupId);
+}
+
+export async function transferGroupOwner(groupId: string, newOwnerId: string): Promise<void> {
+  await httpClient.transferGroupOwner(groupId, newOwnerId);
+  await refreshGroupDetail(groupId);
+}
+
+export async function leaveGroup(groupId: string): Promise<void> {
+  await httpClient.leaveGroup(groupId);
+  useSocialStore.getState().removeGroup(groupId);
+  useConversationStore.getState().removeConversation(makeGroupConversationId(groupId));
+}
+
+// ==================== 消息发送 ====================
+
+export async function sendDirectTextMessage(
+  conversationId: string,
+  peerId: string,
+  text: string,
+): Promise<ChatMessage> {
+  return imClient.sendTextMessage(peerId, text, { conversationId, convType: 'single' });
+}
+
+export async function sendChatTextMessage(
+  conversationId: string,
+  convType: 'single' | 'group',
+  targetId: string,
+  text: string,
+  options?: { mentionedUserIds?: readonly string[]; mentionAll?: boolean },
+): Promise<ChatMessage> {
+  return imClient.sendTextMessage(targetId, text, {
+    conversationId,
+    convType,
+    mentionedUserIds: options?.mentionedUserIds,
+    mentionAll: options?.mentionAll,
+  });
+}
+
+export async function retryFailedMessage(
+  conversationId: string,
+  targetId: string,
+  failedMsg: ChatMessage,
+): Promise<ChatMessage> {
+  if (failedMsg.msgType === 'image' && failedMsg.image) {
+    return imClient.sendImageMessage(targetId, failedMsg.image, {
+      conversationId,
+      convType: failedMsg.convType,
+      retryClientMsgId: failedMsg.clientMsgId,
+    });
+  }
+  if (failedMsg.msgType === 'file' && failedMsg.file) {
+    return imClient.sendFileMessage(targetId, failedMsg.file, {
+      conversationId,
+      convType: failedMsg.convType,
+      retryClientMsgId: failedMsg.clientMsgId,
+    });
+  }
+  return imClient.sendTextMessage(targetId, failedMsg.text, {
+    conversationId,
+    convType: failedMsg.convType,
+    retryClientMsgId: failedMsg.clientMsgId,
+    mentionedUserIds: failedMsg.mentionedUserIds,
+  });
+}
+
+// ==================== M3 撤回 / 富媒体 / 搜索 / 会话设置 ====================
+
+export async function recallChatMessage(conversationId: string, msg: ChatMessage): Promise<void> {
+  if (!msg.msgId || msg.msgId === '0') {
+    throw new Error('该消息尚未确认落盘，暂不可撤回');
+  }
+  await imClient.recallMessage(conversationId, msg.msgId, msg.seq);
+}
+
+export async function sendChatImageMessage(
+  conversationId: string,
+  convType: 'single' | 'group',
+  targetId: string,
+  file: File,
+  onProgress?: (stage: MediaUploadStage) => void,
+): Promise<{ message: ChatMessage; instantHit: boolean }> {
+  const uploaded = await uploadMediaFile(httpClient, file, {
+    kind: 'image',
+    onProgress,
+  });
+  const message = await imClient.sendImageMessage(
+    targetId,
+    {
+      mediaId: uploaded.mediaId,
+      width: uploaded.width,
+      height: uploaded.height,
+      mimeType: uploaded.mimeType,
+      sizeBytes: uploaded.sizeBytes,
+    },
+    { conversationId, convType },
+  );
+  return { message, instantHit: uploaded.instantHit };
+}
+
+export async function sendChatFileMessage(
+  conversationId: string,
+  convType: 'single' | 'group',
+  targetId: string,
+  file: File,
+  onProgress?: (stage: MediaUploadStage) => void,
+): Promise<{ message: ChatMessage; instantHit: boolean }> {
+  const uploaded = await uploadMediaFile(httpClient, file, {
+    kind: 'file',
+    onProgress,
+  });
+  const message = await imClient.sendFileMessage(
+    targetId,
+    {
+      mediaId: uploaded.mediaId,
+      fileName: uploaded.fileName,
+      mimeType: uploaded.mimeType,
+      sizeBytes: uploaded.sizeBytes,
+    },
+    { conversationId, convType },
+  );
+  return { message, instantHit: uploaded.instantHit };
+}
+
+/**
+ * 懒加载并缓存媒体临时签名下载 URL（距过期不足 30 秒自动刷新，同 mediaId 并发单飞去重）。
+ */
+export async function getCachedMediaDownloadUrl(mediaId: string): Promise<string> {
+  const trimmed = mediaId.trim();
+  if (!trimmed) {
+    throw new Error('mediaId is required');
+  }
+  const now = Date.now();
+  const cached = mediaUrlCache.get(trimmed);
+  if (cached && cached.expiresAtMs - 30_000 > now) {
+    return cached.url;
+  }
+
+  const inflight = inflightMediaUrlRequests.get(trimmed);
+  if (inflight) {
+    return inflight;
+  }
+
+  const req = httpClient
+    .getMediaDownloadUrl(trimmed)
+    .then((res) => {
+      const expiresAtMs =
+        res.expires_at_ms && res.expires_at_ms > now ? res.expires_at_ms : now + 5 * 60 * 1000;
+      mediaUrlCache.set(trimmed, { url: res.download_url, expiresAtMs });
+      return res.download_url;
+    })
+    .finally(() => {
+      inflightMediaUrlRequests.delete(trimmed);
+    });
+
+  inflightMediaUrlRequests.set(trimmed, req);
+  return req;
+}
+
+export async function updateConversationSettings(
+  conversationId: string,
+  settings: UpdateConversationSettingsRequest,
+): Promise<void> {
+  const updated = await imClient.updateConversationSettings(conversationId, settings);
+  useConversationStore.getState().applyConversationSettings(conversationId, {
+    isPinned: updated?.is_pinned ?? settings.is_pinned,
+    isMuted: updated?.is_muted ?? settings.is_muted,
+    draft: updated?.draft ?? settings.draft,
+  });
+}
+
+export async function clearConversationHistory(conversationId: string): Promise<number> {
+  const minVisibleSeq = await imClient.clearConversationHistory(conversationId);
+  useMessageStore.getState().clearConversation(conversationId, minVisibleSeq);
+  useConversationStore.getState().applyConversationCleared(conversationId, minVisibleSeq);
+  return minVisibleSeq;
+}
+
+export async function searchHistoryMessages(
+  params: SearchMessagesParams,
+): Promise<SearchMessagesResponse> {
+  const res = await httpClient.searchMessages(params);
+  const hits = res.hits ?? [];
+  const senderIds = hits
+    .map((h) => h.message?.sender_id)
+    .filter((id): id is string => Boolean(id && id !== '0'));
+  if (senderIds.length > 0) {
+    void ensureUserProfilesLoaded(senderIds);
+  }
+  return {
+    hits,
+    next_cursor: res.next_cursor ?? '',
+  };
+}
+
+export async function jumpToSearchHit(hit: SearchMessageHitDTO): Promise<void> {
+  const convId = hit.message?.conversation_id;
+  if (!convId) {
+    return;
+  }
+  const convStore = useConversationStore.getState();
+  const selfId = useAuthStore.getState().profile?.user_id ?? '';
+
+  if (!convStore.conversations[convId]) {
+    const groupId = parseGroupConversationId(convId);
+    if (groupId) {
+      const group = useSocialStore.getState().groupsById[groupId];
+      if (group) {
+        convStore.openGroupChat(group);
+      } else {
+        const fetched = await refreshGroupDetail(groupId);
+        if (fetched) {
+          convStore.openGroupChat(fetched);
+        }
+      }
+    } else {
+      const peerId = parseSingleConversationPeerId(convId, selfId);
+      if (peerId && selfId) {
+        await openDirectChatByUserId(peerId);
+        useMessageStore.getState().setHighlightedMsgId(hit.message.msg_id || null);
+        return;
+      }
+    }
+  }
+
+  await selectConversation(convId);
+  if (hit.message.msg_id) {
+    useMessageStore.getState().setHighlightedMsgId(hit.message.msg_id);
+  }
+}
