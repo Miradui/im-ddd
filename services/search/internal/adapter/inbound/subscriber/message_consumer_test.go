@@ -1,0 +1,126 @@
+package subscriber_test
+
+import (
+	"context"
+	"log/slog"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	commonv1 "github.com/hxf/im-ddd/api/gen/go/common/v1"
+	eventsv1 "github.com/hxf/im-ddd/api/gen/go/events/v1"
+	"github.com/hxf/im-ddd/pkg/mq/kafka"
+	"github.com/hxf/im-ddd/services/search/internal/adapter/inbound/subscriber"
+	"github.com/hxf/im-ddd/services/search/internal/domain/model"
+)
+
+type spyCommand struct {
+	indexed []model.IndexedMessage
+	deleted []uint64
+}
+
+func (s *spyCommand) IndexMessage(_ context.Context, doc model.IndexedMessage) error {
+	s.indexed = append(s.indexed, doc)
+	return nil
+}
+
+func (s *spyCommand) DeleteMessage(_ context.Context, msgID uint64) error {
+	s.deleted = append(s.deleted, msgID)
+	return nil
+}
+
+func mustMarshalEnvelope(t *testing.T, eventType string, payload proto.Message) []byte {
+	t.Helper()
+	rawPayload, err := proto.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	envBytes, err := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId:      "evt-1",
+		EventType:    eventType,
+		AggregateId:  "c2c:1_2",
+		OccurredAtMs: 1700000000000,
+		Payload:      rawPayload,
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	return envBytes
+}
+
+func TestMessageConsumer_AcceptedAndRecalled(t *testing.T) {
+	ctx := context.Background()
+	spy := &spyCommand{}
+	consumer := subscriber.NewMessageConsumer(spy, slog.Default())
+
+	// 1. TEXT message accepted.
+	textPayload := mustMarshalEnvelope(t, "im.message.accepted.v1", &eventsv1.MessageAcceptedEvent{
+		Message: &commonv1.MessageItem{
+			MsgId:          1001,
+			ConversationId: "c2c:1_2",
+			ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+			Seq:            1,
+			SenderId:       1,
+			ClientMsgId:    "c-1",
+			MsgType:        commonv1.MessageType_MESSAGE_TYPE_TEXT,
+			Payload: &commonv1.MessagePayload{
+				Body: &commonv1.MessagePayload_Text{
+					Text: &commonv1.TextBody{Content: "hello world"},
+				},
+			},
+			CreatedAtMs: 1700000001000,
+		},
+	})
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageAccepted, Value: textPayload}); err != nil {
+		t.Fatalf("handle accepted text: %v", err)
+	}
+
+	// 2. FILE message accepted.
+	filePayload := mustMarshalEnvelope(t, "im.message.accepted.v1", &eventsv1.MessageAcceptedEvent{
+		Message: &commonv1.MessageItem{
+			MsgId:          1002,
+			ConversationId: "c2c:1_2",
+			ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+			Seq:            2,
+			SenderId:       2,
+			ClientMsgId:    "c-2",
+			MsgType:        commonv1.MessageType_MESSAGE_TYPE_FILE,
+			Payload: &commonv1.MessagePayload{
+				Body: &commonv1.MessagePayload_File{
+					File: &commonv1.FileBody{FileName: "quarterly-report.pdf"},
+				},
+			},
+			CreatedAtMs: 1700000002000,
+		},
+	})
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageAccepted, Value: filePayload}); err != nil {
+		t.Fatalf("handle accepted file: %v", err)
+	}
+
+	// 3. Message recalled -> triggers DeleteMessage.
+	recalledPayload := mustMarshalEnvelope(t, "im.message.recalled.v1", &eventsv1.MessageRecalledEvent{
+		ConversationId: "c2c:1_2",
+		MsgId:          1001,
+		Seq:            1,
+		SenderId:       1,
+		OperatorId:     1,
+	})
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageRecalled, Value: recalledPayload}); err != nil {
+		t.Fatalf("handle recalled: %v", err)
+	}
+
+	// 4. Malformed poison record is dropped without error.
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageAccepted, Value: []byte("not-a-proto")}); err != nil {
+		t.Fatalf("expected poison message to be dropped cleanly, got %v", err)
+	}
+
+	if len(spy.indexed) != 2 {
+		t.Fatalf("expected 2 indexed docs, got %d", len(spy.indexed))
+	}
+	if spy.indexed[0].TextContent != "hello world" || spy.indexed[1].FileName != "quarterly-report.pdf" {
+		t.Fatalf("unexpected indexed docs: %+v", spy.indexed)
+	}
+	if len(spy.deleted) != 1 || spy.deleted[0] != 1001 {
+		t.Fatalf("expected deleted=[1001], got %+v", spy.deleted)
+	}
+}
