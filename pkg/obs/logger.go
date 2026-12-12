@@ -1,0 +1,128 @@
+package obs
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+
+	"github.com/hxf/im-ddd/pkg/config"
+)
+
+type ctxKey int
+
+const (
+	traceIDCtxKey ctxKey = iota + 1
+	loggerCtxKey
+)
+
+// WithTraceID returns a child context carrying traceID for automatic structured log injection.
+func WithTraceID(ctx context.Context, traceID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	traceID = strings.TrimSpace(traceID)
+	if traceID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, traceIDCtxKey, traceID)
+}
+
+// TraceIDFromContext extracts the trace ID stored in ctx, or returns empty string if absent.
+func TraceIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(traceIDCtxKey).(string)
+	return v
+}
+
+// WithLogger attaches a logger to ctx.
+func WithLogger(ctx context.Context, logger *slog.Logger) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if logger == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, loggerCtxKey, logger)
+}
+
+// LoggerFromContext retrieves the logger attached to ctx or falls back to slog.Default().
+func LoggerFromContext(ctx context.Context) *slog.Logger {
+	if ctx != nil {
+		if l, ok := ctx.Value(loggerCtxKey).(*slog.Logger); ok && l != nil {
+			return l
+		}
+	}
+	return slog.Default()
+}
+
+// NewLogger creates a structured slog.Logger configured by cfg writing to os.Stdout.
+func NewLogger(cfg config.LogConfig) *slog.Logger {
+	return NewLoggerWithWriter(cfg, os.Stdout)
+}
+
+// NewLoggerWithWriter creates a structured slog.Logger writing to w (useful for tests or custom sinks).
+func NewLoggerWithWriter(cfg config.LogConfig, w io.Writer) *slog.Logger {
+	if w == nil {
+		w = os.Stdout
+	}
+	opts := &slog.HandlerOptions{
+		Level:     parseLevel(cfg.Level),
+		AddSource: cfg.AddSource,
+	}
+
+	var base slog.Handler
+	switch strings.ToLower(strings.TrimSpace(cfg.Format)) {
+	case "text":
+		base = slog.NewTextHandler(w, opts)
+	default:
+		base = slog.NewJSONHandler(w, opts)
+	}
+
+	wrapped := &traceContextHandler{next: base}
+	logger := slog.New(wrapped)
+	if svc := strings.TrimSpace(cfg.ServiceName); svc != "" {
+		logger = logger.With(slog.String("service", svc))
+	}
+	return logger
+}
+
+func parseLevel(level string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+type traceContextHandler struct {
+	next slog.Handler
+}
+
+func (h *traceContextHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *traceContextHandler) Handle(ctx context.Context, r slog.Record) error {
+	if traceID := TraceIDFromContext(ctx); traceID != "" {
+		r = r.Clone()
+		r.AddAttrs(slog.String("trace_id", traceID))
+	}
+	return h.next.Handle(ctx, r)
+}
+
+func (h *traceContextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &traceContextHandler{next: h.next.WithAttrs(attrs)}
+}
+
+func (h *traceContextHandler) WithGroup(name string) slog.Handler {
+	return &traceContextHandler{next: h.next.WithGroup(name)}
+}
