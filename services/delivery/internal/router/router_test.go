@@ -1,0 +1,925 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+
+	commonv1 "github.com/hxf/im-ddd/api/gen/go/common/v1"
+	conversationv1 "github.com/hxf/im-ddd/api/gen/go/conversation/v1"
+	eventsv1 "github.com/hxf/im-ddd/api/gen/go/events/v1"
+	gatewayv1 "github.com/hxf/im-ddd/api/gen/go/gateway/v1"
+	groupv1 "github.com/hxf/im-ddd/api/gen/go/group/v1"
+	presencev1 "github.com/hxf/im-ddd/api/gen/go/presence/v1"
+	"github.com/hxf/im-ddd/pkg/mq/kafka"
+)
+
+type fakePresenceClient struct {
+	presencev1.PresenceServiceClient
+	mu             sync.Mutex
+	sessions       map[uint64][]*presencev1.OnlineSession
+	queryBatchSize []int
+}
+
+func (f *fakePresenceClient) BatchQueryOnlineSessions(_ context.Context, req *presencev1.BatchQueryOnlineSessionsRequest, _ ...grpc.CallOption) (*presencev1.BatchQueryOnlineSessionsResponse, error) {
+	f.mu.Lock()
+	f.queryBatchSize = append(f.queryBatchSize, len(req.UserIds))
+	f.mu.Unlock()
+
+	users := make([]*presencev1.UserSessions, 0, len(req.UserIds))
+	for _, uid := range req.UserIds {
+		users = append(users, &presencev1.UserSessions{
+			UserId:   uid,
+			Sessions: f.sessions[uid],
+		})
+	}
+	return &presencev1.BatchQueryOnlineSessionsResponse{Users: users}, nil
+}
+
+type fakeGroupFetcher struct {
+	members map[uint64][]uint64
+	modes   map[uint64]commonv1.FanoutMode
+}
+
+func (f *fakeGroupFetcher) ListMemberIDs(_ context.Context, req *groupv1.ListMemberIDsRequest, _ ...grpc.CallOption) (*groupv1.ListMemberIDsResponse, error) {
+	return &groupv1.ListMemberIDsResponse{
+		MemberIds:  f.members[req.GroupId],
+		FanoutMode: f.modes[req.GroupId],
+	}, nil
+}
+
+type fakeGatewayClient struct {
+	gatewayv1.GatewayInternalServiceClient
+	mu      sync.Mutex
+	batches []*gatewayv1.BatchPushRequest
+}
+
+func (f *fakeGatewayClient) BatchPush(_ context.Context, req *gatewayv1.BatchPushRequest, _ ...grpc.CallOption) (*gatewayv1.BatchPushResponse, error) {
+	f.mu.Lock()
+	f.batches = append(f.batches, req)
+	f.mu.Unlock()
+	return &gatewayv1.BatchPushResponse{DeliveredCount: uint32(len(req.Targets))}, nil
+}
+
+func (f *fakeGatewayClient) allTargets() []*gatewayv1.PushTarget {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*gatewayv1.PushTarget
+	for _, b := range f.batches {
+		out = append(out, b.Targets...)
+	}
+	return out
+}
+
+type fakeGatewayResolver struct {
+	clients map[string]gatewayv1.GatewayInternalServiceClient
+}
+
+func (r *fakeGatewayResolver) GetClient(gwID string) (gatewayv1.GatewayInternalServiceClient, bool) {
+	c, ok := r.clients[gwID]
+	return c, ok
+}
+
+func TestRouter_MessageAccepted_MultiDeviceAndOfflineGateway(t *testing.T) {
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			1001: {
+				{UserId: 1001, DeviceId: "dev-sender-1", GatewayId: "gw-1", ConnId: "conn-s1"}, // source device: must NOT receive self-sync
+				{UserId: 1001, DeviceId: "dev-sender-2", GatewayId: "gw-2", ConnId: "conn-s2"}, // other device: MUST receive is_self_sync=true
+			},
+			1002: {
+				{UserId: 1002, DeviceId: "dev-peer-1", GatewayId: "gw-1", ConnId: "conn-p1"},    // recipient on active gw-1
+				{UserId: 1002, DeviceId: "dev-peer-dead", GatewayId: "gw-dead", ConnId: "conn-x"}, // offline gw: skipped
+			},
+		},
+	}
+
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{
+			"gw-1": gw1,
+			"gw-2": gw2,
+		},
+	}
+
+	r := NewRouter(presence, nil, resolver, nil)
+
+	evBytes, _ := proto.Marshal(&eventsv1.MessageAcceptedEvent{
+		Message: &commonv1.MessageItem{
+			MsgId:          90001,
+			ConversationId: "c2c:1001_1002",
+			ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+			Seq:            7,
+			SenderId:       1001,
+		},
+		TargetId:       1002,
+		SourceDeviceId: "dev-sender-1",
+	})
+	envBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId: "evt-1",
+		Payload: evBytes,
+	})
+
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageAccepted, Value: envBytes}); err != nil {
+		t.Fatalf("HandleRecord failed: %v", err)
+	}
+
+	if len(gw1.batches) != 1 || len(gw1.batches[0].Targets) != 1 {
+		t.Fatalf("expected 1 push on gw-1, got %+v", gw1.batches)
+	}
+	t1 := gw1.batches[0].Targets[0]
+	if t1.ConnId != "conn-p1" || t1.Frame.Command != gatewayv1.Command_COMMAND_PUSH_MSG {
+		t.Fatalf("unexpected gw-1 target: %+v", t1)
+	}
+	var push1 gatewayv1.PushMsg
+	if err := proto.Unmarshal(t1.Frame.Payload, &push1); err != nil || push1.IsSelfSync || push1.Message.MsgId != 90001 {
+		t.Fatalf("unexpected gw-1 push payload: %+v err=%v", &push1, err)
+	}
+
+	if len(gw2.batches) != 1 || len(gw2.batches[0].Targets) != 1 {
+		t.Fatalf("expected 1 self-sync push on gw-2, got %+v", gw2.batches)
+	}
+	t2 := gw2.batches[0].Targets[0]
+	if t2.ConnId != "conn-s2" {
+		t.Fatalf("unexpected gw-2 target conn: %s", t2.ConnId)
+	}
+	var push2 gatewayv1.PushMsg
+	if err := proto.Unmarshal(t2.Frame.Payload, &push2); err != nil || !push2.IsSelfSync {
+		t.Fatalf("expected is_self_sync=true on gw-2, got %+v err=%v", &push2, err)
+	}
+}
+
+func TestRouter_GroupMessage_WriteFanout_PushesFullMsg(t *testing.T) {
+	const groupID uint64 = 7283910421889088801
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			1001: {
+				{UserId: 1001, DeviceId: "dev-s1", GatewayId: "gw-1", ConnId: "conn-s1"}, // sending device: excluded
+				{UserId: 1001, DeviceId: "dev-s2", GatewayId: "gw-2", ConnId: "conn-s2"}, // self-sync device
+			},
+			1002: {
+				{UserId: 1002, DeviceId: "dev-m2", GatewayId: "gw-1", ConnId: "conn-m2"},
+			},
+			1003: {
+				{UserId: 1003, DeviceId: "dev-m3", GatewayId: "gw-2", ConnId: "conn-m3"},
+			},
+		},
+	}
+	groups := &fakeGroupFetcher{
+		members: map[uint64][]uint64{groupID: {1001, 1002, 1003}},
+		modes:   map[uint64]commonv1.FanoutMode{groupID: commonv1.FanoutMode_FANOUT_MODE_WRITE},
+	}
+
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1, "gw-2": gw2},
+	}
+
+	r := NewRouter(presence, groups, resolver, nil)
+
+	evBytes, _ := proto.Marshal(&eventsv1.MessageAcceptedEvent{
+		Message: &commonv1.MessageItem{
+			MsgId:          99001,
+			ConversationId: "grp:7283910421889088801",
+			ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_GROUP,
+			Seq:            15,
+			SenderId:       1001,
+			CreatedAtMs:    1700000001000,
+		},
+		TargetId:       groupID,
+		FanoutMode:     commonv1.FanoutMode_FANOUT_MODE_UNSPECIFIED, // should fall back to group-svc FanoutMode
+		SourceDeviceId: "dev-s1",
+	})
+	envBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId: "evt-grp-write-1",
+		Payload: evBytes,
+	})
+
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageAccepted, Value: envBytes}); err != nil {
+		t.Fatalf("HandleRecord failed: %v", err)
+	}
+
+	t1 := gw1.allTargets()
+	if len(t1) != 1 || t1[0].ConnId != "conn-m2" || t1[0].Frame.Command != gatewayv1.Command_COMMAND_PUSH_MSG {
+		t.Fatalf("expected 1 PUSH_MSG for conn-m2 on gw-1, got %+v", t1)
+	}
+	var pushM2 gatewayv1.PushMsg
+	if err := proto.Unmarshal(t1[0].Frame.Payload, &pushM2); err != nil || pushM2.IsSelfSync || pushM2.Message.Seq != 15 {
+		t.Fatalf("unexpected push payload for member 1002: %+v err=%v", &pushM2, err)
+	}
+
+	t2 := gw2.allTargets()
+	if len(t2) != 2 {
+		t.Fatalf("expected 2 PUSH_MSG targets on gw-2 (conn-s2 and conn-m3), got %+v", t2)
+	}
+	seenSelf := false
+	seenPeer := false
+	for _, tgt := range t2 {
+		if tgt.Frame.Command != gatewayv1.Command_COMMAND_PUSH_MSG {
+			t.Fatalf("expected COMMAND_PUSH_MSG, got %v", tgt.Frame.Command)
+		}
+		var pm gatewayv1.PushMsg
+		if err := proto.Unmarshal(tgt.Frame.Payload, &pm); err != nil {
+			t.Fatalf("unmarshal PushMsg: %v", err)
+		}
+		switch tgt.ConnId {
+		case "conn-s2":
+			if !pm.IsSelfSync {
+				t.Fatalf("expected is_self_sync=true for sender other device conn-s2")
+			}
+			seenSelf = true
+		case "conn-m3":
+			if pm.IsSelfSync {
+				t.Fatalf("expected is_self_sync=false for member conn-m3")
+			}
+			seenPeer = true
+		default:
+			t.Fatalf("unexpected conn_id on gw-2: %s", tgt.ConnId)
+		}
+	}
+	if !seenSelf || !seenPeer {
+		t.Fatalf("missing expected targets on gw-2: seenSelf=%v seenPeer=%v", seenSelf, seenPeer)
+	}
+}
+
+func TestRouter_GroupMessage_ReadFanout_SendsSyncNotifyAndBatchesPresence(t *testing.T) {
+	const groupID uint64 = 7283910421889088802
+	// Create 601 group members to verify 500-user presence batching.
+	memberIDs := make([]uint64, 0, 601)
+	for i := uint64(1); i <= 601; i++ {
+		memberIDs = append(memberIDs, 2000+i)
+	}
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			2001: {
+				{UserId: 2001, DeviceId: "dev-sender-src", GatewayId: "gw-1", ConnId: "conn-src"}, // excluded
+				{UserId: 2001, DeviceId: "dev-sender-alt", GatewayId: "gw-1", ConnId: "conn-alt"}, // receives SyncNotify
+			},
+			2601: {
+				{UserId: 2601, DeviceId: "dev-tail", GatewayId: "gw-2", ConnId: "conn-tail"}, // in second presence batch
+			},
+		},
+	}
+	groups := &fakeGroupFetcher{
+		members: map[uint64][]uint64{groupID: memberIDs},
+		modes:   map[uint64]commonv1.FanoutMode{groupID: commonv1.FanoutMode_FANOUT_MODE_WRITE}, // overridden by ev.FanoutMode
+	}
+
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1, "gw-2": gw2},
+	}
+
+	r := NewRouter(presence, groups, resolver, nil)
+
+	evBytes, _ := proto.Marshal(&eventsv1.MessageAcceptedEvent{
+		Message: &commonv1.MessageItem{
+			MsgId:          99002,
+			ConversationId: "grp:7283910421889088802",
+			ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_GROUP,
+			Seq:            42,
+			SenderId:       2001,
+			CreatedAtMs:    1700000002000,
+		},
+		TargetId:       groupID,
+		FanoutMode:     commonv1.FanoutMode_FANOUT_MODE_READ, // explicit read fanout takes precedence
+		SourceDeviceId: "dev-sender-src",
+	})
+	envBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId: "evt-grp-read-1",
+		Payload: evBytes,
+	})
+
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageAccepted, Value: envBytes}); err != nil {
+		t.Fatalf("HandleRecord failed: %v", err)
+	}
+
+	// Verify presence was queried in 2 batches: 500 + 101.
+	if len(presence.queryBatchSize) != 2 || presence.queryBatchSize[0] != 500 || presence.queryBatchSize[1] != 101 {
+		t.Fatalf("expected presence batches [500 101], got %v", presence.queryBatchSize)
+	}
+
+	// Verify BOTH gw-1 (sender alt device) and gw-2 (member 2601) received COMMAND_SYNC_NOTIFY and NOT COMMAND_PUSH_MSG.
+	for name, cli := range map[string]*fakeGatewayClient{"gw-1": gw1, "gw-2": gw2} {
+		targets := cli.allTargets()
+		if len(targets) != 1 {
+			t.Fatalf("expected 1 SyncNotify on %s, got %+v", name, targets)
+		}
+		if targets[0].Frame.Command != gatewayv1.Command_COMMAND_SYNC_NOTIFY {
+			t.Fatalf("expected COMMAND_SYNC_NOTIFY on %s, got %v", name, targets[0].Frame.Command)
+		}
+		var notify gatewayv1.SyncNotify
+		if err := proto.Unmarshal(targets[0].Frame.Payload, &notify); err != nil {
+			t.Fatalf("unmarshal SyncNotify on %s: %v", name, err)
+		}
+		if notify.ConversationId != "grp:7283910421889088802" || notify.MaxSeq != 42 || notify.UpdatedAtMs != 1700000002000 {
+			t.Fatalf("unexpected SyncNotify payload on %s: %+v", name, &notify)
+		}
+	}
+	if gw1.allTargets()[0].ConnId != "conn-alt" {
+		t.Fatalf("expected conn-alt on gw-1, got %s", gw1.allTargets()[0].ConnId)
+	}
+	if gw2.allTargets()[0].ConnId != "conn-tail" {
+		t.Fatalf("expected conn-tail on gw-2, got %s", gw2.allTargets()[0].ConnId)
+	}
+}
+
+func TestRouter_RelationEvents_SystemNotify(t *testing.T) {
+	const (
+		uidA uint64 = 7283910421889024001
+		uidB uint64 = 7283910421889024002
+	)
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			uidA: {{UserId: uidA, DeviceId: "dev-a", GatewayId: "gw-1", ConnId: "conn-a"}},
+			uidB: {{UserId: uidB, DeviceId: "dev-b", GatewayId: "gw-2", ConnId: "conn-b"}},
+		},
+	}
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1, "gw-2": gw2},
+	}
+	r := NewRouter(presence, nil, resolver, nil)
+
+	// 1. FRIEND_REQUEST -> only to_user_id (uidB) receives SystemNotify
+	reqEvBytes, _ := proto.Marshal(&eventsv1.RelationChangedEvent{
+		Action:     "FRIEND_REQUEST",
+		FromUserId: uidA,
+		ToUserId:   uidB,
+		Message:    "hi, let's connect",
+	})
+	reqEnvBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId:      "evt-rel-1",
+		OccurredAtMs: 1700000003000,
+		Payload:      reqEvBytes,
+	})
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicRelationEvents, Value: reqEnvBytes}); err != nil {
+		t.Fatalf("HandleRecord FRIEND_REQUEST failed: %v", err)
+	}
+	if len(gw1.allTargets()) != 0 {
+		t.Fatalf("expected 0 pushes on gw-1 for FRIEND_REQUEST, got %d", len(gw1.allTargets()))
+	}
+	tB := gw2.allTargets()
+	if len(tB) != 1 || tB[0].Frame.Command != gatewayv1.Command_COMMAND_SYSTEM_NOTIFY {
+		t.Fatalf("expected 1 SYSTEM_NOTIFY on gw-2, got %+v", tB)
+	}
+	var sysReq gatewayv1.SystemNotify
+	if err := proto.Unmarshal(tB[0].Frame.Payload, &sysReq); err != nil {
+		t.Fatalf("unmarshal SystemNotify: %v", err)
+	}
+	if sysReq.EventType != "relation.friend_request" || sysReq.OccurredAtMs != 1700000003000 {
+		t.Fatalf("unexpected SystemNotify header: %+v", &sysReq)
+	}
+	var params map[string]any
+	if err := json.Unmarshal(sysReq.ParamsJson, &params); err != nil {
+		t.Fatalf("unmarshal params_json: %v", err)
+	}
+	if params["from_user_id"] != "7283910421889024001" || params["to_user_id"] != "7283910421889024002" || params["message"] != "hi, let's connect" {
+		t.Fatalf("unexpected relation params_json: %+v", params)
+	}
+
+	// 2. FRIEND_ACCEPTED -> both from_user_id and to_user_id receive SystemNotify
+	accEvBytes, _ := proto.Marshal(&eventsv1.RelationChangedEvent{
+		Action:     "FRIEND_ACCEPTED",
+		FromUserId: uidA,
+		ToUserId:   uidB,
+		Message:    "",
+	})
+	accEnvBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId:      "evt-rel-2",
+		OccurredAtMs: 1700000004000,
+		Payload:      accEvBytes,
+	})
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicRelationEvents, Value: accEnvBytes}); err != nil {
+		t.Fatalf("HandleRecord FRIEND_ACCEPTED failed: %v", err)
+	}
+	if len(gw1.allTargets()) != 1 || len(gw2.allTargets()) != 2 {
+		t.Fatalf("expected FRIEND_ACCEPTED to notify both users; gw1=%d gw2=%d", len(gw1.allTargets()), len(gw2.allTargets()))
+	}
+	var sysAcc gatewayv1.SystemNotify
+	_ = proto.Unmarshal(gw1.allTargets()[0].Frame.Payload, &sysAcc)
+	if sysAcc.EventType != "relation.friend_accepted" {
+		t.Fatalf("expected event_type relation.friend_accepted, got %s", sysAcc.EventType)
+	}
+}
+
+func TestRouter_GroupEvents_MemberChangedAndScaleModeChanged(t *testing.T) {
+	const (
+		groupID uint64 = 7283910421889088809
+		ownerID uint64 = 7283910421889024001
+		uid2    uint64 = 7283910421889024002
+	)
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			ownerID: {{UserId: ownerID, DeviceId: "dev-1", GatewayId: "gw-1", ConnId: "conn-1"}},
+			uid2:    {{UserId: uid2, DeviceId: "dev-2", GatewayId: "gw-2", ConnId: "conn-2"}},
+		},
+	}
+	groups := &fakeGroupFetcher{
+		members: map[uint64][]uint64{groupID: {ownerID, uid2}},
+		modes:   map[uint64]commonv1.FanoutMode{groupID: commonv1.FanoutMode_FANOUT_MODE_READ},
+	}
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1, "gw-2": gw2},
+	}
+	r := NewRouter(presence, groups, resolver, nil)
+
+	// 1. im.group.member_changed.v1 -> notifies affected member_ids ([uid2])
+	mcBytes, _ := proto.Marshal(&eventsv1.GroupMemberChangedEvent{
+		GroupId:     groupID,
+		Action:      "JOINED",
+		OperatorId:  ownerID,
+		MemberIds:   []uint64{uid2},
+		MemberCount: 2,
+	})
+	mcEnv, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId:      "evt-grp-mc-1",
+		EventType:    EventTypeGroupMemberChanged,
+		OccurredAtMs: 1700000005000,
+		Payload:      mcBytes,
+	})
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicGroupEvents, Value: mcEnv}); err != nil {
+		t.Fatalf("HandleRecord member_changed failed: %v", err)
+	}
+	if len(gw1.allTargets()) != 0 || len(gw2.allTargets()) != 1 {
+		t.Fatalf("expected only uid2 (gw-2) notified for JOINED, got gw1=%d gw2=%d", len(gw1.allTargets()), len(gw2.allTargets()))
+	}
+	var sysMC gatewayv1.SystemNotify
+	_ = proto.Unmarshal(gw2.allTargets()[0].Frame.Payload, &sysMC)
+	if sysMC.EventType != "group.joined" {
+		t.Fatalf("expected group.joined, got %s", sysMC.EventType)
+	}
+	var mcParams map[string]any
+	if err := json.Unmarshal(sysMC.ParamsJson, &mcParams); err != nil {
+		t.Fatalf("unmarshal member_changed params_json: %v", err)
+	}
+	if mcParams["group_id"] != "7283910421889088809" || mcParams["operator_id"] != "7283910421889024001" || mcParams["action"] != "JOINED" {
+		t.Fatalf("unexpected member_changed params: %+v", mcParams)
+	}
+
+	// 2. im.group.scale_mode_changed.v1 -> fetches group members and notifies all online members
+	smBytes, _ := proto.Marshal(&eventsv1.GroupScaleModeChangedEvent{
+		GroupId:     groupID,
+		OldMode:     commonv1.FanoutMode_FANOUT_MODE_WRITE,
+		NewMode:     commonv1.FanoutMode_FANOUT_MODE_READ,
+		MemberCount: 501,
+	})
+	smEnv, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId:      "evt-grp-sm-1",
+		EventType:    EventTypeGroupScaleModeChanged,
+		OccurredAtMs: 1700000006000,
+		Payload:      smBytes,
+	})
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicGroupEvents, Value: smEnv}); err != nil {
+		t.Fatalf("HandleRecord scale_mode_changed failed: %v", err)
+	}
+	if len(gw1.allTargets()) != 1 || len(gw2.allTargets()) != 2 {
+		t.Fatalf("expected both online members notified for scale_mode_changed, got gw1=%d gw2=%d", len(gw1.allTargets()), len(gw2.allTargets()))
+	}
+	var sysSM gatewayv1.SystemNotify
+	_ = proto.Unmarshal(gw1.allTargets()[0].Frame.Payload, &sysSM)
+	if sysSM.EventType != "group.scale_mode_changed" {
+		t.Fatalf("expected group.scale_mode_changed, got %s", sysSM.EventType)
+	}
+	var smParams map[string]any
+	if err := json.Unmarshal(sysSM.ParamsJson, &smParams); err != nil {
+		t.Fatalf("unmarshal scale_mode_changed params_json: %v", err)
+	}
+	if smParams["group_id"] != "7283910421889088809" || smParams["old_mode"] != "FANOUT_MODE_WRITE" || smParams["new_mode"] != "FANOUT_MODE_READ" {
+		t.Fatalf("unexpected scale_mode_changed params: %+v", smParams)
+	}
+}
+
+func TestRouter_ConversationRead_SelfSyncAndPeerReceipt(t *testing.T) {
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			1001: {
+				{UserId: 1001, DeviceId: "dev-a1", GatewayId: "gw-1", ConnId: "conn-a1"},
+				{UserId: 1001, DeviceId: "dev-a2", GatewayId: "gw-1", ConnId: "conn-a2"},
+			},
+			1002: {
+				{UserId: 1002, DeviceId: "dev-b1", GatewayId: "gw-2", ConnId: "conn-b1"},
+			},
+		},
+	}
+
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{
+			"gw-1": gw1,
+			"gw-2": gw2,
+		},
+	}
+
+	r := NewRouter(presence, nil, resolver, nil)
+
+	evBytes, _ := proto.Marshal(&eventsv1.ConversationReadEvent{
+		UserId:         1001,
+		ConversationId: "c2c:1001_1002",
+		ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+		PeerId:         1002,
+		ReadSeq:        12,
+		SourceDeviceId: "dev-a1",
+		ReadAtMs:       1700000000000,
+	})
+	envBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId: "evt-read-1",
+		Payload: evBytes,
+	})
+
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicConversationRead, Value: envBytes}); err != nil {
+		t.Fatalf("HandleRecord read failed: %v", err)
+	}
+
+	// gw-1 should only receive self-sync for conn-a2
+	if len(gw1.batches) != 1 || len(gw1.batches[0].Targets) != 1 || gw1.batches[0].Targets[0].ConnId != "conn-a2" {
+		t.Fatalf("unexpected gw-1 read targets: %+v", gw1.batches)
+	}
+	var selfReceipt gatewayv1.ReadReceiptNotify
+	if err := proto.Unmarshal(gw1.batches[0].Targets[0].Frame.Payload, &selfReceipt); err != nil {
+		t.Fatalf("unmarshal self receipt: %v", err)
+	}
+	if !selfReceipt.IsSelfSync || selfReceipt.ReadSeq != 12 || selfReceipt.ReaderUserId != 1001 {
+		t.Fatalf("unexpected self receipt: %+v", &selfReceipt)
+	}
+
+	// gw-2 should receive peer receipt for conn-b1
+	if len(gw2.batches) != 1 || len(gw2.batches[0].Targets) != 1 || gw2.batches[0].Targets[0].ConnId != "conn-b1" {
+		t.Fatalf("unexpected gw-2 read targets: %+v", gw2.batches)
+	}
+	var peerReceipt gatewayv1.ReadReceiptNotify
+	if err := proto.Unmarshal(gw2.batches[0].Targets[0].Frame.Payload, &peerReceipt); err != nil {
+		t.Fatalf("unmarshal peer receipt: %v", err)
+	}
+	if peerReceipt.IsSelfSync || peerReceipt.ReadSeq != 12 || peerReceipt.ReaderUserId != 1001 {
+		t.Fatalf("unexpected peer receipt: %+v", &peerReceipt)
+	}
+}
+
+type fakeMuteFetcher struct {
+	mu          sync.Mutex
+	mutedByUser map[uint64]bool
+	err         error
+	calls       []*conversationv1.GetUserMuteStatusRequest
+}
+
+func (f *fakeMuteFetcher) GetUserMuteStatus(_ context.Context, req *conversationv1.GetUserMuteStatusRequest, _ ...grpc.CallOption) (*conversationv1.GetUserMuteStatusResponse, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, req)
+	f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	res := make(map[uint64]bool, len(req.UserIds))
+	for _, uid := range req.UserIds {
+		res[uid] = f.mutedByUser[uid]
+	}
+	return &conversationv1.GetUserMuteStatusResponse{MutedByUser: res}, nil
+}
+
+type publishedOfflineRecord struct {
+	topic        string
+	partitionKey string
+	value        []byte
+}
+
+type fakeOfflinePublisher struct {
+	mu      sync.Mutex
+	records []publishedOfflineRecord
+}
+
+func (f *fakeOfflinePublisher) Publish(_ context.Context, topic, partitionKey string, value []byte) error {
+	f.mu.Lock()
+	f.records = append(f.records, publishedOfflineRecord{
+		topic:        topic,
+		partitionKey: partitionKey,
+		value:        append([]byte(nil), value...),
+	})
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeOfflinePublisher) snapshot() []publishedOfflineRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]publishedOfflineRecord, len(f.records))
+	copy(out, f.records)
+	return out
+}
+
+func TestRouter_MessageRecalled_SingleAndGroup_PushesRecallNotify(t *testing.T) {
+	const (
+		uidA    uint64 = 1001
+		uidB    uint64 = 1002
+		uidC    uint64 = 1003
+		groupID uint64 = 88001
+	)
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			uidA: {{UserId: uidA, DeviceId: "dev-a", GatewayId: "gw-1", ConnId: "conn-a"}},
+			uidB: {{UserId: uidB, DeviceId: "dev-b", GatewayId: "gw-2", ConnId: "conn-b"}},
+			uidC: {{UserId: uidC, DeviceId: "dev-c", GatewayId: "gw-2", ConnId: "conn-c"}},
+		},
+	}
+	groups := &fakeGroupFetcher{
+		members: map[uint64][]uint64{groupID: {uidA, uidB, uidC}},
+	}
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1, "gw-2": gw2},
+	}
+	r := NewRouter(presence, groups, resolver, nil)
+
+	// 1. Single chat recall -> pushes COMMAND_RECALL_NOTIFY to both sender (uidA) and target (uidB).
+	singleRecalledBytes, _ := proto.Marshal(&eventsv1.MessageRecalledEvent{
+		ConversationId: "c2c:1001_1002",
+		ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+		TargetId:       uidB,
+		MsgId:          77001,
+		Seq:            9,
+		SenderId:       uidA,
+		OperatorId:     uidA,
+		RecalledAtMs:   1700000100000,
+	})
+	singleEnvBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId:   "evt-recall-single-1",
+		EventType: EventTypeMessageRecalled,
+		Payload:   singleRecalledBytes,
+	})
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageRecalled, Value: singleEnvBytes}); err != nil {
+		t.Fatalf("HandleRecord single recall failed: %v", err)
+	}
+
+	if len(gw1.allTargets()) != 1 || gw1.allTargets()[0].ConnId != "conn-a" || gw1.allTargets()[0].Frame.Command != gatewayv1.Command_COMMAND_RECALL_NOTIFY {
+		t.Fatalf("expected 1 COMMAND_RECALL_NOTIFY on gw-1 for conn-a, got %+v", gw1.allTargets())
+	}
+	if len(gw2.allTargets()) != 1 || gw2.allTargets()[0].ConnId != "conn-b" || gw2.allTargets()[0].Frame.Command != gatewayv1.Command_COMMAND_RECALL_NOTIFY {
+		t.Fatalf("expected 1 COMMAND_RECALL_NOTIFY on gw-2 for conn-b, got %+v", gw2.allTargets())
+	}
+	var rn gatewayv1.RecallNotify
+	if err := proto.Unmarshal(gw2.allTargets()[0].Frame.Payload, &rn); err != nil {
+		t.Fatalf("unmarshal RecallNotify: %v", err)
+	}
+	if rn.ConversationId != "c2c:1001_1002" || rn.MsgId != 77001 || rn.Seq != 9 || rn.OperatorId != uidA || rn.RecalledAtMs != 1700000100000 {
+		t.Fatalf("unexpected RecallNotify payload: %+v", &rn)
+	}
+
+	// 2. Group chat recall -> pushes COMMAND_RECALL_NOTIFY to all group members (uidA, uidB, uidC).
+	gw1.batches = nil
+	gw2.batches = nil
+	grpRecalledBytes, _ := proto.Marshal(&eventsv1.MessageRecalledEvent{
+		ConversationId: "grp:88001",
+		ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_GROUP,
+		TargetId:       groupID,
+		MsgId:          77002,
+		Seq:            21,
+		SenderId:       uidB,
+		OperatorId:     uidA,
+		RecalledAtMs:   1700000200000,
+	})
+	grpEnvBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId:   "evt-recall-group-1",
+		EventType: EventTypeMessageRecalled,
+		Payload:   grpRecalledBytes,
+	})
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageRecalled, Value: grpEnvBytes}); err != nil {
+		t.Fatalf("HandleRecord group recall failed: %v", err)
+	}
+	if len(gw1.allTargets()) != 1 || len(gw2.allTargets()) != 2 {
+		t.Fatalf("expected 1 target on gw-1 and 2 on gw-2 for group recall, got gw1=%d gw2=%d", len(gw1.allTargets()), len(gw2.allTargets()))
+	}
+	for _, tgt := range append(gw1.allTargets(), gw2.allTargets()...) {
+		if tgt.Frame.Command != gatewayv1.Command_COMMAND_RECALL_NOTIFY {
+			t.Fatalf("expected COMMAND_RECALL_NOTIFY, got %v", tgt.Frame.Command)
+		}
+		var grn gatewayv1.RecallNotify
+		if err := proto.Unmarshal(tgt.Frame.Payload, &grn); err != nil || grn.MsgId != 77002 || grn.OperatorId != uidA {
+			t.Fatalf("unexpected group RecallNotify: %+v err=%v", &grn, err)
+		}
+	}
+}
+
+func TestRouter_OfflinePush_GroupWrite_MuteAndOnlineFiltering(t *testing.T) {
+	const groupID uint64 = 90001
+	// 1001: sender (offline -> excluded as sender)
+	// 1002: online on active gw-1 -> excluded from offline push
+	// 1003: only has stale session on inactive gw-dead, unmuted -> MUST publish offline push
+	// 1004: completely offline, muted -> MUST be skipped
+	// 1005: completely offline, unmuted -> MUST publish offline push
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			1002: {{UserId: 1002, DeviceId: "dev-2", GatewayId: "gw-1", ConnId: "conn-2"}},
+			1003: {{UserId: 1003, DeviceId: "dev-3", GatewayId: "gw-dead", ConnId: "conn-dead"}},
+		},
+	}
+	groups := &fakeGroupFetcher{
+		members: map[uint64][]uint64{groupID: {1001, 1002, 1003, 1004, 1005}},
+		modes:   map[uint64]commonv1.FanoutMode{groupID: commonv1.FanoutMode_FANOUT_MODE_WRITE},
+	}
+	gw1 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1},
+	}
+	muteFetcher := &fakeMuteFetcher{
+		mutedByUser: map[uint64]bool{
+			1003: false,
+			1004: true,
+			1005: false,
+		},
+	}
+	offlinePub := &fakeOfflinePublisher{}
+
+	r := NewRouter(
+		presence,
+		groups,
+		resolver,
+		nil,
+		WithMuteStatusFetcher(muteFetcher),
+		WithOfflinePushPublisher(offlinePub),
+	)
+
+	longText := strings.Repeat("你", 80)
+	evBytes, _ := proto.Marshal(&eventsv1.MessageAcceptedEvent{
+		Message: &commonv1.MessageItem{
+			MsgId:          88801,
+			ConversationId: "grp:90001",
+			ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_GROUP,
+			Seq:            5,
+			SenderId:       1001,
+			MsgType:        commonv1.MessageType_MESSAGE_TYPE_TEXT,
+			Payload: &commonv1.MessagePayload{
+				Body: &commonv1.MessagePayload_Text{
+					Text: &commonv1.TextBody{Content: longText},
+				},
+			},
+		},
+		TargetId:   groupID,
+		FanoutMode: commonv1.FanoutMode_FANOUT_MODE_WRITE,
+	})
+	envBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+		EventId: "evt-offline-grp-1",
+		TraceId: "trace-offline-1",
+		Payload: evBytes,
+	})
+
+	if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageAccepted, Value: envBytes}); err != nil {
+		t.Fatalf("HandleRecord failed: %v", err)
+	}
+
+	// Online user 1002 got pushed via gw-1
+	if len(gw1.allTargets()) != 1 || gw1.allTargets()[0].ConnId != "conn-2" {
+		t.Fatalf("expected 1 push on gw-1 for online user 1002, got %+v", gw1.allTargets())
+	}
+
+	// Only unmuted offline users 1003 and 1005 should receive offline push events
+	recs := offlinePub.snapshot()
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 offline push records (1003, 1005), got %d", len(recs))
+	}
+
+	gotUsers := make(map[uint64]*eventsv1.OfflinePushEvent)
+	for _, rec := range recs {
+		if rec.topic != TopicPushOffline {
+			t.Fatalf("expected topic %s, got %s", TopicPushOffline, rec.topic)
+		}
+		var env eventsv1.EventEnvelope
+		if err := proto.Unmarshal(rec.value, &env); err != nil {
+			t.Fatalf("unmarshal EventEnvelope: %v", err)
+		}
+		if env.EventType != EventTypeOfflinePush || env.EventId == "" || env.AggregateId != rec.partitionKey {
+			t.Fatalf("unexpected offline EventEnvelope: %+v key=%s", &env, rec.partitionKey)
+		}
+		var pushEv eventsv1.OfflinePushEvent
+		if err := proto.Unmarshal(env.Payload, &pushEv); err != nil {
+			t.Fatalf("unmarshal OfflinePushEvent: %v", err)
+		}
+		if pushEv.ConversationId != "grp:90001" || pushEv.MsgId != 88801 {
+			t.Fatalf("unexpected OfflinePushEvent metadata: %+v", &pushEv)
+		}
+		if len([]rune(pushEv.Body)) != 64 {
+			t.Fatalf("expected body truncated to 64 runes, got %d runes", len([]rune(pushEv.Body)))
+		}
+		gotUsers[pushEv.UserId] = &pushEv
+	}
+
+	if _, ok := gotUsers[1003]; !ok {
+		t.Fatalf("expected offline push for user 1003 (dead gateway)")
+	}
+	if _, ok := gotUsers[1005]; !ok {
+		t.Fatalf("expected offline push for user 1005 (offline unmuted)")
+	}
+	if _, ok := gotUsers[1004]; ok {
+		t.Fatalf("muted user 1004 must NOT receive offline push")
+	}
+	if _, ok := gotUsers[1002]; ok {
+		t.Fatalf("online user 1002 must NOT receive offline push")
+	}
+	if _, ok := gotUsers[1001]; ok {
+		t.Fatalf("sender 1001 must NOT receive offline push")
+	}
+}
+
+func TestRouter_OfflinePush_SingleChat_MediaBodiesAndMuteFallback(t *testing.T) {
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			1001: {{UserId: 1001, DeviceId: "dev-1", GatewayId: "gw-1", ConnId: "conn-1"}},
+			// 1002 is completely offline
+		},
+	}
+	gw1 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1},
+	}
+	// Simulate conversation-svc error -> must degrade to unmuted and still publish offline push.
+	muteFetcher := &fakeMuteFetcher{err: errors.New("conversation-svc unavailable")}
+	offlinePub := &fakeOfflinePublisher{}
+
+	r := NewRouter(
+		presence,
+		nil,
+		resolver,
+		nil,
+		WithMuteStatusFetcher(muteFetcher),
+		WithOfflinePushPublisher(offlinePub),
+	)
+
+	cases := []struct {
+		name     string
+		msgType  commonv1.MessageType
+		payload  *commonv1.MessagePayload
+		wantBody string
+	}{
+		{
+			name:     "image",
+			msgType:  commonv1.MessageType_MESSAGE_TYPE_IMAGE,
+			payload:  &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Image{Image: &commonv1.ImageBody{MediaId: "m1"}}},
+			wantBody: "[图片]",
+		},
+		{
+			name:     "voice",
+			msgType:  commonv1.MessageType_MESSAGE_TYPE_VOICE,
+			payload:  &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Voice{Voice: &commonv1.VoiceBody{MediaId: "m2"}}},
+			wantBody: "[语音]",
+		},
+		{
+			name:     "file",
+			msgType:  commonv1.MessageType_MESSAGE_TYPE_FILE,
+			payload:  &commonv1.MessagePayload{Body: &commonv1.MessagePayload_File{File: &commonv1.FileBody{MediaId: "m3", FileName: "spec.pdf"}}},
+			wantBody: "[文件]",
+		},
+	}
+
+	for i, tc := range cases {
+		evBytes, _ := proto.Marshal(&eventsv1.MessageAcceptedEvent{
+			Message: &commonv1.MessageItem{
+				MsgId:          uint64(50000 + i),
+				ConversationId: "c2c:1001_1002",
+				ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+				Seq:            uint64(i + 1),
+				SenderId:       1001,
+				MsgType:        tc.msgType,
+				Payload:        tc.payload,
+			},
+			TargetId:       1002,
+			SourceDeviceId: "dev-1",
+		})
+		envBytes, _ := proto.Marshal(&eventsv1.EventEnvelope{
+			EventId: "evt-single-" + tc.name,
+			Payload: evBytes,
+		})
+		if err := r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageAccepted, Value: envBytes}); err != nil {
+			t.Fatalf("HandleRecord %s failed: %v", tc.name, err)
+		}
+	}
+
+	recs := offlinePub.snapshot()
+	if len(recs) != len(cases) {
+		t.Fatalf("expected %d offline push records, got %d", len(cases), len(recs))
+	}
+	for i, tc := range cases {
+		if recs[i].partitionKey != "1002" {
+			t.Fatalf("case %s: expected partitionKey 1002, got %s", tc.name, recs[i].partitionKey)
+		}
+		var env eventsv1.EventEnvelope
+		_ = proto.Unmarshal(recs[i].value, &env)
+		var pushEv eventsv1.OfflinePushEvent
+		_ = proto.Unmarshal(env.Payload, &pushEv)
+		if pushEv.UserId != 1002 || pushEv.Body != tc.wantBody {
+			t.Fatalf("case %s: expected user=1002 body=%q, got user=%d body=%q", tc.name, tc.wantBody, pushEv.UserId, pushEv.Body)
+		}
+	}
+}

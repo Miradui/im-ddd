@@ -1,0 +1,543 @@
+package ws
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	commonv1 "github.com/hxf/im-ddd/api/gen/go/common/v1"
+	conversationv1 "github.com/hxf/im-ddd/api/gen/go/conversation/v1"
+	gatewayv1 "github.com/hxf/im-ddd/api/gen/go/gateway/v1"
+	messagev1 "github.com/hxf/im-ddd/api/gen/go/message/v1"
+	presencev1 "github.com/hxf/im-ddd/api/gen/go/presence/v1"
+	"github.com/hxf/im-ddd/pkg/obs"
+	"github.com/hxf/im-ddd/services/gateway/internal/auth"
+	"github.com/hxf/im-ddd/services/gateway/internal/connmgr"
+)
+
+const (
+	authTimeout              = 10 * time.Second
+	readTimeout              = 90 * time.Second
+	writeTimeout             = 10 * time.Second
+	heartbeatRefreshInterval = 30 * time.Second
+	maxFrameBytes            = 1 << 20 // 1 MiB
+)
+
+var (
+	clientAcksTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "im_gateway_client_acks_total",
+		Help: "Total COMMAND_CLIENT_ACK frames received by gateway.",
+	})
+	framesReceivedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "im_gateway_frames_received_total",
+		Help: "Total inbound WebSocket frames by command.",
+	}, []string{"command"})
+	rateLimitedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "im_gateway_rate_limited_total",
+		Help: "Total inbound frames rejected by the per-connection token bucket rate limiter.",
+	})
+)
+
+// Dependencies bundles backend clients and collaborators used by the WebSocket handler.
+type Dependencies struct {
+	GatewayID      string
+	ConnMgr        *connmgr.Manager
+	Auth           auth.TokenValidator
+	Presence       presencev1.PresenceServiceClient
+	Message        messagev1.MessageServiceClient
+	Conversation   conversationv1.ConversationServiceClient
+	Logger         *slog.Logger
+	RateLimitRPS   float64
+	RateLimitBurst int
+}
+
+// Handler upgrades HTTP connections to WebSocket and manages frame lifecycle per connection.
+type Handler struct {
+	deps     Dependencies
+	upgrader websocket.Upgrader
+}
+
+// NewHandler creates a WebSocket Handler allowing cross-origin local development connections.
+func NewHandler(deps Dependencies) *Handler {
+	if deps.Logger == nil {
+		deps.Logger = slog.Default()
+	}
+	return &Handler{
+		deps: deps,
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			CheckOrigin:     func(_ *http.Request) bool { return true },
+		},
+	}
+}
+
+// ServeHTTP upgrades the HTTP request to WebSocket and starts independent read/write goroutines.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	wsConn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		h.deps.Logger.Warn("gateway: websocket upgrade failed", slog.Any("error", err))
+		return
+	}
+
+	connID := uuid.NewString()
+	conn := connmgr.NewConn(connID, connmgr.DefaultSendBufferSize, func() {
+		_ = wsConn.Close()
+	})
+
+	wsConn.SetReadLimit(maxFrameBytes)
+	wsConn.SetPongHandler(func(string) error {
+		return wsConn.SetReadDeadline(time.Now().Add(readTimeout))
+	})
+
+	go h.writeLoop(wsConn, conn)
+	go h.readLoop(wsConn, conn)
+}
+
+func (h *Handler) writeLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
+	defer conn.Close()
+
+	writeRaw := func(raw []byte) error {
+		_ = wsConn.SetWriteDeadline(time.Now().Add(writeTimeout))
+		return wsConn.WriteMessage(websocket.BinaryMessage, raw)
+	}
+
+	writeClose := func() {
+		_ = wsConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_ = wsConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+	}
+
+	for {
+		// Prioritize kick frames so KickNotify is flushed immediately even under queue saturation.
+		select {
+		case kickRaw := <-conn.KickCh():
+			_ = writeRaw(kickRaw)
+			writeClose()
+			return
+		default:
+		}
+
+		select {
+		case kickRaw := <-conn.KickCh():
+			_ = writeRaw(kickRaw)
+			writeClose()
+			return
+		case <-conn.Done():
+			writeClose()
+			return
+		case raw := <-conn.SendCh():
+			if err := writeRaw(raw); err != nil {
+				h.deps.Logger.Debug("gateway: write binary frame failed",
+					slog.String("conn_id", conn.ConnID),
+					slog.Any("error", err),
+				)
+				return
+			}
+		}
+	}
+}
+
+func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
+	authenticated := false
+	var lastHeartbeatRefresh time.Time
+	limiter := NewTokenBucket(h.deps.RateLimitRPS, h.deps.RateLimitBurst)
+
+	defer func() {
+		h.deps.ConnMgr.Remove(conn.ConnID)
+		conn.Close()
+		if authenticated && h.deps.Presence != nil {
+			unregCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if _, err := h.deps.Presence.UnregisterSession(unregCtx, &presencev1.UnregisterSessionRequest{
+				UserId:   conn.UserID,
+				DeviceId: conn.DeviceID,
+				Platform: conn.Platform,
+				ConnId:   conn.ConnID,
+			}); err != nil {
+				h.deps.Logger.Warn("gateway: unregister presence failed",
+					slog.String("conn_id", conn.ConnID),
+					slog.Uint64("user_id", conn.UserID),
+					slog.Any("error", err),
+				)
+			}
+		}
+	}()
+
+	// Enforce 10s auth deadline before authentication completes.
+	_ = wsConn.SetReadDeadline(time.Now().Add(authTimeout))
+
+	for {
+		msgType, data, err := wsConn.ReadMessage()
+		if err != nil {
+			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				h.deps.Logger.Debug("gateway: websocket read ended",
+					slog.String("conn_id", conn.ConnID),
+					slog.Uint64("user_id", conn.UserID),
+					slog.Any("error", err),
+				)
+			}
+			return
+		}
+		if msgType != websocket.BinaryMessage {
+			continue
+		}
+
+		var frame gatewayv1.Frame
+		if err := proto.Unmarshal(data, &frame); err != nil {
+			h.sendError(conn, "", 400, "invalid protobuf frame")
+			if !authenticated {
+				time.Sleep(50 * time.Millisecond)
+				return
+			}
+			continue
+		}
+
+		framesReceivedTotal.WithLabelValues(frame.GetCommand().String()).Inc()
+		reqCtx := context.Background()
+		if frame.GetRequestId() != "" {
+			reqCtx = obs.WithTraceID(reqCtx, frame.GetRequestId())
+		}
+
+		if !authenticated {
+			if frame.GetCommand() != gatewayv1.Command_COMMAND_AUTH_REQ {
+				h.sendError(conn, frame.GetRequestId(), 401, "authentication required")
+				time.Sleep(50 * time.Millisecond)
+				return
+			}
+			if ok := h.handleAuth(reqCtx, conn, &frame); !ok {
+				time.Sleep(50 * time.Millisecond)
+				return
+			}
+			authenticated = true
+			lastHeartbeatRefresh = time.Now()
+			_ = wsConn.SetReadDeadline(time.Now().Add(readTimeout))
+			continue
+		}
+
+		// Refresh 90s idle read timeout on every authenticated frame.
+		_ = wsConn.SetReadDeadline(time.Now().Add(readTimeout))
+
+		switch frame.GetCommand() {
+		case gatewayv1.Command_COMMAND_PING:
+			h.handlePing(conn, &frame, &lastHeartbeatRefresh)
+		case gatewayv1.Command_COMMAND_SEND_MSG_REQ:
+			if !limiter.Allow() {
+				rateLimitedTotal.Inc()
+				h.sendError(conn, frame.GetRequestId(), 429, "rate limit exceeded")
+				continue
+			}
+			h.handleSendMsg(reqCtx, conn, &frame)
+		case gatewayv1.Command_COMMAND_MARK_READ_REQ:
+			if !limiter.Allow() {
+				rateLimitedTotal.Inc()
+				h.sendError(conn, frame.GetRequestId(), 429, "rate limit exceeded")
+				continue
+			}
+			h.handleMarkRead(reqCtx, conn, &frame)
+		case gatewayv1.Command_COMMAND_CLIENT_ACK:
+			h.handleClientAck(conn, &frame)
+		default:
+			h.sendError(conn, frame.GetRequestId(), 400, "unsupported command: "+frame.GetCommand().String())
+		}
+	}
+}
+
+func (h *Handler) handleAuth(ctx context.Context, conn *connmgr.Conn, frame *gatewayv1.Frame) bool {
+	var req gatewayv1.AuthReq
+	if err := proto.Unmarshal(frame.GetPayload(), &req); err != nil {
+		h.sendAuthFailure(conn, frame.GetRequestId(), "invalid AuthReq payload")
+		return false
+	}
+	if strings.TrimSpace(req.GetAccessToken()) == "" {
+		h.sendAuthFailure(conn, frame.GetRequestId(), "missing access_token")
+		return false
+	}
+
+	claims, err := h.deps.Auth.VerifyAccessToken(ctx, req.GetAccessToken())
+	if err != nil {
+		h.sendAuthFailure(conn, frame.GetRequestId(), err.Error())
+		return false
+	}
+
+	deviceID := strings.TrimSpace(req.GetDeviceId())
+	if deviceID == "" {
+		deviceID = strings.TrimSpace(claims.DeviceID)
+	}
+	if deviceID == "" {
+		deviceID = "dev-" + conn.ConnID[:8]
+	}
+
+	platform := req.GetPlatform()
+	if platform == commonv1.Platform_PLATFORM_UNSPECIFIED {
+		platform = parsePlatformString(claims.Platform)
+	}
+
+	conn.UserID = claims.UserID
+	conn.DeviceID = deviceID
+	conn.Platform = platform
+
+	if h.deps.Presence != nil {
+		regCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := h.deps.Presence.RegisterSession(regCtx, &presencev1.RegisterSessionRequest{
+			UserId:    conn.UserID,
+			DeviceId:  conn.DeviceID,
+			Platform:  conn.Platform,
+			GatewayId: h.deps.GatewayID,
+			ConnId:    conn.ConnID,
+		})
+		cancel()
+		if err != nil {
+			h.deps.Logger.Error("gateway: register presence session failed",
+				slog.Uint64("user_id", conn.UserID),
+				slog.String("conn_id", conn.ConnID),
+				slog.Any("error", err),
+			)
+			h.sendAuthFailure(conn, frame.GetRequestId(), "presence registration failed")
+			return false
+		}
+	}
+
+	h.deps.ConnMgr.Add(conn)
+
+	respPayload, _ := proto.Marshal(&gatewayv1.AuthResp{
+		Success:    true,
+		UserId:     conn.UserID,
+		GatewayId:  h.deps.GatewayID,
+		ConnId:     conn.ConnID,
+		ServerTsMs: time.Now().UnixMilli(),
+	})
+	_ = conn.SendFrame(&gatewayv1.Frame{
+		Version:   1,
+		Command:   gatewayv1.Command_COMMAND_AUTH_RESP,
+		RequestId: frame.GetRequestId(),
+		Timestamp: time.Now().UnixMilli(),
+		Payload:   respPayload,
+	})
+
+	h.deps.Logger.Info("gateway: connection authenticated",
+		slog.String("gateway_id", h.deps.GatewayID),
+		slog.String("conn_id", conn.ConnID),
+		slog.Uint64("user_id", conn.UserID),
+		slog.String("device_id", conn.DeviceID),
+	)
+	return true
+}
+
+func (h *Handler) handlePing(conn *connmgr.Conn, frame *gatewayv1.Frame, lastRefresh *time.Time) {
+	var ping gatewayv1.PingPayload
+	_ = proto.Unmarshal(frame.GetPayload(), &ping)
+
+	now := time.Now()
+	pongPayload, _ := proto.Marshal(&gatewayv1.PongPayload{
+		ClientTsMs: ping.GetClientTsMs(),
+		ServerTsMs: now.UnixMilli(),
+	})
+	_ = conn.SendFrame(&gatewayv1.Frame{
+		Version:   1,
+		Command:   gatewayv1.Command_COMMAND_PONG,
+		RequestId: frame.GetRequestId(),
+		Timestamp: now.UnixMilli(),
+		Payload:   pongPayload,
+	})
+
+	if h.deps.Presence != nil && now.Sub(*lastRefresh) >= heartbeatRefreshInterval {
+		*lastRefresh = now
+		userID := conn.UserID
+		deviceID := conn.DeviceID
+		platform := conn.Platform
+		connID := conn.ConnID
+		go func() {
+			hbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if _, err := h.deps.Presence.RefreshHeartbeat(hbCtx, &presencev1.RefreshHeartbeatRequest{
+				UserId:   userID,
+				DeviceId: deviceID,
+				Platform: platform,
+				ConnId:   connID,
+			}); err != nil {
+				h.deps.Logger.Warn("gateway: refresh heartbeat failed",
+					slog.String("conn_id", connID),
+					slog.Uint64("user_id", userID),
+					slog.Any("error", err),
+				)
+			}
+		}()
+	}
+}
+
+func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *gatewayv1.Frame) {
+	var req gatewayv1.SendMsgReq
+	if err := proto.Unmarshal(frame.GetPayload(), &req); err != nil {
+		h.sendError(conn, frame.GetRequestId(), 400, "invalid SendMsgReq payload")
+		return
+	}
+	if h.deps.Message == nil {
+		h.sendError(conn, frame.GetRequestId(), 503, "message service unavailable")
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	resp, err := h.deps.Message.SendMessage(callCtx, &messagev1.SendMessageRequest{
+		SenderId:       conn.UserID,
+		ClientMsgId:    req.GetClientMsgId(),
+		ConversationId: req.GetConversationId(),
+		ConvType:       req.GetConvType(),
+		TargetId:       req.GetTargetId(),
+		MsgType:        req.GetMsgType(),
+		Payload:        req.GetPayload(),
+		SourceDeviceId: conn.DeviceID,
+	})
+	cancel()
+	if err != nil {
+		h.sendGRPCError(conn, frame.GetRequestId(), err)
+		return
+	}
+
+	ackPayload, _ := proto.Marshal(&gatewayv1.SendMsgAck{
+		ClientMsgId:    req.GetClientMsgId(),
+		ConversationId: resp.GetConversationId(),
+		MsgId:          resp.GetMsgId(),
+		Seq:            resp.GetSeq(),
+		ServerTsMs:     resp.GetServerTsMs(),
+	})
+	_ = conn.SendFrame(&gatewayv1.Frame{
+		Version:   1,
+		Command:   gatewayv1.Command_COMMAND_SEND_MSG_ACK,
+		RequestId: frame.GetRequestId(),
+		Timestamp: time.Now().UnixMilli(),
+		Payload:   ackPayload,
+	})
+}
+
+func (h *Handler) handleMarkRead(ctx context.Context, conn *connmgr.Conn, frame *gatewayv1.Frame) {
+	var req gatewayv1.MarkReadReq
+	if err := proto.Unmarshal(frame.GetPayload(), &req); err != nil {
+		h.sendError(conn, frame.GetRequestId(), 400, "invalid MarkReadReq payload")
+		return
+	}
+	if h.deps.Conversation == nil {
+		h.sendError(conn, frame.GetRequestId(), 503, "conversation service unavailable")
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err := h.deps.Conversation.MarkRead(callCtx, &conversationv1.MarkReadRequest{
+		UserId:         conn.UserID,
+		ConversationId: req.GetConversationId(),
+		ReadSeq:        req.GetReadSeq(),
+		SourceDeviceId: conn.DeviceID,
+	})
+	cancel()
+	if err != nil {
+		h.sendGRPCError(conn, frame.GetRequestId(), err)
+	}
+}
+
+func (h *Handler) handleClientAck(conn *connmgr.Conn, frame *gatewayv1.Frame) {
+	var ack gatewayv1.ClientAck
+	if err := proto.Unmarshal(frame.GetPayload(), &ack); err != nil {
+		return
+	}
+	clientAcksTotal.Inc()
+	h.deps.Logger.Debug("gateway: received client ack",
+		slog.String("conn_id", conn.ConnID),
+		slog.Uint64("user_id", conn.UserID),
+		slog.String("conversation_id", ack.GetConversationId()),
+		slog.Uint64("seq", ack.GetSeq()),
+	)
+}
+
+func (h *Handler) sendAuthFailure(conn *connmgr.Conn, requestID, errMsg string) {
+	payload, _ := proto.Marshal(&gatewayv1.AuthResp{
+		Success:    false,
+		GatewayId:  h.deps.GatewayID,
+		ConnId:     conn.ConnID,
+		ServerTsMs: time.Now().UnixMilli(),
+		ErrorMsg:   errMsg,
+	})
+	_ = conn.SendFrame(&gatewayv1.Frame{
+		Version:   1,
+		Command:   gatewayv1.Command_COMMAND_AUTH_RESP,
+		RequestId: requestID,
+		Timestamp: time.Now().UnixMilli(),
+		Payload:   payload,
+	})
+}
+
+func (h *Handler) sendGRPCError(conn *connmgr.Conn, requestID string, err error) {
+	st, ok := status.FromError(err)
+	if !ok {
+		if errors.Is(err, context.DeadlineExceeded) {
+			h.sendError(conn, requestID, 504, "upstream timeout")
+			return
+		}
+		h.sendError(conn, requestID, 500, err.Error())
+		return
+	}
+	var code uint32 = 500
+	switch st.Code() {
+	case codes.InvalidArgument:
+		code = 400
+	case codes.Unauthenticated:
+		code = 401
+	case codes.PermissionDenied:
+		code = 403
+	case codes.NotFound:
+		code = 404
+	case codes.AlreadyExists, codes.Aborted:
+		code = 409
+	case codes.FailedPrecondition:
+		code = 412
+	case codes.ResourceExhausted:
+		code = 429
+	case codes.DeadlineExceeded:
+		code = 504
+	case codes.Unavailable:
+		code = 503
+	}
+	msg := strings.TrimSpace(st.Message())
+	if msg == "" {
+		msg = st.Code().String()
+	}
+	h.sendError(conn, requestID, code, msg)
+}
+
+func (h *Handler) sendError(conn *connmgr.Conn, requestID string, code uint32, msg string) {
+	payload, _ := proto.Marshal(&gatewayv1.ErrorPayload{
+		Code:    code,
+		Message: msg,
+	})
+	_ = conn.SendFrame(&gatewayv1.Frame{
+		Version:   1,
+		Command:   gatewayv1.Command_COMMAND_ERROR,
+		RequestId: requestID,
+		Timestamp: time.Now().UnixMilli(),
+		Payload:   payload,
+	})
+}
+
+func parsePlatformString(raw string) commonv1.Platform {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "web", "platform_web":
+		return commonv1.Platform_PLATFORM_WEB
+	case "ios", "platform_ios":
+		return commonv1.Platform_PLATFORM_IOS
+	case "android", "platform_android":
+		return commonv1.Platform_PLATFORM_ANDROID
+	case "desktop", "platform_desktop":
+		return commonv1.Platform_PLATFORM_DESKTOP
+	default:
+		return commonv1.Platform_PLATFORM_WEB
+	}
+}
