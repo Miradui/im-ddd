@@ -10,6 +10,7 @@ import (
 
 	gatewayv1 "github.com/hxf/im-ddd/api/gen/go/gateway/v1"
 	"github.com/hxf/im-ddd/pkg/discovery/etcd"
+	"github.com/hxf/im-ddd/pkg/obs"
 )
 
 // ClientResolver looks up an active GatewayInternalServiceClient by gateway_id.
@@ -81,7 +82,11 @@ func (p *Pool) Sync(instances []etcd.ServiceInstance) {
 			existing.wsAddr = info.wsAddr
 			continue
 		}
-		conn, err := grpc.NewClient(info.grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := grpc.NewClient(
+			info.grpcAddr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+		)
 		if err != nil {
 			p.logger.Error("delivery: dial gateway grpc failed",
 				slog.String("gateway_id", gwID),

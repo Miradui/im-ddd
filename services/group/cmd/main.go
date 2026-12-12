@@ -139,6 +139,19 @@ func main() {
 }
 
 func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
+	shutdownTracer, err := obs.InitTracer(ctx, "group-svc")
+	if err != nil {
+		logger.Warn("group-svc: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("group-svc: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	initCtx, cancelInit := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelInit()
 
@@ -230,7 +243,7 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 		return fmt.Errorf("listen grpc %s: %w", cfg.GRPCAddr, err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.StatsHandler(obs.GRPCServerStatsHandler()))
 	groupv1.RegisterGroupServiceServer(grpcServer, grpcadapter.NewServer(cmdHandler, queryHandler))
 	reflection.Register(grpcServer)
 

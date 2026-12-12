@@ -2,7 +2,12 @@ package outbox
 
 import (
 	"context"
+	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/hxf/im-ddd/pkg/mq/kafka"
 	"github.com/hxf/im-ddd/pkg/obs"
@@ -69,10 +74,28 @@ func NewKafkaPublisher(producer *kafka.Producer) *KafkaPublisher {
 	return &KafkaPublisher{producer: producer}
 }
 
-// Publish publishes the outbox record to Kafka, propagating rec.TraceID if present.
+// Publish publishes the outbox record to Kafka, propagating rec.TraceID (or W3C traceparent) if present.
 func (p *KafkaPublisher) Publish(ctx context.Context, rec Record) error {
-	if rec.TraceID != "" && obs.TraceIDFromContext(ctx) == "" {
+	if strings.HasPrefix(rec.TraceID, "00-") {
+		ctx = obs.ExtractTraceparent(ctx, rec.TraceID)
+	} else if rec.TraceID != "" && obs.TraceIDFromContext(ctx) == "" {
 		ctx = obs.WithTraceID(ctx, rec.TraceID)
 	}
-	return p.producer.Publish(ctx, rec.Topic, rec.PartitionKey, rec.Payload)
+
+	ctx, span := obs.Tracer("outbox").Start(ctx, "outbox.publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.destination.name", rec.Topic),
+			attribute.String("im.outbox.event_id", rec.EventID),
+			attribute.String("im.outbox.event_type", rec.EventType),
+		),
+	)
+	defer span.End()
+
+	if err := p.producer.Publish(ctx, rec.Topic, rec.PartitionKey, rec.Payload); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	return nil
 }

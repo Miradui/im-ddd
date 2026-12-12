@@ -30,10 +30,14 @@ func NewOutboxWriter(store outbox.Store) *OutboxWriter {
 
 func (w *OutboxWriter) SaveEvents(ctx context.Context, events []ddd.DomainEvent) error {
 	traceID := obs.TraceIDFromContext(ctx)
+	recordTraceID := obs.TraceparentOrTraceID(ctx)
 	for _, ev := range events {
 		rec, err := encodeDomainEvent(ev, traceID)
 		if err != nil {
 			return err
+		}
+		if recordTraceID != "" {
+			rec.TraceID = recordTraceID
 		}
 		if err := w.store.Insert(ctx, rec); err != nil {
 			return fmt.Errorf("conversation/outbox: insert event %s: %w", rec.EventID, err)

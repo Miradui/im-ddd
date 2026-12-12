@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/hxf/im-ddd/pkg/config"
 	"github.com/hxf/im-ddd/pkg/obs"
@@ -131,7 +134,24 @@ func (c *ConsumerGroup) Run(ctx context.Context, handler HandlerFunc) error {
 				if traceID := rec.Headers[TraceIDHeaderKey]; traceID != "" {
 					recCtx = obs.WithTraceID(recCtx, traceID)
 				}
-				if err := handler(recCtx, rec); err != nil {
+				if tp := rec.Headers[TraceparentHeaderKey]; tp != "" {
+					recCtx = obs.ExtractTraceparent(recCtx, tp)
+				}
+				recCtx, span := obs.Tracer("kafka-consumer").Start(recCtx, "kafka.consume "+rec.Topic,
+					trace.WithSpanKind(trace.SpanKindConsumer),
+					trace.WithAttributes(
+						attribute.String("messaging.destination.name", rec.Topic),
+						attribute.Int("messaging.kafka.partition", int(rec.Partition)),
+						attribute.Int64("messaging.kafka.offset", rec.Offset),
+					),
+				)
+				err := handler(recCtx, rec)
+				if err != nil {
+					span.RecordError(err)
+					span.SetStatus(codes.Error, err.Error())
+				}
+				span.End()
+				if err != nil {
 					c.logger.Error("kafka record handler failed",
 						slog.String("topic", rec.Topic),
 						slog.Int("partition", int(rec.Partition)),

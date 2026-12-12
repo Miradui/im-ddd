@@ -16,6 +16,9 @@ import (
 // TraceIDHeaderKey is the standard Kafka record header key carrying trace propagation IDs.
 const TraceIDHeaderKey = "x-trace-id"
 
+// TraceparentHeaderKey is the standard W3C Trace Context header key carried in Kafka records.
+const TraceparentHeaderKey = "traceparent"
+
 // Producer wraps a franz-go client for synchronous, broker-acknowledged publishing
 // with partition key routing and trace_id header propagation.
 type Producer struct {
@@ -60,11 +63,15 @@ func (p *Producer) Publish(ctx context.Context, topic, partitionKey string, payl
 		return errors.New("kafka: empty topic")
 	}
 
-	recHeaders := make([]kgo.RecordHeader, 0, len(headers)+1)
+	recHeaders := make([]kgo.RecordHeader, 0, len(headers)+2)
 	hasTraceHeader := false
+	hasTraceparentHeader := false
 	for _, h := range headers {
 		if strings.EqualFold(h.Key, TraceIDHeaderKey) {
 			hasTraceHeader = true
+		}
+		if strings.EqualFold(h.Key, TraceparentHeaderKey) {
+			hasTraceparentHeader = true
 		}
 		recHeaders = append(recHeaders, h)
 	}
@@ -73,6 +80,14 @@ func (p *Producer) Publish(ctx context.Context, topic, partitionKey string, payl
 			recHeaders = append(recHeaders, kgo.RecordHeader{
 				Key:   TraceIDHeaderKey,
 				Value: []byte(traceID),
+			})
+		}
+	}
+	if !hasTraceparentHeader {
+		if tp := obs.InjectTraceparent(ctx); tp != "" {
+			recHeaders = append(recHeaders, kgo.RecordHeader{
+				Key:   TraceparentHeaderKey,
+				Value: []byte(tp),
 			})
 		}
 	}

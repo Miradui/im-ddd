@@ -33,6 +33,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTracer, err := obs.InitTracer(ctx, "presence-svc")
+	if err != nil {
+		logger.Warn("presence-svc: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("presence-svc: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	rdb, err := pkgredis.NewClient(ctx, pkgconfig.RedisConfig{
 		Addr:     cfg.RedisAddr,
 		Password: cfg.RedisPassword,
@@ -80,7 +93,7 @@ func main() {
 		return
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.StatsHandler(obs.GRPCServerStatsHandler()))
 	st := store.NewRedisStore(rdb, cfg.SessionTTL)
 	presenceSrv := server.NewPresenceServer(st, pool, logger)
 	presencev1.RegisterPresenceServiceServer(grpcServer, presenceSrv)

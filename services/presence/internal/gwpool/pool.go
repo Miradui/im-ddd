@@ -12,6 +12,7 @@ import (
 
 	gatewayv1 "github.com/hxf/im-ddd/api/gen/go/gateway/v1"
 	"github.com/hxf/im-ddd/pkg/discovery/etcd"
+	"github.com/hxf/im-ddd/pkg/obs"
 )
 
 // Kicker abstracts kicking a connection on a specific gateway node.
@@ -75,7 +76,11 @@ func (p *Pool) Sync(instances []etcd.ServiceInstance) {
 		if _, exists := p.entries[gwID]; exists {
 			continue
 		}
-		conn, err := grpc.NewClient(grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := grpc.NewClient(
+			grpcAddr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+		)
 		if err != nil {
 			p.logger.Error("presence: failed to create gateway grpc client",
 				slog.String("gateway_id", gwID),

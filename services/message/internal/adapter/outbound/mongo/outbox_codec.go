@@ -19,19 +19,29 @@ import (
 // a Protobuf-encoded eventsv1.EventEnvelope wrapping the specific event Protobuf payload.
 func encodeOutboxRecord(ctx context.Context, msg *model.Message, ev ddd.DomainEvent) (outbox.Record, error) {
 	traceID := obs.TraceIDFromContext(ctx)
+	recordTraceID := obs.TraceparentOrTraceID(ctx)
 
+	var (
+		rec outbox.Record
+		err error
+	)
 	switch e := ev.(type) {
 	case event.MessageAccepted:
-		return encodeMessageAccepted(traceID, msg, e)
+		rec, err = encodeMessageAccepted(traceID, msg, e)
 	case *event.MessageAccepted:
-		return encodeMessageAccepted(traceID, msg, *e)
+		rec, err = encodeMessageAccepted(traceID, msg, *e)
 	case event.MessageRecalled:
-		return encodeMessageRecalled(traceID, e)
+		rec, err = encodeMessageRecalled(traceID, e)
 	case *event.MessageRecalled:
-		return encodeMessageRecalled(traceID, *e)
+		rec, err = encodeMessageRecalled(traceID, *e)
 	default:
 		return outbox.Record{}, fmt.Errorf("mongo/outbox: unsupported domain event type %T", ev)
 	}
+	if err != nil {
+		return outbox.Record{}, err
+	}
+	rec.TraceID = recordTraceID
+	return rec, nil
 }
 
 func encodeMessageAccepted(traceID string, msg *model.Message, e event.MessageAccepted) (outbox.Record, error) {

@@ -108,6 +108,19 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTracer, err := obs.InitTracer(ctx, "message-svc")
+	if err != nil {
+		logger.Warn("message-svc: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("message-svc: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	// 1. Initialize MongoDB client, replica-set TxManager, Outbox store, Repository, and CQRS QueryStore.
 	startupCtx, cancelStartup := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelStartup()
@@ -198,7 +211,11 @@ func run() error {
 
 	var relationClient relationv1.RelationServiceClient
 	if !isDisabledAddr(cfg.RelationAddr) {
-		relConn, err := grpc.NewClient(cfg.RelationAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		relConn, err := grpc.NewClient(
+			cfg.RelationAddr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+		)
 		if err != nil {
 			return fmt.Errorf("init relation grpc client %s: %w", cfg.RelationAddr, err)
 		}
@@ -215,7 +232,11 @@ func run() error {
 
 	var groupClient groupv1.GroupServiceClient
 	if !isDisabledAddr(cfg.GroupAddr) {
-		grpConn, err := grpc.NewClient(cfg.GroupAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		grpConn, err := grpc.NewClient(
+			cfg.GroupAddr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+		)
 		if err != nil {
 			return fmt.Errorf("init group grpc client %s: %w", cfg.GroupAddr, err)
 		}
@@ -234,7 +255,11 @@ func run() error {
 
 	var mediaVerifier outbound.MediaVerifier = acl.NewAllowAllMediaVerifier()
 	if !isDisabledAddr(cfg.MediaAddr) {
-		mediaConn, err := grpc.NewClient(cfg.MediaAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		mediaConn, err := grpc.NewClient(
+			cfg.MediaAddr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+		)
 		if err != nil {
 			return fmt.Errorf("init media grpc client %s: %w", cfg.MediaAddr, err)
 		}
@@ -307,6 +332,7 @@ func run() error {
 	}
 
 	grpcServer := grpc.NewServer(
+		grpc.StatsHandler(obs.GRPCServerStatsHandler()),
 		grpc.UnaryInterceptor(inboundgrpc.UnaryServerInterceptor(logger)),
 	)
 	msgServer := inboundgrpc.NewServer(sendUC, recallUC, syncUC, getByIDsUC, logger)

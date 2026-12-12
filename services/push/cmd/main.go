@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/hxf/im-ddd/pkg/config"
 	pkgkafka "github.com/hxf/im-ddd/pkg/mq/kafka"
@@ -69,6 +70,19 @@ func main() {
 }
 
 func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
+	shutdownTracer, err := obs.InitTracer(ctx, "push-svc")
+	if err != nil {
+		logger.Warn("push-svc: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("push-svc: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	ringBuf := adapter.NewMockRingBufferAdapter(adapter.DefaultRingBufferCapacity, logger)
 
 	var (

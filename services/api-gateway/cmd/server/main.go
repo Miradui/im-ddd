@@ -41,6 +41,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTracer, err := obs.InitTracer(ctx, "api-gateway")
+	if err != nil {
+		logger.Warn("api-gateway: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("api-gateway: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	rdb, err := pkgredis.NewClient(ctx, pkgconfig.RedisConfig{
 		Addr:     cfg.RedisAddr,
 		Password: cfg.RedisPassword,
@@ -188,7 +201,11 @@ func main() {
 }
 
 func dialGRPC(addr string) (*grpc.ClientConn, error) {
-	return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return grpc.NewClient(
+		addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+	)
 }
 
 func watchGatewaysLoop(ctx context.Context, watcher *etcd.Watcher, dir *discovery.GatewayDirectory, logger *slog.Logger) {

@@ -34,7 +34,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	presenceConn, err := grpc.NewClient(cfg.PresenceAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	shutdownTracer, err := obs.InitTracer(ctx, "delivery-svc")
+	if err != nil {
+		logger.Warn("delivery-svc: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("delivery-svc: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
+	presenceConn, err := grpc.NewClient(
+		cfg.PresenceAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+	)
 	if err != nil {
 		logger.Error("failed to create presence grpc client", slog.String("addr", cfg.PresenceAddr), slog.Any("error", err))
 		return
@@ -42,7 +59,11 @@ func main() {
 	defer func() { _ = presenceConn.Close() }()
 	presenceClient := presencev1.NewPresenceServiceClient(presenceConn)
 
-	groupConn, err := grpc.NewClient(cfg.GroupAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	groupConn, err := grpc.NewClient(
+		cfg.GroupAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+	)
 	if err != nil {
 		logger.Error("failed to create group grpc client", slog.String("addr", cfg.GroupAddr), slog.Any("error", err))
 		return
@@ -50,7 +71,11 @@ func main() {
 	defer func() { _ = groupConn.Close() }()
 	groupClient := groupv1.NewGroupServiceClient(groupConn)
 
-	convConn, err := grpc.NewClient(cfg.ConversationAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	convConn, err := grpc.NewClient(
+		cfg.ConversationAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+	)
 	if err != nil {
 		logger.Error("failed to create conversation grpc client", slog.String("addr", cfg.ConversationAddr), slog.Any("error", err))
 		return

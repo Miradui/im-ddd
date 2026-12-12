@@ -12,6 +12,9 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -387,6 +390,17 @@ func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *
 		return
 	}
 
+	ctx, span := obs.Tracer("gateway-ws").Start(ctx, "ws.send_msg",
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(
+			attribute.String("im.gateway_id", h.deps.GatewayID),
+			attribute.Int64("im.user_id", int64(conn.UserID)),
+			attribute.String("im.request_id", frame.GetRequestId()),
+			attribute.String("im.conversation_id", req.GetConversationId()),
+		),
+	)
+	defer span.End()
+
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	resp, err := h.deps.Message.SendMessage(callCtx, &messagev1.SendMessageRequest{
 		SenderId:       conn.UserID,
@@ -400,8 +414,13 @@ func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *
 	})
 	cancel()
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, err.Error())
 		h.sendGRPCError(conn, frame.GetRequestId(), err)
 		return
+	}
+	if req.GetConversationId() == "" && resp.GetConversationId() != "" {
+		span.SetAttributes(attribute.String("im.conversation_id", resp.GetConversationId()))
 	}
 
 	ackPayload, _ := proto.Marshal(&gatewayv1.SendMsgAck{
@@ -431,6 +450,17 @@ func (h *Handler) handleMarkRead(ctx context.Context, conn *connmgr.Conn, frame 
 		return
 	}
 
+	ctx, span := obs.Tracer("gateway-ws").Start(ctx, "ws.mark_read",
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(
+			attribute.String("im.gateway_id", h.deps.GatewayID),
+			attribute.Int64("im.user_id", int64(conn.UserID)),
+			attribute.String("im.request_id", frame.GetRequestId()),
+			attribute.String("im.conversation_id", req.GetConversationId()),
+		),
+	)
+	defer span.End()
+
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	_, err := h.deps.Conversation.MarkRead(callCtx, &conversationv1.MarkReadRequest{
 		UserId:         conn.UserID,
@@ -440,6 +470,8 @@ func (h *Handler) handleMarkRead(ctx context.Context, conn *connmgr.Conn, frame 
 	})
 	cancel()
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, err.Error())
 		h.sendGRPCError(conn, frame.GetRequestId(), err)
 	}
 }

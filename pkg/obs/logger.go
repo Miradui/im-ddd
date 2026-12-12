@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/hxf/im-ddd/pkg/config"
 )
 
@@ -29,13 +31,19 @@ func WithTraceID(ctx context.Context, traceID string) context.Context {
 	return context.WithValue(ctx, traceIDCtxKey, traceID)
 }
 
-// TraceIDFromContext extracts the trace ID stored in ctx, or returns empty string if absent.
+// TraceIDFromContext extracts the trace ID stored in ctx, falling back to the active
+// OpenTelemetry span's TraceID if no manual trace ID is attached.
 func TraceIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	v, _ := ctx.Value(traceIDCtxKey).(string)
-	return v
+	if v, _ := ctx.Value(traceIDCtxKey).(string); v != "" {
+		return v
+	}
+	if sc := trace.SpanContextFromContext(ctx); sc.HasTraceID() {
+		return sc.TraceID().String()
+	}
+	return ""
 }
 
 // WithLogger attaches a logger to ctx.

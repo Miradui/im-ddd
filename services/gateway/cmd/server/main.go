@@ -40,6 +40,19 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	shutdownTracer, err := obs.InitTracer(ctx, "gateway-"+cfg.GatewayID)
+	if err != nil {
+		logger.Warn("gateway: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("gateway: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	rdb, err := pkgredis.NewClient(ctx, pkgconfig.RedisConfig{
 		Addr:     cfg.RedisAddr,
 		Password: cfg.RedisPassword,
@@ -120,7 +133,7 @@ func main() {
 		logger.Error("gateway: listen internal grpc failed", slog.String("addr", cfg.GRPCAddr), slog.Any("error", err))
 		return
 	}
-	grpcSrv := grpc.NewServer()
+	grpcSrv := grpc.NewServer(grpc.StatsHandler(obs.GRPCServerStatsHandler()))
 	gatewayv1.RegisterGatewayInternalServiceServer(grpcSrv, grpcserver.NewServer(mgr, logger, grpcServerOpts...))
 
 	grpcErrCh := make(chan error, 1)
@@ -258,5 +271,9 @@ func main() {
 }
 
 func dialGRPC(addr string) (*grpc.ClientConn, error) {
-	return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return grpc.NewClient(
+		addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+	)
 }

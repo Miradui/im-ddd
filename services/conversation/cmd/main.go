@@ -96,6 +96,19 @@ func main() {
 }
 
 func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
+	shutdownTracer, err := obs.InitTracer(ctx, "conversation-svc")
+	if err != nil {
+		logger.Warn("conversation-svc: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("conversation-svc: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	initCtx, cancelInit := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelInit()
 
@@ -137,7 +150,11 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 
 	var groupDir outbound.GroupDirectory
 	if trimmed := strings.TrimSpace(cfg.GroupAddr); trimmed != "" && !strings.EqualFold(trimmed, "disabled") {
-		groupConn, err := grpc.NewClient(trimmed, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		groupConn, err := grpc.NewClient(
+			trimmed,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+		)
 		if err != nil {
 			return fmt.Errorf("init group grpc client %s: %w", trimmed, err)
 		}
@@ -221,7 +238,7 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 		return fmt.Errorf("listen grpc %s: %w", cfg.GRPCAddr, err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.StatsHandler(obs.GRPCServerStatsHandler()))
 	conversationv1.RegisterConversationServiceServer(grpcServer, grpcadapter.NewServer(cmdHandler, queryHandler))
 	reflection.Register(grpcServer)
 

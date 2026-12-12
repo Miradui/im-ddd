@@ -131,6 +131,19 @@ func initIndexStore(ctx context.Context, cfg runtimeConfig, logger *slog.Logger)
 }
 
 func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
+	shutdownTracer, err := obs.InitTracer(ctx, "search-svc")
+	if err != nil {
+		logger.Warn("search-svc: failed to initialize OpenTelemetry tracer", slog.Any("error", err))
+	} else {
+		defer func() {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := shutdownTracer(tCtx); err != nil {
+				logger.Warn("search-svc: failed to shutdown OpenTelemetry tracer", slog.Any("error", err))
+			}
+		}()
+	}
+
 	initCtx, cancelInit := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelInit()
 
@@ -139,7 +152,11 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 		return fmt.Errorf("init index store: %w", err)
 	}
 
-	convConn, err := grpc.NewClient(cfg.ConversationAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	convConn, err := grpc.NewClient(
+		cfg.ConversationAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(obs.GRPCClientStatsHandler()),
+	)
 	if err != nil {
 		return fmt.Errorf("dial conversation-svc %q: %w", cfg.ConversationAddr, err)
 	}
@@ -183,7 +200,7 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 		return fmt.Errorf("listen grpc %s: %w", cfg.GRPCAddr, err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.StatsHandler(obs.GRPCServerStatsHandler()))
 	searchv1.RegisterSearchServiceServer(grpcServer, grpcadapter.NewServer(queryHandler))
 	reflection.Register(grpcServer)
 
