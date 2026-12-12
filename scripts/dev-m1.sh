@@ -18,6 +18,9 @@ GATEWAY_RATE_LIMIT_RPS="${GATEWAY_RATE_LIMIT_RPS:-50}"
 GATEWAY_RATE_LIMIT_BURST="${GATEWAY_RATE_LIMIT_BURST:-100}"
 GATEWAY_CHAOS_ENABLED="${GATEWAY_CHAOS_ENABLED:-false}"
 
+# Optional OpenTelemetry OTLP HTTP endpoint (e.g. http://127.0.0.1:4318 for Jaeger)
+OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+
 mkdir -p "${BIN_DIR}" "${LOG_DIR}" "${PID_DIR}"
 
 build_all() {
@@ -83,6 +86,7 @@ cmd_up() {
     PG_DSN="postgres://im_user:im_pass@127.0.0.1:5432/im_identity?sslmode=disable" \
     REDIS_ADDR="127.0.0.1:6379" \
     KAFKA_BROKERS="127.0.0.1:19092" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/identity-svc"
   wait_http "identity-svc" "http://127.0.0.1:19101/healthz"
 
@@ -93,6 +97,7 @@ cmd_up() {
     PG_DSN="postgres://im_user:im_pass@127.0.0.1:5432/im_relation?sslmode=disable" \
     REDIS_ADDR="127.0.0.1:6379" \
     KAFKA_BROKERS="127.0.0.1:19092" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/relation-svc"
 
   start_proc "group-svc" env \
@@ -103,6 +108,7 @@ cmd_up() {
     KAFKA_BROKERS="127.0.0.1:19092" \
     GROUP_READ_FANOUT_THRESHOLD="${GROUP_READ_FANOUT_THRESHOLD}" \
     GROUP_WRITE_FANOUT_HYSTERESIS="${GROUP_WRITE_FANOUT_HYSTERESIS}" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/group-svc"
 
   start_proc "media-svc" env \
@@ -114,6 +120,7 @@ cmd_up() {
     MINIO_SECRET_KEY="im_minio_pass" \
     MINIO_BUCKET="im-media" \
     MINIO_USE_SSL="false" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/media-svc"
 
   start_proc "presence-svc" env \
@@ -121,6 +128,7 @@ cmd_up() {
     PRESENCE_ADMIN_ADDR=":19104" \
     REDIS_ADDR="127.0.0.1:6379" \
     ETCD_ENDPOINTS="127.0.0.1:2379" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/presence-svc"
 
   wait_http "relation-svc" "http://127.0.0.1:19106/healthz"
@@ -141,6 +149,7 @@ cmd_up() {
     MEDIA_ADDR="127.0.0.1:9108" \
     SEQ_ALLOCATOR_MODE="${SEQ_ALLOCATOR_MODE}" \
     SEQ_SEGMENT_STEP="${SEQ_SEGMENT_STEP}" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/message-svc"
 
   start_proc "conversation-svc" env \
@@ -150,6 +159,7 @@ cmd_up() {
     REDIS_ADDR="127.0.0.1:6379" \
     KAFKA_BROKERS="127.0.0.1:19092" \
     GROUP_ADDR="127.0.0.1:9107" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/conversation-svc"
 
   wait_http "message-svc" "http://127.0.0.1:19102/healthz"
@@ -163,11 +173,13 @@ cmd_up() {
     CONVERSATION_ADDR="127.0.0.1:9103" \
     OPENSEARCH_URL="http://127.0.0.1:9200" \
     SEARCH_BACKEND="auto" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/search-svc"
 
   start_proc "push-svc" env \
     PUSH_ADMIN_ADDR=":19110" \
     KAFKA_BROKERS="127.0.0.1:19092" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/push-svc"
 
   # 5. Dual Gateway nodes (gw-1 & gw-2)
@@ -189,6 +201,7 @@ cmd_up() {
     PRESENCE_ADDR="127.0.0.1:9104" \
     REDIS_ADDR="127.0.0.1:6379" \
     ETCD_ENDPOINTS="127.0.0.1:2379" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/gateway-svc"
 
   # 6. Delivery router & API Gateway
@@ -199,6 +212,7 @@ cmd_up() {
     GROUP_ADDR="127.0.0.1:9107" \
     CONVERSATION_ADDR="127.0.0.1:9103" \
     ETCD_ENDPOINTS="127.0.0.1:2379" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/delivery-svc"
 
   start_proc "api-gateway" env \
@@ -213,6 +227,7 @@ cmd_up() {
     CONVERSATION_ADDR="127.0.0.1:9103" \
     ETCD_ENDPOINTS="127.0.0.1:2379" \
     REDIS_ADDR="127.0.0.1:6379" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/api-gateway"
 
   wait_http "search-svc" "http://127.0.0.1:19109/healthz"
@@ -283,6 +298,7 @@ start_gateway_1() {
     PRESENCE_ADDR="127.0.0.1:9104" \
     REDIS_ADDR="127.0.0.1:6379" \
     ETCD_ENDPOINTS="127.0.0.1:2379" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT}" \
     "${BIN_DIR}/gateway-svc"
 }
 

@@ -216,7 +216,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/im-ddd-overview.json
     ports:
-      - "3000:3000"
+      - "${GRAFANA_PORT:-3001}:3000"
     volumes:
       - ../grafana/provisioning:/etc/grafana/provisioning:ro
       - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -230,6 +230,22 @@ services:
       timeout: 5s
       retries: 10
       start_period: 15s
+    networks:
+      - im-net
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.65.0
+    container_name: im-jaeger
+    profiles: ["obs"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+      - "4317:4317"
+    # Note: jaegertracing/all-in-one:1.65.0 is a scratch-based image without /bin/sh, curl, or wget,
+    # so shell healthchecks are intentionally omitted.
     networks:
       - im-net
     restart: unless-stopped

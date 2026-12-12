@@ -1,4 +1,4 @@
-.PHONY: tools proto infra-up infra-down infra-logs obs-up obs-down migrate m1-up m1-down m1-status cluster-up cluster-down cluster-ps cli-build bench chaos e2e test test-arch web-install web-build web-test
+.PHONY: tools proto infra-up infra-down infra-logs obs-up obs-down migrate m1-up m1-down m1-status cluster-up cluster-down cluster-ps cli-build bench chaos e2e test test-arch verify web-install web-build web-test
 
 TOOLS_BIN := $(CURDIR)/.tools/bin
 COMPOSE_INFRA := docker compose -f deployments/compose/docker-compose.infra.yml
@@ -28,7 +28,7 @@ obs-up:
 	$(COMPOSE_INFRA) --profile obs up -d
 
 obs-down:
-	$(COMPOSE_INFRA) --profile obs stop prometheus grafana
+	$(COMPOSE_INFRA) --profile obs stop prometheus grafana jaeger
 
 migrate:
 	./scripts/migrate.sh
@@ -68,6 +68,9 @@ test:
 
 test-arch:
 	go test -v ./pkg/archtest/...
+
+verify:
+	go vet ./... && go test -race ./... && cd web && npm run typecheck && npm run test && npm run build
 
 web-install:
 	cd web && npm install

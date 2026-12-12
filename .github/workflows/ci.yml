@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-test-and-arch:
+    name: Go Vet, Race Tests, Arch Guard & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go unit tests & architecture guards (race)
+        run: go test -race -count=1 ./...
+
+      - name: Build all 12 service binaries and cli-bench
+        run: |
+          mkdir -p bin
+          go build -o bin/identity-svc     ./services/identity/cmd
+          go build -o bin/relation-svc     ./services/relation/cmd
+          go build -o bin/group-svc        ./services/group/cmd
+          go build -o bin/media-svc        ./services/media/cmd
+          go build -o bin/search-svc       ./services/search/cmd
+          go build -o bin/push-svc         ./services/push/cmd
+          go build -o bin/message-svc      ./services/message/cmd
+          go build -o bin/conversation-svc ./services/conversation/cmd
+          go build -o bin/presence-svc     ./services/presence/cmd/server
+          go build -o bin/delivery-svc     ./services/delivery/cmd/server
+          go build -o bin/gateway-svc      ./services/gateway/cmd/server
+          go build -o bin/api-gateway      ./services/api-gateway/cmd/server
+          go build -o bin/cli-bench        ./clients/cli-bench
+
+  web-test-and-build:
+    name: Web Typecheck, Vitest & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        run: npm run test
+
+      - name: Production build
+        run: npm run build
+
+  infra-and-obs-validate:
+    name: Infra Compose & Observability Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate infra Docker Compose config
+        run: |
+          docker compose -f deployments/compose/docker-compose.infra.yml --profile obs --profile search config >/dev/null
+
+      - name: Validate layered infra + cluster Docker Compose config
+        run: |
+          docker compose \
+            -f deployments/compose/docker-compose.infra.yml \
+            -f deployments/compose/docker-compose.cluster.yml \
+            --profile obs --profile search config >/dev/null
+
+      - name: Validate Grafana dashboard JSON syntax
+        run: |
+          ruby -rjson -e '
+            files = Dir.glob("deployments/grafana/dashboards/*.json").sort
+            abort("No Grafana dashboard JSON files found") if files.empty?
+            files.each do |f|
+              JSON.parse(File.read(f))
+              puts "OK JSON: #{f}"
+            end
+          '
+
+      - name: Validate Prometheus and Grafana provisioning YAML syntax
+        run: |
+          ruby -ryaml -e '
+            files = (
+              Dir.glob("deployments/prometheus/*.{yml,yaml}") +
+              Dir.glob("deployments/grafana/provisioning/**/*.{yml,yaml}")
+            ).sort
+            abort("No Prometheus/Grafana YAML files found") if files.empty?
+            files.each do |f|
+              YAML.load_file(f)
+              puts "OK YAML: #{f}"
+            end
+          '
+
+      - name: Validate shell scripts syntax
+        run: bash -n scripts/dev-m1.sh scripts/migrate.sh
+
+  docker-build-smoke:
+    name: Docker Build Smoke Test
+    needs: [go-test-and-arch, web-test-and-build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Smoke build Go service image (gateway-svc)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deployments/docker/Dockerfile.service
+          build-args: |
+            SERVICE_CMD=./services/gateway/cmd/server
+            SERVICE_NAME=gateway-svc
+          push: false
+          load: false
+          cache-from: type=gha,scope=gateway-svc
+          cache-to: type=gha,mode=max,scope=gateway-svc
+
+      - name: Smoke build Web Nginx image
+        uses: docker/build-push-action@v6
+        with:
+          context: web
+          file: web/Dockerfile
+          push: false
+          load: false
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web

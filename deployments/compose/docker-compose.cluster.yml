@@ -4,7 +4,8 @@
 #   docker compose -f deployments/compose/docker-compose.infra.yml -f deployments/compose/docker-compose.cluster.yml up -d --build
 #
 # Optional profiles:
-#   --profile obs     -> adds Prometheus (cluster scrape config) + Grafana (:3000)
+#   --profile obs     -> adds Prometheus (cluster scrape config) + Grafana (:3000) + Jaeger (:16686 / OTLP :4318)
+#                        (enable tracing with OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318)
 #   --profile search  -> adds OpenSearch (:9200) for search-svc full-text indexing
 
 x-go-service-defaults: &go-service-defaults
@@ -90,6 +91,7 @@ services:
       REDIS_ADDR: "redis:6379"
       KAFKA_BROKERS: "kafka:9092"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       db-migrate-pg:
         condition: service_completed_successfully
@@ -121,6 +123,7 @@ services:
       REDIS_ADDR: "redis:6379"
       KAFKA_BROKERS: "kafka:9092"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       db-migrate-pg:
         condition: service_completed_successfully
@@ -154,6 +157,7 @@ services:
       GROUP_READ_FANOUT_THRESHOLD: "${GROUP_READ_FANOUT_THRESHOLD:-500}"
       GROUP_WRITE_FANOUT_HYSTERESIS: "${GROUP_WRITE_FANOUT_HYSTERESIS:-}"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       db-migrate-pg:
         condition: service_completed_successfully
@@ -189,6 +193,7 @@ services:
       MINIO_BUCKET: "im-media"
       MINIO_USE_SSL: "false"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       db-migrate-pg:
         condition: service_completed_successfully
@@ -217,6 +222,7 @@ services:
       REDIS_ADDR: "redis:6379"
       ETCD_ENDPOINTS: "etcd:2379"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       redis:
         condition: service_healthy
@@ -253,6 +259,7 @@ services:
       GROUP_ADDR: "group-svc:9107"
       MEDIA_ADDR: "media-svc:9108"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       db-migrate-mongo:
         condition: service_completed_successfully
@@ -291,6 +298,7 @@ services:
       KAFKA_BROKERS: "kafka:9092"
       GROUP_ADDR: "group-svc:9107"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       db-migrate-pg:
         condition: service_completed_successfully
@@ -328,6 +336,7 @@ services:
       OPENSEARCH_URL: "${OPENSEARCH_URL:-http://opensearch:9200}"
       SEARCH_BACKEND: "${SEARCH_BACKEND:-auto}"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       kafka:
         condition: service_healthy
@@ -356,6 +365,7 @@ services:
       PUSH_ADMIN_ADDR: ":19110"
       KAFKA_BROKERS: "kafka:9092"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       kafka:
         condition: service_healthy
@@ -395,6 +405,7 @@ services:
       REDIS_ADDR: "redis:6379"
       ETCD_ENDPOINTS: "etcd:2379"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       identity-svc:
         condition: service_healthy
@@ -441,6 +452,7 @@ services:
       REDIS_ADDR: "redis:6379"
       ETCD_ENDPOINTS: "etcd:2379"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       identity-svc:
         condition: service_healthy
@@ -479,6 +491,7 @@ services:
       CONVERSATION_ADDR: "conversation-svc:9103"
       ETCD_ENDPOINTS: "etcd:2379"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       kafka:
         condition: service_healthy
@@ -526,6 +539,7 @@ services:
       ETCD_ENDPOINTS: "etcd:2379"
       REDIS_ADDR: "redis:6379"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
     depends_on:
       identity-svc:
         condition: service_healthy
