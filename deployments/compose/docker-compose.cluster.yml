@@ -1,0 +1,593 @@
+# Full containerized IM-DDD distributed cluster (migrations + 13 Go processes + Web Nginx SPA).
+#
+# Usage (layered on top of docker-compose.infra.yml):
+#   docker compose -f deployments/compose/docker-compose.infra.yml -f deployments/compose/docker-compose.cluster.yml up -d --build
+#
+# Optional profiles:
+#   --profile obs     -> adds Prometheus (cluster scrape config) + Grafana (:3000)
+#   --profile search  -> adds OpenSearch (:9200) for search-svc full-text indexing
+
+x-go-service-defaults: &go-service-defaults
+  networks:
+    - im-net
+  restart: unless-stopped
+
+services:
+  # ---------------------------------------------------------------------------
+  # One-shot Idempotent Database Migrations
+  # ---------------------------------------------------------------------------
+  db-migrate-pg:
+    image: postgres:16-alpine
+    container_name: im-db-migrate-pg
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: im_user
+      PGPASSWORD: im_pass
+    volumes:
+      - ../migrations/postgres:/migrations:ro
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        echo "==> Ensuring PostgreSQL databases exist..."
+        psql -v ON_ERROR_STOP=1 -d postgres -f /migrations/000_create_databases.sql
+        for db in im_identity im_relation im_group im_conversation im_media; do
+          echo "==> Applying PostgreSQL migrations for database: $$db"
+          for sql in /migrations/"$$db"/*.sql; do
+            [ -f "$$sql" ] || continue
+            echo "    -> $$(basename "$$sql")"
+            psql -v ON_ERROR_STOP=1 -d "$$db" -f "$$sql"
+          done
+        done
+        echo "[OK] PostgreSQL migrations complete."
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - im-net
+    restart: "no"
+
+  db-migrate-mongo:
+    image: mongo:7
+    container_name: im-db-migrate-mongo
+    volumes:
+      - ../migrations/mongo:/migrations:ro
+    entrypoint: ["/bin/sh", "-eu", "-c"]
+    command:
+      - |
+        URI="mongodb://mongodb:27017/im_message?replicaSet=rs0&directConnection=true"
+        echo "==> Applying MongoDB migrations for im_message..."
+        for js in /migrations/*.js; do
+          [ -f "$$js" ] || continue
+          echo "    -> $$(basename "$$js")"
+          mongosh --quiet "$$URI" --file "$$js"
+        done
+        echo "[OK] MongoDB migrations complete."
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - im-net
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Tier 1: Identity, Social/Group/Media Domain & Presence Services
+  # ---------------------------------------------------------------------------
+  identity-svc:
+    <<: *go-service-defaults
+    container_name: im-identity-svc
+    image: im-ddd/identity-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/identity/cmd
+        SERVICE_NAME: identity-svc
+    environment:
+      IDENTITY_GRPC_ADDR: ":9101"
+      IDENTITY_ADMIN_ADDR: ":19101"
+      PG_DSN: "postgres://im_user:im_pass@postgres:5432/im_identity?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+      KAFKA_BROKERS: "kafka:9092"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      db-migrate-pg:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19101/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  relation-svc:
+    <<: *go-service-defaults
+    container_name: im-relation-svc
+    image: im-ddd/relation-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/relation/cmd
+        SERVICE_NAME: relation-svc
+    environment:
+      RELATION_GRPC_ADDR: ":9106"
+      RELATION_ADMIN_ADDR: ":19106"
+      PG_DSN: "postgres://im_user:im_pass@postgres:5432/im_relation?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+      KAFKA_BROKERS: "kafka:9092"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      db-migrate-pg:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19106/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  group-svc:
+    <<: *go-service-defaults
+    container_name: im-group-svc
+    image: im-ddd/group-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/group/cmd
+        SERVICE_NAME: group-svc
+    environment:
+      GROUP_GRPC_ADDR: ":9107"
+      GROUP_ADMIN_ADDR: ":19107"
+      PG_DSN: "postgres://im_user:im_pass@postgres:5432/im_group?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+      KAFKA_BROKERS: "kafka:9092"
+      GROUP_READ_FANOUT_THRESHOLD: "${GROUP_READ_FANOUT_THRESHOLD:-500}"
+      GROUP_WRITE_FANOUT_HYSTERESIS: "${GROUP_WRITE_FANOUT_HYSTERESIS:-}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      db-migrate-pg:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19107/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  media-svc:
+    <<: *go-service-defaults
+    container_name: im-media-svc
+    image: im-ddd/media-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/media/cmd
+        SERVICE_NAME: media-svc
+    environment:
+      MEDIA_GRPC_ADDR: ":9108"
+      MEDIA_ADMIN_ADDR: ":19108"
+      PG_DSN: "postgres://im_user:im_pass@postgres:5432/im_media?sslmode=disable"
+      MINIO_ENDPOINT: "minio:9000"
+      MINIO_PUBLIC_ENDPOINT: "${MINIO_PUBLIC_ENDPOINT:-127.0.0.1:9000}"
+      MINIO_ACCESS_KEY: "im_minio"
+      MINIO_SECRET_KEY: "im_minio_pass"
+      MINIO_BUCKET: "im-media"
+      MINIO_USE_SSL: "false"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      db-migrate-pg:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19108/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  presence-svc:
+    <<: *go-service-defaults
+    container_name: im-presence-svc
+    image: im-ddd/presence-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/presence/cmd/server
+        SERVICE_NAME: presence-svc
+    environment:
+      PRESENCE_GRPC_ADDR: ":9104"
+      PRESENCE_ADMIN_ADDR: ":19104"
+      REDIS_ADDR: "redis:6379"
+      ETCD_ENDPOINTS: "etcd:2379"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19104/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # Tier 2: Core Messaging & Conversation Services
+  # ---------------------------------------------------------------------------
+  message-svc:
+    <<: *go-service-defaults
+    container_name: im-message-svc
+    image: im-ddd/message-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/message/cmd
+        SERVICE_NAME: message-svc
+    environment:
+      MESSAGE_GRPC_ADDR: ":9102"
+      MESSAGE_ADMIN_ADDR: ":19102"
+      MONGO_URI: "mongodb://mongodb:27017/im_message?replicaSet=rs0&directConnection=true"
+      MONGO_DB: "im_message"
+      REDIS_ADDR: "redis:6379"
+      KAFKA_BROKERS: "kafka:9092"
+      RELATION_ADDR: "relation-svc:9106"
+      GROUP_ADDR: "group-svc:9107"
+      MEDIA_ADDR: "media-svc:9108"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      db-migrate-mongo:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      relation-svc:
+        condition: service_healthy
+      group-svc:
+        condition: service_healthy
+      media-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19102/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  conversation-svc:
+    <<: *go-service-defaults
+    container_name: im-conversation-svc
+    image: im-ddd/conversation-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/conversation/cmd
+        SERVICE_NAME: conversation-svc
+    environment:
+      CONVERSATION_GRPC_ADDR: ":9103"
+      CONVERSATION_ADMIN_ADDR: ":19103"
+      PG_DSN: "postgres://im_user:im_pass@postgres:5432/im_conversation?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+      KAFKA_BROKERS: "kafka:9092"
+      GROUP_ADDR: "group-svc:9107"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      db-migrate-pg:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      group-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19103/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # Tier 3: Search (CQRS) & Offline Push Workers
+  # ---------------------------------------------------------------------------
+  search-svc:
+    <<: *go-service-defaults
+    container_name: im-search-svc
+    image: im-ddd/search-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/search/cmd
+        SERVICE_NAME: search-svc
+    environment:
+      SEARCH_GRPC_ADDR: ":9109"
+      SEARCH_ADMIN_ADDR: ":19109"
+      KAFKA_BROKERS: "kafka:9092"
+      CONVERSATION_ADDR: "conversation-svc:9103"
+      OPENSEARCH_URL: "${OPENSEARCH_URL:-http://opensearch:9200}"
+      SEARCH_BACKEND: "${SEARCH_BACKEND:-auto}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      conversation-svc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19109/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  push-svc:
+    <<: *go-service-defaults
+    container_name: im-push-svc
+    image: im-ddd/push-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/push/cmd
+        SERVICE_NAME: push-svc
+    ports:
+      - "19110:19110"
+    environment:
+      PUSH_ADMIN_ADDR: ":19110"
+      KAFKA_BROKERS: "kafka:9092"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19110/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # Tier 4: Dual WebSocket Gateways, Delivery Router & API Gateway
+  # ---------------------------------------------------------------------------
+  gateway-1:
+    <<: *go-service-defaults
+    container_name: im-gateway-1
+    image: im-ddd/gateway-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/gateway/cmd/server
+        SERVICE_NAME: gateway-svc
+    ports:
+      - "8881:8881"
+    environment:
+      GATEWAY_ID: "gw-1"
+      GATEWAY_WS_ADDR: ":8881"
+      GATEWAY_GRPC_ADDR: ":9081"
+      GATEWAY_ADVERTISE_GRPC_ADDR: "gateway-1:9081"
+      GATEWAY_ADVERTISE_WS_ADDR: "ws://127.0.0.1:8881/ws"
+      GATEWAY_ADMIN_ADDR: ":18081"
+      IDENTITY_ADDR: "identity-svc:9101"
+      MESSAGE_ADDR: "message-svc:9102"
+      CONVERSATION_ADDR: "conversation-svc:9103"
+      PRESENCE_ADDR: "presence-svc:9104"
+      REDIS_ADDR: "redis:6379"
+      ETCD_ENDPOINTS: "etcd:2379"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      identity-svc:
+        condition: service_healthy
+      message-svc:
+        condition: service_healthy
+      conversation-svc:
+        condition: service_healthy
+      presence-svc:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:18081/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  gateway-2:
+    <<: *go-service-defaults
+    container_name: im-gateway-2
+    image: im-ddd/gateway-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/gateway/cmd/server
+        SERVICE_NAME: gateway-svc
+    ports:
+      - "8882:8882"
+    environment:
+      GATEWAY_ID: "gw-2"
+      GATEWAY_WS_ADDR: ":8882"
+      GATEWAY_GRPC_ADDR: ":9082"
+      GATEWAY_ADVERTISE_GRPC_ADDR: "gateway-2:9082"
+      GATEWAY_ADVERTISE_WS_ADDR: "ws://127.0.0.1:8882/ws"
+      GATEWAY_ADMIN_ADDR: ":18082"
+      IDENTITY_ADDR: "identity-svc:9101"
+      MESSAGE_ADDR: "message-svc:9102"
+      CONVERSATION_ADDR: "conversation-svc:9103"
+      PRESENCE_ADDR: "presence-svc:9104"
+      REDIS_ADDR: "redis:6379"
+      ETCD_ENDPOINTS: "etcd:2379"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      identity-svc:
+        condition: service_healthy
+      message-svc:
+        condition: service_healthy
+      conversation-svc:
+        condition: service_healthy
+      presence-svc:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:18082/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  delivery-svc:
+    <<: *go-service-defaults
+    container_name: im-delivery-svc
+    image: im-ddd/delivery-svc:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/delivery/cmd/server
+        SERVICE_NAME: delivery-svc
+    environment:
+      DELIVERY_ADMIN_ADDR: ":19105"
+      KAFKA_BROKERS: "kafka:9092"
+      PRESENCE_ADDR: "presence-svc:9104"
+      GROUP_ADDR: "group-svc:9107"
+      CONVERSATION_ADDR: "conversation-svc:9103"
+      ETCD_ENDPOINTS: "etcd:2379"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+      presence-svc:
+        condition: service_healthy
+      group-svc:
+        condition: service_healthy
+      conversation-svc:
+        condition: service_healthy
+      gateway-1:
+        condition: service_healthy
+      gateway-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19105/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  api-gateway:
+    <<: *go-service-defaults
+    container_name: im-api-gateway
+    image: im-ddd/api-gateway:local
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.service
+      args:
+        SERVICE_CMD: ./services/api-gateway/cmd/server
+        SERVICE_NAME: api-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      API_HTTP_ADDR: ":8080"
+      API_ADMIN_ADDR: ":18080"
+      IDENTITY_ADDR: "identity-svc:9101"
+      RELATION_ADDR: "relation-svc:9106"
+      GROUP_ADDR: "group-svc:9107"
+      MEDIA_ADDR: "media-svc:9108"
+      SEARCH_ADDR: "search-svc:9109"
+      MESSAGE_ADDR: "message-svc:9102"
+      CONVERSATION_ADDR: "conversation-svc:9103"
+      ETCD_ENDPOINTS: "etcd:2379"
+      REDIS_ADDR: "redis:6379"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+    depends_on:
+      identity-svc:
+        condition: service_healthy
+      relation-svc:
+        condition: service_healthy
+      group-svc:
+        condition: service_healthy
+      media-svc:
+        condition: service_healthy
+      search-svc:
+        condition: service_healthy
+      message-svc:
+        condition: service_healthy
+      conversation-svc:
+        condition: service_healthy
+      gateway-1:
+        condition: service_healthy
+      gateway-2:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:18080/healthz > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # Tier 5: Web UI (Nginx SPA + REST/WebSocket Reverse Proxy)
+  # ---------------------------------------------------------------------------
+  web:
+    container_name: im-web
+    image: im-ddd/web:local
+    build:
+      context: ../../web
+      dockerfile: Dockerfile
+    ports:
+      - "${WEB_PORT:-5173}:80"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+      gateway-1:
+        condition: service_healthy
+      gateway-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    networks:
+      - im-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Observability Override: Use container DNS scrape targets in cluster mode
+  # ---------------------------------------------------------------------------
+  prometheus:
+    volumes:
+      - ../prometheus/prometheus.cluster.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus

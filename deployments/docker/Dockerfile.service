@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1.7
+
+FROM golang:1.26-alpine AS builder
+
+WORKDIR /src
+
+RUN apk add --no-cache ca-certificates tzdata
+
+# Cache Go module downloads independently from application source changes.
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY api ./api
+COPY pkg ./pkg
+COPY services ./services
+
+ARG SERVICE_CMD
+ARG SERVICE_NAME=im-service
+
+RUN test -n "${SERVICE_CMD}" && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/service "${SERVICE_CMD}"
+
+FROM alpine:3.21
+
+RUN apk add --no-cache ca-certificates tzdata wget && \
+    adduser -D -u 10001 -H imuser
+
+ARG SERVICE_NAME=im-service
+LABEL org.opencontainers.image.title="${SERVICE_NAME}" \
+      org.opencontainers.image.source="im-ddd"
+
+WORKDIR /app
+
+COPY --from=builder /out/service /usr/local/bin/im-service
+
+USER imuser
+
+ENTRYPOINT ["/usr/local/bin/im-service"]

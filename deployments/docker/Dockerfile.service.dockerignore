@@ -1,0 +1,8 @@
+.git
+.run
+bin
+docs
+web
+deployments
+scripts
+*.md

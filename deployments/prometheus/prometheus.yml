@@ -1,0 +1,52 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Host-mode Prometheus scrape configuration (matches scripts/dev-m1.sh admin ports).
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: im-services
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:18080"]
+        labels:
+          service: api-gateway
+      - targets: ["host.docker.internal:18081"]
+        labels:
+          service: gateway-1
+      - targets: ["host.docker.internal:18082"]
+        labels:
+          service: gateway-2
+      - targets: ["host.docker.internal:19101"]
+        labels:
+          service: identity-svc
+      - targets: ["host.docker.internal:19102"]
+        labels:
+          service: message-svc
+      - targets: ["host.docker.internal:19103"]
+        labels:
+          service: conversation-svc
+      - targets: ["host.docker.internal:19104"]
+        labels:
+          service: presence-svc
+      - targets: ["host.docker.internal:19105"]
+        labels:
+          service: delivery-svc
+      - targets: ["host.docker.internal:19106"]
+        labels:
+          service: relation-svc
+      - targets: ["host.docker.internal:19107"]
+        labels:
+          service: group-svc
+      - targets: ["host.docker.internal:19108"]
+        labels:
+          service: media-svc
+      - targets: ["host.docker.internal:19109"]
+        labels:
+          service: search-svc
+      - targets: ["host.docker.internal:19110"]
+        labels:
+          service: push-svc

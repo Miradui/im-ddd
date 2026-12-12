@@ -1,0 +1,52 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Containerized cluster Prometheus scrape configuration (Docker Compose im-net DNS).
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: im-services
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api-gateway:18080"]
+        labels:
+          service: api-gateway
+      - targets: ["gateway-1:18081"]
+        labels:
+          service: gateway-1
+      - targets: ["gateway-2:18082"]
+        labels:
+          service: gateway-2
+      - targets: ["identity-svc:19101"]
+        labels:
+          service: identity-svc
+      - targets: ["message-svc:19102"]
+        labels:
+          service: message-svc
+      - targets: ["conversation-svc:19103"]
+        labels:
+          service: conversation-svc
+      - targets: ["presence-svc:19104"]
+        labels:
+          service: presence-svc
+      - targets: ["delivery-svc:19105"]
+        labels:
+          service: delivery-svc
+      - targets: ["relation-svc:19106"]
+        labels:
+          service: relation-svc
+      - targets: ["group-svc:19107"]
+        labels:
+          service: group-svc
+      - targets: ["media-svc:19108"]
+        labels:
+          service: media-svc
+      - targets: ["search-svc:19109"]
+        labels:
+          service: search-svc
+      - targets: ["push-svc:19110"]
+        labels:
+          service: push-svc
