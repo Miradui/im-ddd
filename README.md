@@ -1,26 +1,102 @@
-# im-ddd — 分布式即时通讯系统（DDD + Clean Architecture + Hexagonal）
+<div align="center">
 
-基于 **Go Monorepo + React 19 TypeScript** 从零构建的工业级分布式即时通讯系统。项目严格采用 **领域驱动设计（DDD）** 划分限界上下文，业务微服务内部落地 **Clean Architecture + 六边形架构（Ports & Adapters）**，并通过 `go/packages` 静态依赖守卫（[`pkg/archtest`](pkg/archtest/)）强制阻止基础设施泄漏进领域层。
+# im-ddd
+
+**基于 DDD + Clean Architecture + 六边形架构的工业级分布式即时通讯系统**
+
+[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
+[![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](web/package.json)
+[![Architecture](https://img.shields.io/badge/Architecture-DDD%20%7C%20Clean%20%7C%20Hexagonal-6366F1)](docs/architecture/README.md)
+[![Tracing](https://img.shields.io/badge/Observability-OpenTelemetry%20%7C%20Jaeger%20%7C%20Prometheus%20%7C%20Grafana-F97316)](deployments/compose/docker-compose.infra.yml)
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
+
+*12 个 Go 微服务（13 进程，含双有状态 WebSocket 网关）· React 19 Web 客户端 · 纯 TS IM SDK · 压测与混沌演练 CLI · 全链路 OTel 追踪*
+
+[快速启动](#快速启动) · [系统架构](#系统全景架构) · [全链路可观测](#全链路可观测性实机瀑布图) · [故障演练与压测](#测试故障演练与性能基准) · [架构文档](#架构设计文档)
+
+</div>
 
 ---
 
-## 核心特性
+## 核心工程亮点
 
-- **双网关水平扩展与在线路由**：默认运行双有状态 WebSocket 网关（`gw-1` / `gw-2`），基于 **etcd Lease** 实现服务注册与 10s 宕机自动摘除；`presence-svc` 维护多端设备路由并支持同端互踢（`KickNotify`）。
+- **编译器级 DDD 架构守卫**：7 个核心业务微服务严格遵循 **Clean Architecture + 六边形架构（Ports & Adapters）**，并通过基于 `go/packages` 的静态依赖守卫（[`pkg/archtest`](pkg/archtest/)）强制阻止任何基础设施代码逆向渗入 `domain/` 与 `usecase/`。
+- **双网关长连接与高可用自愈**：默认运行 `gw-1` / `gw-2` 双 WebSocket 网关（Protobuf 二进制帧），通过 **etcd 10s Lease** 注册保活；实测 `SIGKILL` 强杀 `gateway-1` 后 etcd 自动摘除、客户端无感切至 `gateway-2` 并经 **Two-Phase Sync** 零丢包补齐宕机期消息。
 - **消息不丢、不重、严格有序**：
-  - **保序**：单会话单调递增 `seq`，支持两种可切换发号模式——**Redis 原子递增 + MongoDB 冷启动安全恢复**（默认）与 **MongoDB Leaf-Segment 双 Buffer 异步预取号段发号器**（`SEQ_ALLOCATOR_MODE=segment`，80% 阈值后台预取，摆脱 Redis 持久化依赖）。
-  - **幂等**：`(sender_id, client_msg_id)` Redis 缓存 + MongoDB 唯一索引兜底 + 消费端 `consumed_events` 去重。
-  - **可靠性**：MongoDB 副本集（`rs0`）多文档 ACID 事务（`messages` + `outbox_events`）+ Transactional Outbox Relay 投递 Kafka + 客户端 Push+Pull 空洞检测与 Two-Phase Sync 断线补拉。
-- **单聊 / 小群 / 大群混合扩散（Hybrid Fanout）**：
-  - 统一单份消息持久化（绝不复制 N 份消息正文）；
-  - 普通群（成员 ≤ 500）采用写扩散（`WriteFanout`）批量推送；
-  - 超大群（成员 > 500，带 400 迟滞回切阈值）自动切换读扩散（`ReadFanout`），仅更新单行 `group_timeline_meta` 并推送轻量 `SyncNotify`，未读数读时动态计算。
-- **全功能扩展闭环**：
-  - **消息撤回三端联动**：2 分钟时间窗 / 群主管理员越权校验 → 实时 `RecallNotify` 替换气泡 + 会话摘要刷新 + 搜索索引即时删除；
-  - **富媒体存储（MinIO）**：预签名 PUT/GET 直传 + **SHA256 秒传命中复用** + 发送前 `VerifyMediaReady` ACL 校验；
-  - **CQRS 全文检索**：消费 Kafka 实时维护倒排索引（支持 OpenSearch 与零依赖内存引擎自动切换），查询前经 `conversation-svc` 严格校验可见会话与 `min_visible_seq`（零越权）；
-  - **离线推送与免打扰**：全端离线且未免打扰时路由至 `im.push.offline`，由 `push-svc` 分发至 Webhook/调试缓冲。
-- **高可用防护与可观测性**：Gateway 单连接令牌桶限流（429）、256 帧有界下行写缓冲背压指标、全链路结构化日志、Prometheus 指标抓取与预置 Grafana 大盘。
+  - **双模式会话级 `Seq` 发号器**：支持 **Redis 原子递增 + MongoDB 冷启动安全恢复** 与 **MongoDB Leaf-Segment 双 Buffer 异步预取号段发号器**（`SEQ_ALLOCATOR_MODE=segment`，消耗达 80% 后台预取下一号段，彻底摆脱 Redis 持久化依赖）；
+  - **强事务 Outbox**：MongoDB 副本集（`rs0`）多文档 ACID 事务原子写入 `messages + outbox_events`，PG 业务域使用 `FOR UPDATE SKIP LOCKED` Outbox Relay 可靠投递 Kafka；
+  - **Push + Pull 空洞自愈 & 三层幂等**：客户端自动检测 `seq > local_seq + 1` 并精准补拉缺失区间；`(sender_id, client_msg_id)` Redis + DB 唯一索引 + 消费端 `consumed_events` 实现全链路幂等。
+- **混合扩散群聊（Hybrid Fanout + 迟滞防抖）**：所有会话统一**单份消息落库**；普通群（≤ 500 人）写扩散 + 按网关合并 `BatchPush`，超大群（> 500 人，回切阈值 < 400 防抖）自动切读扩散，仅写单行 `group_timeline_meta` 并推送轻量 `SyncNotify`，未读数读时动态计算。
+- **全功能 IM 业务闭环**：
+  - 多端同时在线自同步、同端互踢（`KickNotify`）、已读回执与多端红点实时清零；
+  - 消息撤回三端联动（2 分钟窗口/群主管理员权限 → 气泡即时替换 + 会话摘要刷新 + 搜索索引同步删除）；
+  - MinIO 预签名直传 + **SHA256 秒传命中复用** + 发送前 `VerifyMediaReady` ACL 校验；
+  - CQRS 权限全文检索（支持 OpenSearch 与零依赖内置倒排引擎自动降级，查询前强制校验会话可见性与 `min_visible_seq`，零越权）；
+  - 离线推送路由（全端离线且未免打扰触发 `im.push.offline`）与 Gateway 单连接令牌桶限流（429）+ 256 帧有界下行背压保护。
+- **全链路 OpenTelemetry 分布式追踪**：W3C `traceparent` 贯穿 **WebSocket → gRPC (`otelgrpc`) → MongoDB/PG Outbox → Kafka Header → 多消费者并发扇出 → 跨网关推送**，在 Jaeger 中一图串联 8+ 服务调用瀑布。
+
+---
+
+## 系统全景架构
+
+```mermaid
+flowchart TB
+    subgraph Clients["客户端层"]
+        WEB["Web IM Client\n(React 19 + Pure TS SDK + IndexedDB)"]
+        CLI["cli-bench\n(压测 / 混沌演练 / 终端聊天)"]
+    end
+
+    subgraph Edge["接入与路由运行面"]
+        APIGW["api-gateway (:8080)\nREST 控制面 / JWT / CORS"]
+        GW1["gateway-1 (WS :8881 / gRPC :9081)\n双网关 · 令牌桶限流 · 背压"]
+        GW2["gateway-2 (WS :8882 / gRPC :9082)\netcd 10s Lease 保活"]
+        PRES["presence-svc (:9104)\n多端路由 & 同端互踢"]
+        DELIV["delivery-svc\n混合扩散路由 & BatchPush"]
+    end
+
+    subgraph Domains["DDD 限界上下文 (Clean + Hexagonal + archtest)"]
+        ID["identity-svc\nEd25519 JWT"]
+        REL["relation-svc\n好友 / 黑名单"]
+        GRP["group-svc\n群管理 / 迟滞模式"]
+        MSG["message-svc\nMongo RS Outbox / Leaf-Segment"]
+        CONV["conversation-svc\n会话同步 / 已读回执"]
+        MEDIA["media-svc\nMinIO 预签名 / SHA256 秒传"]
+        SEARCH["search-svc\nCQRS 权限全文检索"]
+        PUSH["push-svc\n离线推送 / Webhook"]
+    end
+
+    subgraph Infra["基础设施 & 可观测栈"]
+        PG[("PostgreSQL 16\n5 个隔离业务库")]
+        MONGO[("MongoDB 7 RS\nACID Outbox + 号段")]
+        REDIS[("Redis 7\n路由 / 幂等 / 缓存")]
+        KAFKA{{"Kafka 3.9 KRaft\n按 conv_id 分区有序"}}
+        ETCD[("etcd v3\n服务发现 & Lease")]
+        MINIO[("MinIO S3\n媒体对象存储")]
+        OBS["Jaeger :16686 · Prometheus :9090 · Grafana :3001"]
+    end
+
+    WEB & CLI -->|HTTPS REST| APIGW
+    WEB & CLI <-->|WSS Protobuf Frame| GW1 & GW2
+
+    APIGW --> ID & REL & GRP & MSG & CONV & MEDIA & SEARCH
+    GW1 & GW2 --> PRES & MSG & CONV
+    GW1 & GW2 -.->|Lease| ETCD
+
+    MSG -->|ACL| REL & GRP & MEDIA
+    MSG --> MONGO
+    MSG -.->|Outbox Relay| KAFKA
+    ID & REL & GRP & CONV & MEDIA --> PG
+    PRES --> REDIS
+    MEDIA --> MINIO
+
+    KAFKA --> DELIV & CONV & SEARCH & PUSH
+    DELIV --> PRES & GRP & CONV
+    DELIV -->|gRPC BatchPush| GW1 & GW2
+    DELIV -.->|Watch| ETCD
+
+    Edge & Domains -.->|OTLP /metrics| OBS
+```
 
 ---
 
@@ -28,43 +104,30 @@
 
 ```text
 im-ddd/
-├── docs/architecture/        # 6 篇完整奠基架构文档（战略/战术/分布式/协议/路线图/前端）
-├── api/
-│   ├── proto/                # Protobuf 权威契约（Buf 管理，统一生成 Go + TypeScript）
-│   └── gen/go/               # Go gRPC & Protobuf 生成代码
-├── pkg/                      # 无业务语义的共享技术底座（ddd/outbox/idgen/etcd/kafka/pg/mongo/redis/jwt/obs/archtest）
-├── services/                 # 12 个独立微服务（运行时 13 进程，含双 gateway）
-│   ├── api-gateway/          # HTTP REST 控制面入口（JWT 鉴权、CORS、gRPC 聚合）
-│   ├── gateway/              # 有状态 WebSocket 长连接网关（gw-1 / gw-2，Protobuf 二进制帧）
-│   ├── presence/             # 多端在线路由表 & 同端互踢协调
-│   ├── delivery/             # Kafka 消费 + 混合扩散路由 + BatchPush 合并 + 离线推送路由
-│   ├── identity/             # 用户身份与 Ed25519 JWT 签发（PG im_identity）
-│   ├── relation/             # 好友审批与黑名单（PG im_relation）
-│   ├── group/                # 群组管理与混合扩散迟滞状态机（PG im_group）
-│   ├── message/              # 消息核心域与发号器（MongoDB RS im_message）
-│   ├── conversation/         # 会话列表、未读红点与已读回执（PG im_conversation）
-│   ├── media/                # 预签名直传与 SHA256 秒传（PG im_media + MinIO）
-│   ├── search/               # CQRS 全文检索读模型（OpenSearch / 内置倒排引擎）
-│   └── push/                 # 离线推送适配（Mock RingBuffer + 可选 Webhook）
-├── clients/cli-bench/        # Go 分布式压测（bench）、4 项混沌故障演练（chaos）与交互式客户端（chat）
+├── docs/architecture/        # 6 篇奠基架构文档（战略/战术/分布式/协议/路线图/前端）
+├── api/                      # Buf 管理的 Protobuf 权威契约与 Go 生成代码
+├── pkg/                      # 纯技术共享底座（ddd/outbox/idgen/etcd/kafka/pg/mongo/redis/jwt/obs/archtest）
+├── services/                 # 12 个独立 Go 微服务（运行时 13 进程，含双 gateway）
+├── clients/cli-bench/        # 分布式并发压测（bench）、4 项混沌演练（chaos）与终端聊天（chat）
 ├── web/                      # React 19 + TS + Vite + Tailwind + Zustand + IndexedDB Web IM 客户端
 ├── deployments/
-│   ├── docker/               # 统一多阶段 Go Dockerfile（单文件构建全部 12 微服务）
-│   ├── compose/              # docker-compose.infra.yml（底座）+ docker-compose.cluster.yml（全容器集群）
-│   ├── migrations/           # PostgreSQL 5 库隔离 DDL + MongoDB 索引与集合初始化
+│   ├── docker/               # 统一 Go 多阶段 Dockerfile（单文件构建全部 12 微服务）
+│   ├── compose/              # docker-compose.infra.yml（底座+可观测）+ docker-compose.cluster.yml（全容器集群）
+│   ├── migrations/           # PostgreSQL 5 库隔离 DDL + MongoDB 集合与索引初始化
 │   ├── prometheus/           # 宿主机模式 & 容器集群模式双套抓取配置
-│   └── grafana/              # 预置 Datasource 与 12 面板 IM Overview Dashboard
-├── scripts/                  # 数据库迁移与 13 进程本地一键启停脚本
-└── tests/e2e/                # M1–M4 分布式端到端与真进程级 SIGKILL 故障演练测试套件
+│   └── grafana/              # 自动预置 Prometheus Datasource 与 12 面板 IM Overview Dashboard
+├── scripts/                  # 数据库迁移与 13 进程一键启停脚本
+├── tests/e2e/                # M1–M4 分布式端到端与真进程级 SIGKILL 故障演练测试套件
+└── .github/workflows/ci.yml  # 4-Job GitHub Actions CI（Go Race+Arch / Web / Compose / Docker Build）
 ```
 
 ---
 
 ## 快速启动
 
-### 方式一：本地混合开发模式（推荐日常开发与调试）
+### 方式一：本地混合开发模式（推荐日常调试与压测）
 
-基础设施运行在 Docker 中，13 个 Go 微服务进程在宿主机秒级编译运行：
+基础设施与可观测栈运行在 Docker 中，13 个 Go 微服务在宿主机秒级编译启动：
 
 ```bash
 # 1. 启动基础设施（PostgreSQL / MongoDB RS / Redis / Kafka KRaft / etcd / MinIO）
@@ -73,21 +136,20 @@ make infra-up
 # 2. 初始化 5 个 PG 业务库与 MongoDB 索引/集合（幂等可重复执行）
 make migrate
 
-# 3. 编译并一键启动全部 13 个 Go 进程（含双网关 gw-1 / gw-2）
-make m1-up
-# 可选：启用 MongoDB Leaf-Segment 号段发号器与混沌测试钩子
-# SEQ_ALLOCATOR_MODE=segment GATEWAY_CHAOS_ENABLED=true make m1-up
+# 3. （可选）启动全套可观测栈：Prometheus (:9090) + Grafana (:3001) + Jaeger (:16686)
+make obs-up
 
-# 4. 启动 Web 前端（访问 http://localhost:5173）
+# 4. 编译并一键拉起全部 13 个 Go 进程（含双网关 gw-1 / gw-2）
+make m1-up
+# 如需开启全链路 Jaeger 追踪 + MongoDB 号段发号器 + 混沌测试钩子：
+# OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
+#   SEQ_ALLOCATOR_MODE=segment GATEWAY_CHAOS_ENABLED=true make m1-up
+
+# 5. 启动 Web 前端（访问 http://localhost:5173）
 cd web && npm install && npm run dev
 ```
 
-常用运维命令：
-```bash
-make m1-status      # 查看 13 进程运行状态
-make m1-down        # 优雅停止 13 进程
-make obs-up         # 启动 Prometheus (:9090) + Grafana (:3000，免密自动加载 IM 大盘)
-```
+常用运维命令：`make m1-status`（查看 13 进程状态）、`make m1-down`（优雅停止）、`make verify`（全仓静态检查+单测+构建）。
 
 ### 方式二：全容器化一键部署（Docker Compose）
 
@@ -97,70 +159,72 @@ make obs-up         # 启动 Prometheus (:9090) + Grafana (:3000，免密自动�
 # 一键拉起全套分布式集群 + Web 前端（默认 http://localhost:5173）
 make cluster-up
 
-# 如需同时启动 Prometheus & Grafana 监控栈：
+# 同时拉起 Prometheus + Grafana + Jaeger 并开启全链路 OTLP 追踪：
+OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 \
 docker compose -f deployments/compose/docker-compose.infra.yml \
   -f deployments/compose/docker-compose.cluster.yml \
   --profile obs up -d --build
+```
 
-# 查看状态 / 停止集群
-make cluster-ps
-make cluster-down
+---
+
+## 全链路可观测性（实机瀑布图）
+
+启动 `make obs-up` 后直接访问：
+- **Jaeger UI**：`http://localhost:16686`（单条消息跨 8+ 微服务的完整分布式追踪瀑布）
+- **Grafana 大盘**：`http://localhost:3001`（免密直进，自动加载 `IM-DDD Distributed Cluster Overview` 12 面板）
+- **Prometheus**：`http://localhost:9090/targets`（13/13 业务进程全量 `UP` 抓取）
+
+以下为开启 `OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318` 后在 Jaeger 实机捕获的**单条跨节点消息全链路 Trace**（TraceID `9da138448cd77bfe09a91f4914841aad`，单次请求 14 个 Span 横跨 8 个独立微服务）：
+
+```text
+[gateway-gw-1    ] ws.send_msg (6.29ms)
+  └─[gateway-gw-1  ] gRPC im.message.v1.MessageService/SendMessage (6.28ms)
+     └─[message-svc] gRPC SendMessage (6.15ms)
+        ├─[message-svc -> relation-svc] CheckCanSendSingle (0.42ms)
+        └─[message-svc] outbox.publish (0.93ms)     # MongoDB RS Tx -> Outbox -> Kafka traceparent
+           ├─[search-svc      ] kafka.consume im.message.accepted (0.01ms)
+           ├─[conversation-svc] kafka.consume im.message.accepted (3.47ms)
+           └─[delivery-svc    ] kafka.consume im.message.accepted (17.13ms)
+              ├─[delivery-svc -> presence-svc    ] BatchQueryOnlineSessions (0.57ms)
+              ├─[delivery-svc -> conversation-svc] GetUserMuteStatus (1.52ms)
+              └─[push-svc                        ] kafka.consume im.push.offline (0.33ms)
 ```
 
 ---
 
 ## 测试、故障演练与性能基准
 
-### 1. 单元测试、竞态检测与架构守卫
-
+### 1. 全仓校验（CI 同款）
 ```bash
-# 全仓 Go 竞态检测单测（含全部 7 个业务域 Clean+Hexagonal 依赖守卫）
-make test
-
-# 前端类型检查、Vitest 单元/集成测试与生产构建
-cd web && npm run typecheck && npm run test && npm run build
+make verify   # go vet + go test -race (含 7 项 archtest) + web typecheck/vitest/build
 ```
 
-### 2. 端到端分布式验收与真进程级故障演练（M1–M4）
-
+### 2. M1–M4 分布式端到端与真进程级 `SIGKILL` 故障演练
 ```bash
-# 启动测试参数集群（小阈值演示大群 ReadFanout + Segment 发号器 + 混沌丢包开关）
 SEQ_ALLOCATOR_MODE=segment SEQ_SEGMENT_STEP=20 \
-GROUP_READ_FANOUT_THRESHOLD=3 GATEWAY_CHAOS_ENABLED=true \
-./scripts/dev-m1.sh up
+GROUP_READ_FANOUT_THRESHOLD=3 GATEWAY_CHAOS_ENABLED=true ./scripts/dev-m1.sh up
 
-# 运行全套 M1 + M2 + M3 + M4 E2E 测试（含 SIGKILL 强杀 gateway-1 自愈与自动拉起恢复）
-make e2e
+make e2e      # 5/5 端到端套件（含真实 SIGKILL gateway-1 -> etcd 租约摘除 -> gw-2 补拉自愈）
+make chaos    # CLI 4 项分布式混沌演练清单（跨网关 / 并发幂等 / 服务端丢包补拉 / 断线切换）
 ```
 
-### 3. CLI 压测与 4 项混沌演练工具（`clients/cli-bench`）
-
+### 3. 本地实机压测基准（`cli-bench`）
 ```bash
-# 一键运行 4 项分布式故障演练（跨网关通信、并发重复包幂等、服务端混沌丢包补拉、断线切换重连同步）
-make chaos
-
-# 运行多网关跨节点并发压测（支持 table / markdown / json 输出）
 go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
-
-# 启动交互式终端聊天客户端
-go run ./clients/cli-bench chat --username alice --password 'StrongPass!2026' --register
 ```
 
-#### 本地实机压测基准参考（Apple Silicon，13 进程集群，MongoDB Leaf-Segment 发号器）
-
-> 测试条件：`cli-bench bench --pairs 20 --msgs 25`（40 个活跃 WebSocket 长连接分布于 `gw-1` / `gw-2`，500 条 100% 跨网关单聊消息，开启真实 MongoDB RS ACID 事务 + Outbox + Kafka + ACL 校验，`SEQ_SEGMENT_STEP=20` 触发 20 次异步号段预取切换）。
+> 实测环境：Apple Silicon，13 进程完整分布式集群，启用 **MongoDB Leaf-Segment 发号器**（`SEQ_SEGMENT_STEP=20`，20 对会话全部触发 80% 异步号段预取切换）、真实 MongoDB RS ACID 事务 + Outbox + Kafka + ACL 校验，40 个长连接分布于 `gw-1` / `gw-2`，500 条 100% 跨网关消息。
 
 | 指标 | 样本数 | P50 | P95 | P99 | 吞吐 / 完整率 |
 | --- | --- | --- | --- | --- | --- |
-| **WS Connect + JWT Auth** | 40 | 9.95 ms | 10.81 ms | 11.02 ms | 100% 建连成功 |
-| **SendAck RTT（含 DB 事务）** | 500 | 97.05 ms | 163.51 ms | 166.93 ms | **2,865.17 msg/s** |
+| **WS Connect + Ed25519 JWT Auth** | 40 | 9.95 ms | 10.81 ms | 11.02 ms | 100% 建连成功 |
+| **SendAck RTT（含 Mongo RS 事务）** | 500 | 97.05 ms | 163.51 ms | 166.93 ms | **2,865.17 msg/s** |
 | **跨网关端到端投递** | 500 | 1,322.97 ms | 2,278.93 ms | 2,329.28 ms | **100.00% (500/500)，0 丢包 / 0 错误** |
 
 ---
 
 ## 架构设计文档
-
-完整的架构决策、战术模型、协议规范与演进路线详见 [`docs/architecture/`](docs/architecture/README.md)：
 
 1. [01. DDD 战略设计与限界上下文映射](docs/architecture/01-ddd-strategic-design.md)
 2. [02. DDD 战术设计（Clean + Hexagonal 分层与聚合根）](docs/architecture/02-ddd-tactical-design.md)
@@ -168,3 +232,11 @@ go run ./clients/cli-bench chat --username alice --password 'StrongPass!2026' --
 4. [04. 通信协议与多模存储模型（PG / MongoDB / Redis / Kafka）](docs/architecture/04-protocol-and-storage.md)
 5. [05. Go Monorepo 工程结构与 M0–M4 实施路线图](docs/architecture/05-repo-and-roadmap.md)
 6. [06. Web 前端架构与纯 TS IM SDK 内核设计](docs/architecture/06-frontend-architecture.md)
+
+---
+
+## 参与贡献与许可
+
+- 贡献指南（含 DDD 架构约束与 Conventional Commits 规范）：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 安全策略与生产加固建议：[SECURITY.md](SECURITY.md)
+- 开源协议：[MIT License](LICENSE)

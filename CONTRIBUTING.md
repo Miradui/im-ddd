@@ -1,0 +1,110 @@
+# Contributing to im-ddd
+
+Thank you for contributing to **im-ddd**! This guide summarizes the repository layout, architectural boundaries, Protobuf workflow, local verification commands, and commit conventions.
+
+## Monorepo Layout
+
+```text
+im-ddd/
+├── api/
+│   ├── proto/          # Source-of-truth Protobuf contracts (managed by Buf)
+│   └── gen/go/         # Generated Go Protobuf & gRPC bindings
+├── pkg/                # Domain-agnostic shared infrastructure & archtest guard
+├── services/           # 12 Go microservices (13 runtime processes incl. gw-1 & gw-2)
+├── clients/cli-bench/  # Distributed benchmark, chaos drill & CLI chat client
+├── web/                # React 19 + TypeScript + Vite + Tailwind + Zustand + IndexedDB SPA
+├── deployments/        # Dockerfiles, Compose stacks, DB migrations, Prometheus & Grafana
+├── scripts/            # Migration runner & local 13-process orchestrator
+└── tests/e2e/          # M1–M4 distributed end-to-end & SIGKILL failover tests
+```
+
+## Architecture Rules (Clean + Hexagonal DDD)
+
+Every domain microservice under `services/<name>/internal/` must obey strict inward-only dependencies, enforced automatically by the AST guard in `pkg/archtest`:
+
+```text
+internal/adapter/inbound  ──┐
+                            ├──▶ internal/usecase ──▶ internal/domain
+internal/adapter/outbound ──┘
+```
+
+- **`internal/domain`**: Pure Go domain entities, value objects, domain services, and repository/event port interfaces. Must **never** import `internal/usecase`, `internal/adapter/**`, database/MQ/gRPC drivers (`pgx`, `mongo-driver`, `go-redis`, `franz-go`, `etcd`, `grpc`), or `pkg/storage`, `pkg/mq`, `pkg/discovery`.
+- **`internal/usecase`**: Application orchestration and port interfaces. Depends only on `internal/domain` and standard/pure packages; must **never** import `internal/adapter/**` or concrete infrastructure drivers.
+- **`internal/adapter/inbound` & `internal/adapter/outbound`**: Transport handlers (gRPC/HTTP/WS/Kafka consumers) and persistence/external adapters implementing domain/usecase ports.
+- **Database-per-Service Isolation**: Services communicate strictly over gRPC or Kafka domain events—never across another service's PostgreSQL database or MongoDB collection.
+
+Run the architecture guard anytime with:
+
+```bash
+make test-arch
+```
+
+## Protobuf & Code Generation Workflow
+
+All gRPC service contracts and WebSocket binary frame schemas live in `api/proto/` and are managed with [Buf](https://buf.build/) (`buf.yaml`, `buf.gen.yaml`).
+
+1. Edit `.proto` definitions under `api/proto/`.
+2. Regenerate both Go (`api/gen/go/`) and TypeScript (`web/src/gen/`) code:
+   ```bash
+   make proto
+   ```
+   (`make proto` automatically installs pinned `buf`, `protoc-gen-go`, and `protoc-gen-go-grpc` into `.tools/bin`, and installs `protoc-gen-es` in `web/node_modules`.)
+3. Commit both the `.proto` changes and generated outputs in the same PR.
+
+## Local Development & Verification
+
+### Prerequisites
+- Go matching `go.mod`
+- Node.js 22+ & npm (for `web/`)
+- Docker & Docker Compose v2
+
+### Quick Local Loop
+
+```bash
+# 1. Start infrastructure (Postgres, MongoDB RS, Redis, etcd, Kafka KRaft, MinIO)
+make infra-up
+
+# 2. Apply idempotent PG & MongoDB migrations
+make migrate
+
+# 3. Build & start all 13 local Go service processes
+make m1-up
+
+# Optional: start Prometheus (:9090), Grafana (:3000), and Jaeger (:16686)
+make obs-up
+# Optional: enable OTLP trace export to Jaeger
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make m1-up
+```
+
+### Required Checks Before Opening a PR
+
+```bash
+# Full Go vet + race unit/arch tests + Web typecheck, Vitest & production build
+make verify
+```
+
+When modifying cross-service flows, gateway routing, fanout, or recovery paths, also run the distributed suites against a live local cluster:
+
+```bash
+# End-to-end M1–M4 suite (requires running infra + migrated DBs + local cluster)
+make e2e
+
+# 4-scenario distributed chaos drill (cross-gw, idempotency, drop-seq recovery, reconnect)
+make chaos
+```
+
+## Commit & Pull Request Conventions
+
+We follow [Conventional Commits](https://www.conventionalcommits.org/):
+
+```text
+<type>(<scope>): <imperative summary>
+```
+
+Common types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `ci`, `build`, `chore`.  
+Examples:
+- `feat(message): add leaf-segment sequence allocator`
+- `fix(gateway): bound outbound write queue backpressure metric`
+- `ci(github): add docker buildx smoke test workflow`
+
+Please keep PRs focused, include unit/regression tests for behavior changes, and complete the checklist in `.github/PULL_REQUEST_TEMPLATE.md`.
