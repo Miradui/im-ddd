@@ -24,7 +24,7 @@
 - **编译器级 DDD 架构守卫**：7 个核心业务微服务严格遵循 **Clean Architecture + 六边形架构（Ports & Adapters）**，并通过基于 `go/packages` 的静态依赖守卫（[`pkg/archtest`](pkg/archtest/)）强制阻止任何基础设施代码逆向渗入 `domain/` 与 `usecase/`。
 - **双网关长连接与高可用自愈**：默认运行 `gw-1` / `gw-2` 双 WebSocket 网关（Protobuf 二进制帧），通过 **etcd 10s Lease** 注册保活；实测 `SIGKILL` 强杀 `gateway-1` 后 etcd 自动摘除、客户端无感切至 `gateway-2` 并经 **Two-Phase Sync** 零丢包补齐宕机期消息。
 - **消息不丢、不重、严格有序**：
-  - **双模式会话级 `Seq` 发号器**：支持 **Redis 原子递增 + MongoDB 冷启动安全恢复** 与 **MongoDB Leaf-Segment 双 Buffer 异步预取号段发号器**（`SEQ_ALLOCATOR_MODE=segment`，消耗达 80% 后台预取下一号段，彻底摆脱 Redis 持久化依赖）；
+  - **双模式会话级 `Seq` 候选号**：支持 **Redis 原子递增 + MongoDB 冷启动安全恢复** 与 **MongoDB Leaf-Segment 双 Buffer 异步预取号段发号器**（`SEQ_ALLOCATOR_MODE=segment`，消耗达 80% 后台预取下一号段，不依赖 Redis 持久化）。[M5 消息事务](docs/architecture/08-message-consistency.md)按已提交会话尾序号校准候选值，避免重启或回滚引入空号。
   - **强事务 Outbox**：MongoDB 副本集（`rs0`）多文档 ACID 事务原子写入 `messages + outbox_events`，PG 业务域使用 `FOR UPDATE SKIP LOCKED` Outbox Relay 可靠投递 Kafka；
   - **Push + Pull 空洞自愈 & 三层幂等**：客户端自动检测 `seq > local_seq + 1` 并精准补拉缺失区间；`(sender_id, client_msg_id)` Redis + DB 唯一索引 + 消费端 `consumed_events` 实现全链路幂等。
 - **混合扩散群聊（Hybrid Fanout + 迟滞防抖）**：所有会话统一**单份消息落库**；普通群（≤ 500 人）写扩散 + 按网关合并 `BatchPush`，超大群（> 500 人，回切阈值 < 400 防抖）自动切读扩散，仅写单行 `group_timeline_meta` 并推送轻量 `SyncNotify`，未读数读时动态计算。
@@ -209,7 +209,7 @@ make e2e      # 5/5 端到端套件（含真实 SIGKILL gateway-1 -> etcd 租约
 make chaos    # CLI 4 项分布式混沌演练清单（跨网关 / 并发幂等 / 服务端丢包补拉 / 断线切换）
 ```
 
-### 3. 本地实机压测基准（`cli-bench`）
+### 3. 本地实机压测基准（`cli-bench`，M5 调整前的历史样本）
 ```bash
 go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 ```
@@ -233,6 +233,7 @@ go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 5. [05. Go Monorepo 工程结构与 M0–M4 实施路线图](docs/architecture/05-repo-and-roadmap.md)
 6. [06. Web 前端架构与纯 TS IM SDK 内核设计](docs/architecture/06-frontend-architecture.md)
 7. [07. M5–M10 迭代路线图与验收计划](docs/architecture/07-iteration-roadmap.md)
+8. [08. 已提交消息的连续序号与幂等回执](docs/architecture/08-message-consistency.md)
 
 ---
 

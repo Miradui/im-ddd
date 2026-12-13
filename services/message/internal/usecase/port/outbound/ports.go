@@ -36,7 +36,7 @@ type MediaVerifier interface {
 	VerifyMediaReady(ctx context.Context, mediaID string) error
 }
 
-// SequenceAllocator allocates strictly monotonically increasing per-conversation sequence numbers.
+// SequenceAllocator reserves a candidate. A reservation can outlive its writer and is never an ACK.
 type SequenceAllocator interface {
 	NextSeq(ctx context.Context, convID model.ConversationID) (uint64, error)
 }
@@ -59,7 +59,8 @@ type IdempotencyStore interface {
 type MessageRepository interface {
 	FindByClientMsgID(ctx context.Context, senderID uint64, clientMsgID string) (*model.Message, error)
 	FindByID(ctx context.Context, msgID uint64) (*model.Message, error)
-	SaveWithOutbox(ctx context.Context, msg *model.Message, events []ddd.DomainEvent) error
+	// AppendWithOutbox commits the next contiguous seq and returns the resulting aggregate.
+	AppendWithOutbox(ctx context.Context, params model.NewMessageParams) (*model.Message, error)
 	UpdateWithOutbox(ctx context.Context, msg *model.Message, events []ddd.DomainEvent) error
 }
 

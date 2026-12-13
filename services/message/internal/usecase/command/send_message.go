@@ -16,8 +16,6 @@ import (
 	"github.com/hxf/im-ddd/services/message/internal/usecase/port/outbound"
 )
 
-const maxSeqConflictRetries = 3
-
 // SendMessageHandler implements inbound.SendMessageUseCase.
 type SendMessageHandler struct {
 	repo          outbound.MessageRepository
@@ -118,6 +116,12 @@ func (h *SendMessageHandler) Execute(ctx context.Context, cmd inbound.SendMessag
 		}
 	}
 
+	// A committed retry is a read, even if permissions or media availability
+	// changed after the original ACK. The unique index still arbitrates concurrent sends.
+	if ack, lookupErr := h.loadCommittedAck(ctx, cmd.SenderID, clientMsgID); !errors.Is(lookupErr, model.ErrMessageNotFound) {
+		return ack, lookupErr
+	}
+
 	// 2. ACL send policy validation (blocklist / group membership / mute / fanout mode).
 	fanoutMode := model.FanoutModeWrite
 	if h.policyChecker != nil {
@@ -152,58 +156,32 @@ func (h *SendMessageHandler) Execute(ctx context.Context, cmd inbound.SendMessag
 		return nil, fmt.Errorf("send message: allocate msg_id: %w", err)
 	}
 
-	// 4. Allocate monotonic seq + persist Message & Outbox atomically.
-	// Retry up to maxSeqConflictRetries if an extreme seq collision occurs on uk_conv_seq.
-	var persisted *model.Message
-	for attempt := 0; attempt < maxSeqConflictRetries; attempt++ {
-		seq, seqErr := h.seqAllocator.NextSeq(ctx, resolved.ConversationID)
-		if seqErr != nil {
-			return nil, fmt.Errorf("send message: allocate seq: %w", seqErr)
-		}
-
-		msg, buildErr := model.NewMessage(model.NewMessageParams{
-			MsgID:          msgID,
-			ConversationID: resolved.ConversationID,
-			ConvType:       resolved.ConvType,
-			TargetID:       resolved.TargetID,
-			Seq:            seq,
-			SenderID:       cmd.SenderID,
-			ClientMsgID:    clientMsgID,
-			MsgType:        cmd.MsgType,
-			Payload:        cmd.Payload,
-			PayloadBytes:   cmd.PayloadBytes,
-			TextContent:    cmd.Payload.TextContent(),
-			FanoutMode:     fanoutMode,
-			SourceDeviceID: cmd.SourceDeviceID,
-			CreatedAt:      h.clock.Now(),
-		})
-		if buildErr != nil {
-			return nil, buildErr
-		}
-
-		events := msg.PullEvents()
-		saveErr := h.repo.SaveWithOutbox(ctx, msg, events)
-		if saveErr == nil {
-			persisted = msg
-			break
-		}
-
-		// Unique index (sender_id, client_msg_id) fallback: recover existing message and return deduplicated=true.
-		if errors.Is(saveErr, model.ErrDuplicateMessage) {
-			return h.handleDuplicateFallback(ctx, cmd.SenderID, clientMsgID)
-		}
-
-		// Unique index (conversation_id, seq) extreme failover retry.
-		if errors.Is(saveErr, model.ErrSeqConflict) && attempt+1 < maxSeqConflictRetries {
-			h.log(ctx).Warn("sequence conflict detected on persist, retrying seq allocation",
-				slog.String("conversation_id", resolved.ConversationID.String()),
-				slog.Uint64("seq", seq),
-				slog.Int("attempt", attempt+1),
-			)
-			continue
-		}
-
-		return nil, saveErr
+	// 4. Reserve once. Only the transaction's committed seq may reach the ACK or cache.
+	candidate, err := h.seqAllocator.NextSeq(ctx, resolved.ConversationID)
+	if err != nil {
+		return nil, fmt.Errorf("send message: allocate seq: %w", err)
+	}
+	persisted, err := h.repo.AppendWithOutbox(ctx, model.NewMessageParams{
+		MsgID:          msgID,
+		ConversationID: resolved.ConversationID,
+		ConvType:       resolved.ConvType,
+		TargetID:       resolved.TargetID,
+		Seq:            candidate,
+		SenderID:       cmd.SenderID,
+		ClientMsgID:    clientMsgID,
+		MsgType:        cmd.MsgType,
+		Payload:        cmd.Payload,
+		PayloadBytes:   cmd.PayloadBytes,
+		TextContent:    cmd.Payload.TextContent(),
+		FanoutMode:     fanoutMode,
+		SourceDeviceID: cmd.SourceDeviceID,
+		CreatedAt:      h.clock.Now(),
+	})
+	if errors.Is(err, model.ErrDuplicateMessage) {
+		return h.loadCommittedAck(ctx, cmd.SenderID, clientMsgID)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	// 5. Wake up outbox relay worker immediately for low-latency Kafka delivery.
@@ -228,7 +206,7 @@ func (h *SendMessageHandler) Execute(ctx context.Context, cmd inbound.SendMessag
 	}, nil
 }
 
-func (h *SendMessageHandler) handleDuplicateFallback(
+func (h *SendMessageHandler) loadCommittedAck(
 	ctx context.Context,
 	senderID uint64,
 	clientMsgID string,

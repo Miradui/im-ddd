@@ -47,8 +47,8 @@ sequenceDiagram
     GW1->>MSG: gRPC SendMessage(...)
     MSG->>MSG: 1. 幂等查重 (Redis + DB uk)
     MSG->>MSG: 2. ACL 准入校验 (黑名单/群成员/禁言)
-    MSG->>MSG: 3. SequenceAllocator 分配 conv_id 递增 seq
-    MSG->>DB: 4. Mongo 副本集同事务写入 messages + outbox_events(MessageAccepted)
+    MSG->>MSG: 3. SequenceAllocator 预留候选 seq
+    MSG->>DB: 4. Mongo 事务按已提交尾序号加一，写入 messages + outbox_events(MessageAccepted)
     DB-->>MSG: COMMIT OK
     MSG-->>GW1: SendMsgResp(msg_id, seq, server_ts)
     GW1-->>CA1: ServerAck(client_msg_id, msg_id, seq)
@@ -79,6 +79,8 @@ sequenceDiagram
 IM 不需要跨全系统的绝对物理时间排序，只需要**单个会话内的严格全序**。我们以每个 `conversation_id` 独立的单调递增整数 `seq`（1, 2, 3...）作为唯一排序依据。
 
 #### `Seq` 发号器两阶段演进设计
+
+下述两种发号器负责预留候选值。从 M5 起，对外确认的序号由 [MongoDB 追加事务](08-message-consistency.md)确定。
 1. **M1–M2 落地版（Redis 原子递增 + DB 冷启动安全恢复）**：
    - 正常路径：执行 `INCR im:seq:conv:{conv_id}`，单次耗时 < 1ms。
    - **防 Redis 重启归零铁律**：Redis 首次访问某个 `conv_id`（不存在该 Key）时，**禁止直接 `INCR` 从 1 开始**！必须先执行 `EXISTS` / Lua 脚本判断：若 Key 缺失，获取会话级短锁 `lock:seq_init:{conv_id}` → 从 MongoDB 按 `{conversation_id: conv_id}` 逆序 `sort({seq: -1}).limit(1)` 查询当前最大 `seq`（索引覆盖查询，O(log N)）→ `SET im:seq:conv:{conv_id} <max_seq> NX` → 再执行 `INCR`。
@@ -161,5 +163,5 @@ IM 不需要跨全系统的绝对物理时间排序，只需要**单个会话内
 架构落地后，我们在 Docker Compose 环境中通过自动化集成测试验证以下 4 个核心故障场景：
 1. **双 Gateway 跨节点通信**：Client A 连 `gateway-1`，Client B 连 `gateway-2`，互发消息与已读回执实时互通。
 2. **Gateway 节点宕机自愈**：强杀 `gateway-1`，验证 `etcd` Lease 过期摘除、Client A 自动重连 `gateway-2` 并通过 `Seq` 补齐宕机期间 B 发送的消息。
-3. **重复发包与消费重投幂等**：客户端并发发送 5 次相同 `client_msg_id`，验证仅落库 1 条、只分配 1 个 `seq`、未读数仅 +1。
+3. **重复发包与消费重投幂等**：客户端并发发送 5 次相同 `client_msg_id`，验证仅落库 1 条、只提交 1 个 `seq`、未读数仅 +1。
 4. **模拟弱网丢推送包自愈**：Gateway 刻意丢弃 `seq=5` 的下行推送，直接推送 `seq=6`，验证客户端检测空洞并自动 `SyncMessages` 补回 `seq=5` 按序展示。

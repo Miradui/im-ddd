@@ -93,7 +93,7 @@ type fakeRepo struct {
 	byID         map[uint64]*model.Message
 	byClientKey  map[string]*model.Message
 	savedEvents  []ddd.DomainEvent
-	seqConflicts int
+	committedSeq uint64
 }
 
 func newFakeRepo() *fakeRepo {
@@ -123,19 +123,21 @@ func (r *fakeRepo) FindByID(_ context.Context, msgID uint64) (*model.Message, er
 	return m, nil
 }
 
-func (r *fakeRepo) SaveWithOutbox(_ context.Context, msg *model.Message, events []ddd.DomainEvent) error {
-	if r.seqConflicts > 0 {
-		r.seqConflicts--
-		return model.ErrSeqConflict
-	}
-	ck := r.clientKey(msg.SenderID(), msg.ClientMsgID())
+func (r *fakeRepo) AppendWithOutbox(_ context.Context, params model.NewMessageParams) (*model.Message, error) {
+	ck := r.clientKey(params.SenderID, params.ClientMsgID)
 	if _, exists := r.byClientKey[ck]; exists {
-		return model.ErrDuplicateMessage
+		return nil, model.ErrDuplicateMessage
 	}
+	params.Seq = r.committedSeq + 1
+	msg, err := model.NewMessage(params)
+	if err != nil {
+		return nil, err
+	}
+	r.committedSeq = params.Seq
 	r.byID[msg.MsgID()] = msg
 	r.byClientKey[ck] = msg
-	r.savedEvents = append(r.savedEvents, events...)
-	return nil
+	r.savedEvents = append(r.savedEvents, msg.PullEvents()...)
+	return msg, nil
 }
 
 func (r *fakeRepo) UpdateWithOutbox(_ context.Context, msg *model.Message, events []ddd.DomainEvent) error {
@@ -152,7 +154,8 @@ func TestSendMessageHandler_FullFlowAndDeduplication(t *testing.T) {
 	notifier := &fakeNotifier{}
 	clock := ddd.NewFixedClock(time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC))
 
-	uc := command.NewSendMessageHandler(repo, seqAlloc, idemp, &fakePolicy{}, notifier, &fakeIDGen{}, clock, nil)
+	policy := &fakePolicy{}
+	uc := command.NewSendMessageHandler(repo, seqAlloc, idemp, policy, notifier, &fakeIDGen{}, clock, nil)
 
 	cmd := inbound.SendMessageCommand{
 		SenderID:    1002,
@@ -187,29 +190,36 @@ func TestSendMessageHandler_FullFlowAndDeduplication(t *testing.T) {
 		t.Fatalf("expected no extra seq allocation on cache hit, got %d calls", seqAlloc.calls)
 	}
 
-	// 3. Simulate Redis cache eviction -> DB uk_sender_client_msg conflict fallback returns Deduplicated=true.
+	// An ACK lost before a policy change must still be recoverable on a cache miss.
+	policy.err = model.ErrSendForbidden
+	clock.Advance(time.Minute)
 	idemp.data = nil
 	res3, err := uc.Execute(ctx, cmd)
 	if err != nil {
 		t.Fatalf("third send (DB duplicate fallback) failed: %v", err)
 	}
-	if !res3.Deduplicated || res3.MsgID != res1.MsgID || res3.Seq != res1.Seq {
+	if !res3.Deduplicated || res3.MsgID != res1.MsgID || res3.Seq != res1.Seq || res3.ServerTsMs != res1.ServerTsMs {
 		t.Fatalf("expected DB fallback deduplicated match, got %+v", res3)
 	}
-	if notifier.count.Load() != 1 {
-		t.Fatalf("duplicate fallback must not emit extra notify")
+	cmd.ClientMsgID = "new-message"
+	if ack, err := uc.Execute(ctx, cmd); !errors.Is(err, model.ErrSendForbidden) || ack != nil {
+		t.Fatalf("new sends must still follow the current policy: ack=%+v err=%v", ack, err)
+	}
+	if notifier.count.Load() != 1 || seqAlloc.calls != 1 || len(repo.savedEvents) != 1 {
+		t.Fatalf("duplicate or rejected sends must not reserve or notify again")
 	}
 }
 
-func TestSendMessageHandler_SeqConflictRetryAndEarlyRejections(t *testing.T) {
+func TestSendMessageHandler_CommittedSeqAndEarlyRejections(t *testing.T) {
 	ctx := context.Background()
 	repo := newFakeRepo()
-	repo.seqConflicts = 1
+	repo.committedSeq = 1
 	seqAlloc := &fakeSeqAllocator{}
 	notifier := &fakeNotifier{}
 	clock := ddd.NewFixedClock(time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC))
 
-	uc := command.NewSendMessageHandler(repo, seqAlloc, nil, &fakePolicy{}, notifier, &fakeIDGen{}, clock, nil)
+	cache := &fakeIdempStore{}
+	uc := command.NewSendMessageHandler(repo, seqAlloc, cache, &fakePolicy{}, notifier, &fakeIDGen{}, clock, nil)
 
 	// Invalid payload rejected BEFORE allocating seq.
 	_, err := uc.Execute(ctx, inbound.SendMessageCommand{
@@ -227,7 +237,7 @@ func TestSendMessageHandler_SeqConflictRetryAndEarlyRejections(t *testing.T) {
 		t.Fatalf("invalid payload must not consume a seq, got %d calls", seqAlloc.calls)
 	}
 
-	// Seq conflict triggers automatic retry and succeeds on attempt 2 (seq=2).
+	// Candidate 1 is stale. The committed seq must drive both the ACK and cache.
 	res, err := uc.Execute(ctx, inbound.SendMessageCommand{
 		SenderID:    1001,
 		ClientMsgID: "retry-seq-1",
@@ -237,10 +247,14 @@ func TestSendMessageHandler_SeqConflictRetryAndEarlyRejections(t *testing.T) {
 		Payload:     model.MessagePayload{Text: &model.TextBody{Content: "recovered"}},
 	})
 	if err != nil {
-		t.Fatalf("expected seq conflict retry to succeed, got %v", err)
+		t.Fatalf("expected append to succeed, got %v", err)
 	}
 	if res.Seq != 2 {
-		t.Fatalf("expected seq=2 after 1 conflict retry, got %d", res.Seq)
+		t.Fatalf("expected committed seq=2, got %d", res.Seq)
+	}
+
+	if rec, hit, err := cache.Get(ctx, 1001, "retry-seq-1"); err != nil || !hit || rec.Seq != 2 || seqAlloc.calls != 1 {
+		t.Fatalf("cached ACK must reflect committed seq, got %+v and %d allocations", rec, seqAlloc.calls)
 	}
 
 	// Policy rejection blocks before seq allocation.

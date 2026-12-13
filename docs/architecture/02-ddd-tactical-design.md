@@ -90,10 +90,10 @@ classDiagram
     - 群聊：① 发送者本人在时间窗内可撤回；② 群主可撤回任意成员消息（无时间窗限制）；③ 管理员可撤回普通成员消息，但不可撤回群主或其他管理员消息。
     - 通过后状态迁移为 `StatusRecalled`，保留元数据但脱敏摘要，记录领域事件 `MessageRecalled`。
 - **领域服务 `MessageDispatchService`（协调无状态领域规则）**：
-  - 编排一次消息发送的纯领域流程：幂等查重 → `SendPolicyChecker.CanSend`（ACL 防腐层）→ 校验媒体资产有效（若为富媒体）→ `SequenceAllocator.NextSeq` → 构造 `Message` 聚合 → 仓储保存（含同事务 Outbox）。
+  - 编排一次消息发送的纯领域流程：幂等查重 → `SendPolicyChecker.CanSend`（ACL 防腐层）→ 校验媒体资产有效（若为富媒体）→ `SequenceAllocator.NextSeq` 预留候选号 → `AppendWithOutbox` 根据已提交水位确定最终序号，构造 `Message` 并同事务写入 Outbox。
 - **仓储接口 `MessageRepository`**：
   - `FindByClientMsgID(ctx, senderID, clientMsgID) (*Message, error)`
-  - `SaveWithOutbox(ctx, msg *Message, events []DomainEvent) error`
+  - `AppendWithOutbox(ctx, params NewMessageParams) (*Message, error)`，详见 [M5 提交序号约定](08-message-consistency.md)
   - `FindByID(ctx, msgID) (*Message, error)`
   - `UpdateWithOutbox(ctx, msg *Message, events []DomainEvent) error`
   - **CQRS 读端口 `MessageQueryStore`**（绕过聚合根直接返回只读 DTO）：

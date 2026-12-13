@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	mongodrv "go.mongodb.org/mongo-driver/v2/mongo"
@@ -79,43 +82,86 @@ func (r *MessageRepository) EnsureIndexes(ctx context.Context) error {
 	return nil
 }
 
-// SaveWithOutbox persists a new Message document and all associated Outbox records
-// inside a single MongoDB replica-set session transaction.
-func (r *MessageRepository) SaveWithOutbox(ctx context.Context, msg *model.Message, events []ddd.DomainEvent) error {
-	if msg == nil {
-		return model.ErrInvalidMessage.WithMessage("nil message")
-	}
+// Prepare the likely document and event outside the transaction. A stale reservation
+// must be rebuilt as a whole so its seq cannot leak into the serialized event.
+type preparedAppend struct {
+	msg     *model.Message
+	doc     messageDoc
+	records []outbox.Record
+}
 
+func prepareAppend(ctx context.Context, params model.NewMessageParams) (*preparedAppend, error) {
+	msg, err := model.NewMessage(params)
+	if err != nil {
+		return nil, err
+	}
 	doc, err := toMessageDoc(msg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	outboxRecords := make([]outbox.Record, 0, len(events))
-	for _, ev := range events {
-		rec, encErr := encodeOutboxRecord(ctx, msg, ev)
-		if encErr != nil {
-			return encErr
+	prepared := &preparedAppend{msg: msg, doc: doc}
+	for _, ev := range msg.PullEvents() {
+		rec, err := encodeOutboxRecord(ctx, msg, ev)
+		if err != nil {
+			return nil, err
 		}
-		outboxRecords = append(outboxRecords, rec)
+		prepared.records = append(prepared.records, rec)
 	}
+	return prepared, nil
+}
 
-	err = r.txManager.WithTransaction(ctx, func(txCtx context.Context) error {
-		if _, insertErr := r.coll.InsertOne(txCtx, doc); insertErr != nil {
-			if mongodrv.IsDuplicateKeyError(insertErr) {
-				return classifyDuplicateKeyError(insertErr)
+// AppendWithOutbox serializes competing appends through uk_conv_seq. Two transactions
+// reading the same tail must try the same key. The loser retries with a fresh snapshot.
+func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.NewMessageParams) (*model.Message, error) {
+	prepared, err := prepareAppend(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	const maxAttempts = 32
+	for attempt := 0; ; attempt++ {
+		err = r.txManager.WithTransaction(ctx, func(txCtx context.Context) error {
+			tail, err := r.MaxSeq(txCtx, params.ConversationID.String())
+			if err != nil {
+				return err
 			}
-			return fmt.Errorf("mongo/message: insert msg_id=%d: %w", msg.MsgID(), insertErr)
-		}
-
-		for _, rec := range outboxRecords {
-			if outboxErr := r.outboxStore.Insert(txCtx, rec); outboxErr != nil {
-				return fmt.Errorf("mongo/message: insert outbox event_id=%s: %w", rec.EventID, outboxErr)
+			if tail >= math.MaxInt64 {
+				return model.ErrInvalidSeq.WithMessage("conversation sequence exhausted")
 			}
+			if prepared.msg.Seq() != tail+1 {
+				params.Seq = tail + 1
+				next, err := prepareAppend(txCtx, params)
+				if err != nil {
+					return err
+				}
+				prepared = next
+			}
+			if _, err := r.coll.InsertOne(txCtx, prepared.doc); err != nil {
+				if mongodrv.IsDuplicateKeyError(err) {
+					return classifyDuplicateKeyError(err)
+				}
+				return fmt.Errorf("mongo/message: insert msg_id=%d: %w", params.MsgID, err)
+			}
+			for _, rec := range prepared.records {
+				if err := r.outboxStore.Insert(txCtx, rec); err != nil {
+					return fmt.Errorf("mongo/message: insert outbox event_id=%s: %w", rec.EventID, err)
+				}
+			}
+			return nil
+		})
+		if err == nil {
+			return prepared.msg, nil
 		}
-		return nil
-	})
-	return err
+		if !errors.Is(err, model.ErrSeqConflict) || attempt+1 >= maxAttempts {
+			return nil, err
+		}
+		// Jitter prevents hot conversations from retrying in lockstep. Honor the RPC deadline.
+		delay := rand.N(time.Millisecond << min(attempt, 4))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 }
 
 // UpdateWithOutbox updates an existing Message (e.g. recall state transition) and writes
@@ -205,7 +251,7 @@ func (r *MessageRepository) FindByID(ctx context.Context, msgID uint64) (*model.
 func (r *MessageRepository) MaxSeq(ctx context.Context, convID string) (uint64, error) {
 	opts := options.FindOne().
 		SetSort(bson.D{{Key: "seq", Value: -1}}).
-		SetProjection(bson.D{{Key: "seq", Value: 1}})
+		SetProjection(bson.D{{Key: "seq", Value: 1}, {Key: "_id", Value: 0}})
 
 	var result struct {
 		Seq int64 `bson:"seq"`

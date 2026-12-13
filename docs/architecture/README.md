@@ -111,3 +111,4 @@ flowchart TB
 | [05-repo-and-roadmap.md](05-repo-and-roadmap.md) | Go Monorepo 工程目录结构、Docker Compose 多节点本地分布式集群拓扑、测试与压测体系、M0–M4 分阶段迭代路线图 |
 | [06-frontend-architecture.md](06-frontend-architecture.md) | Web IM 前端架构（React/TS/Zustand/IndexedDB）、独立 TS IM SDK（WS/Seq/补拉/多端隔离）与内置分布式 DevTools 面板 |
 | [07-iteration-roadmap.md](07-iteration-roadmap.md) | M5–M10 路线、近期四轮计划、可靠性验收矩阵、性能基准与目标 |
+| [08-message-consistency.md](08-message-consistency.md) | 候选号、事务提交顺序、幂等回执、失败恢复、实测结果与历史数据边界 |
