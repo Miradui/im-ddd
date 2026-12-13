@@ -1,3 +1,4 @@
+import { trimAuthField } from '@/core/api/auth-input';
 import {
   IMHttpClient,
   makeGroupConversationId,
@@ -473,7 +474,7 @@ export async function loginWithPassword(
   setSelectedGatewayId(gatewayId);
 
   const resp = await httpClient.login({
-    username: username.trim(),
+    username: trimAuthField(username),
     password,
     device_id: deviceId,
     platform: PLATFORM_WEB,
@@ -495,11 +496,11 @@ export async function registerAndLogin(
   gatewayId: string,
 ): Promise<LoginResponse> {
   await httpClient.register({
-    username: req.username.trim(),
+    username: trimAuthField(req.username),
     password: req.password,
-    nickname: req.nickname.trim() || req.username.trim(),
+    nickname: trimAuthField(req.nickname) || trimAuthField(req.username),
   });
-  return loginWithPassword(req.username.trim(), req.password, gatewayId);
+  return loginWithPassword(trimAuthField(req.username), req.password, gatewayId);
 }
 
 export async function teardownSession(expired = false): Promise<void> {

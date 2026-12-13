@@ -1,3 +1,4 @@
+import { trimAuthField } from '@/core/api/auth-input';
 import { useState, type FormEvent } from 'react';
 import {
   AlertCircle,
@@ -17,6 +18,7 @@ import { ApiError } from '@/core/api/http-client';
 import { DEFAULT_GATEWAY_ENDPOINTS } from '@/core/im-client';
 import { loginWithPassword, registerAndLogin } from '@/core/runtime';
 import { useAuthStore } from '@/stores/authStore';
+import { validateLoginForm, validateRegisterForm } from './validation';
 
 type AuthTab = 'login' | 'register';
 
@@ -52,13 +54,14 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
     setLocalError(null);
     setAuthError(null);
 
-    const trimmedUser = username.trim();
-    if (!trimmedUser) {
-      setLocalError('请输入用户名');
-      return;
-    }
-    if (password.length < 4) {
-      setLocalError('密码长度至少为 4 位');
+    const trimmedUser = trimAuthField(username);
+    const trimmedNickname = trimAuthField(nickname);
+    const validationError =
+      tab === 'login'
+        ? validateLoginForm({ username, password })
+        : validateRegisterForm({ username, password, nickname });
+    if (validationError) {
+      setLocalError(validationError);
       return;
     }
 
@@ -71,7 +74,7 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
           {
             username: trimmedUser,
             password,
-            nickname: nickname.trim() || trimmedUser,
+            nickname: trimmedNickname || trimmedUser,
           },
           selectedGatewayId,
         );
@@ -150,14 +153,14 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
 
           {/* 错误提示 */}
           {errorMessage && (
-            <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300">
+            <div role="alert" className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-300">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <span className="leading-relaxed">{errorMessage}</span>
             </div>
           )}
 
           {/* 表单 */}
-          <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+          <form method="post" onInput={() => setLocalError(null)} onSubmit={handleSubmit} className="mt-5 space-y-4">
             <div>
               <label
                 htmlFor="auth-username"
@@ -169,11 +172,20 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
                 <User className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   id="auth-username"
+                  name="username"
+                  required
+                  spellCheck={false}
+                  autoCorrect="off"
+                  autoCapitalize="none"
                   type="text"
                   autoComplete="username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="例如 alice 或 bob"
+                  placeholder={
+                    tab === 'register'
+                      ? '3–32 位字母、数字或下划线（如 alice）'
+                      : '例如 alice 或 bob'
+                  }
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2.5 pl-10 pr-3.5 text-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-800 dark:bg-slate-950/60 dark:focus:border-indigo-400 dark:focus:bg-slate-950"
                 />
               </div>
@@ -191,10 +203,12 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
                   <Sparkles className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
                     id="auth-nickname"
+                    name="nickname"
+                    autoComplete="nickname"
                     type="text"
                     value={nickname}
                     onChange={(e) => setNickname(e.target.value)}
-                    placeholder="选填，默认使用用户名"
+                    placeholder="选填，默认使用用户名（最多 128 字）"
                     className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2.5 pl-10 pr-3.5 text-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-800 dark:bg-slate-950/60 dark:focus:border-indigo-400 dark:focus:bg-slate-950"
                   />
                 </div>
@@ -206,17 +220,19 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
                 htmlFor="auth-password"
                 className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300"
               >
-                密码
+                密码{tab === 'register' && '（6–72 字节）'}
               </label>
               <div className="relative">
                 <Lock className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   id="auth-password"
+                  name="password"
+                  required
                   type="password"
                   autoComplete={tab === 'login' ? 'current-password' : 'new-password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="请输入密码（至少 4 位）"
+                  placeholder="请输入密码"
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2.5 pl-10 pr-3.5 text-sm outline-none transition placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-800 dark:bg-slate-950/60 dark:focus:border-indigo-400 dark:focus:bg-slate-950"
                 />
               </div>
