@@ -13,7 +13,7 @@
 
 *12 个 Go 微服务（13 进程，含双有状态 WebSocket 网关）· React 19 Web 客户端 · 纯 TS IM SDK · 压测与混沌演练 CLI · 全链路 OTel 追踪*
 
-[快速启动](#快速启动) · [系统架构](#系统全景架构) · [全链路可观测](#全链路可观测性实机瀑布图) · [故障演练与压测](#测试故障演练与性能基准) · [架构文档](#架构设计文档)
+[快速启动](#快速启动) · [迭代路线](docs/architecture/07-iteration-roadmap.md) · [系统架构](#系统全景架构) · [全链路可观测](#全链路可观测性实机瀑布图) · [故障演练与压测](#测试故障演练与性能基准) · [架构文档](#架构设计文档)
 
 </div>
 
@@ -104,7 +104,7 @@ flowchart TB
 
 ```text
 im-ddd/
-├── docs/architecture/        # 6 篇奠基架构文档（战略/战术/分布式/协议/路线图/前端）
+├── docs/architecture/        # 架构设计、工程约定与 M0–M10 迭代路线
 ├── api/                      # Buf 管理的 Protobuf 权威契约与 Go 生成代码
 ├── pkg/                      # 纯技术共享底座（ddd/outbox/idgen/etcd/kafka/pg/mongo/redis/jwt/obs/archtest）
 ├── services/                 # 12 个独立 Go 微服务（运行时 13 进程，含双 gateway）
@@ -232,6 +232,7 @@ go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 4. [04. 通信协议与多模存储模型（PG / MongoDB / Redis / Kafka）](docs/architecture/04-protocol-and-storage.md)
 5. [05. Go Monorepo 工程结构与 M0–M4 实施路线图](docs/architecture/05-repo-and-roadmap.md)
 6. [06. Web 前端架构与纯 TS IM SDK 内核设计](docs/architecture/06-frontend-architecture.md)
+7. [07. M5–M10 迭代路线图与验收计划](docs/architecture/07-iteration-roadmap.md)
 
 ---
 

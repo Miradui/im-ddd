@@ -12,7 +12,7 @@
   1. **严格 DDD 分层与边界隔离**：以业务不变量和通用语言划分限界上下文，杜绝跨服务直连数据库；服务间同步依赖经由防腐层（ACL）隔离，异步协作经由领域事件（Transactional Outbox + Kafka）驱动。
   2. **推拉结合的可靠消息引擎**：Push 负责低延迟实时触达，基于会话级单调递增 `Seq` 的 Pull（空洞补拉 + 增量同步）保障消息 **不丢、不重、有序、多端一致**。
   3. **写扩散与读扩散混合模型**：单聊与普通群（≤ 500 人）采用“单份消息存储 + 轻量会话索引写扩散”，大群（> 500 人）自动切换“读扩散”，兼顾低延迟与抗写放大风暴。
-  4. **面向演进的分阶段落地**：架构设计覆盖全功能闭环，工程实现按 M0–M4 垂直切片逐步交付，每阶段均可独立运行与验收。
+  4. **面向演进的分阶段落地**：架构设计覆盖全功能闭环，工程实现按 M0–M4 建立基础，再按 M5–M10 深化可靠性与产品体验，每阶段均可独立运行与验收。
 
 ---
 
@@ -104,9 +104,10 @@ flowchart TB
 
 | 文档 | 核心内容 |
 | --- | --- |
-| [01-ddd-strategic-design.md](file:///Users/hxf/project/im-ddd/docs/architecture/01-ddd-strategic-design.md) | 通用语言（Ubiquitous Language）、子域分类（核心/支撑/通用域）、6 大限界上下文 + 投递接入面边界、上下文映射图与防腐层设计 |
-| [02-ddd-tactical-design.md](file:///Users/hxf/project/im-ddd/docs/architecture/02-ddd-tactical-design.md) | 各上下文聚合根、实体、值对象、领域服务、领域事件、不变量、CQRS 读写分离、Transactional Outbox 与 Go 六边形代码规范 |
-| [03-distributed-system-design.md](file:///Users/hxf/project/im-ddd/docs/architecture/03-distributed-system-design.md) | 多节点 Gateway 路由与 Presence 租约、单聊/小群/大群读写扩散混合模型、消息全链路（保序 Seq/幂等/ACK/空洞补拉）、多端同步、已读回执与故障容错 |
-| [04-protocol-and-storage.md](file:///Users/hxf/project/im-ddd/docs/architecture/04-protocol-and-storage.md) | WebSocket 二进制帧与 Protobuf 协议契约、内部 gRPC 服务定义、PostgreSQL 分域表与 MongoDB 消息集合模型、Redis Key 规范、Kafka Topic 与分区键规范 |
-| [05-repo-and-roadmap.md](file:///Users/hxf/project/im-ddd/docs/architecture/05-repo-and-roadmap.md) | Go Monorepo 工程目录结构、Docker Compose 多节点本地分布式集群拓扑、测试与压测体系、M0–M4 分阶段迭代路线图 |
-| [06-frontend-architecture.md](file:///Users/hxf/project/im-ddd/docs/architecture/06-frontend-architecture.md) | Web IM 前端架构（React/TS/Zustand/IndexedDB）、独立 TS IM SDK（WS/Seq/补拉/多端隔离）与内置分布式 DevTools 面板 |
+| [01-ddd-strategic-design.md](01-ddd-strategic-design.md) | 通用语言（Ubiquitous Language）、子域分类（核心/支撑/通用域）、6 大限界上下文 + 投递接入面边界、上下文映射图与防腐层设计 |
+| [02-ddd-tactical-design.md](02-ddd-tactical-design.md) | 各上下文聚合根、实体、值对象、领域服务、领域事件、不变量、CQRS 读写分离、Transactional Outbox 与 Go 六边形代码规范 |
+| [03-distributed-system-design.md](03-distributed-system-design.md) | 多节点 Gateway 路由与 Presence 租约、单聊/小群/大群读写扩散混合模型、消息全链路（保序 Seq/幂等/ACK/空洞补拉）、多端同步、已读回执与故障容错 |
+| [04-protocol-and-storage.md](04-protocol-and-storage.md) | WebSocket 二进制帧与 Protobuf 协议契约、内部 gRPC 服务定义、PostgreSQL 分域表与 MongoDB 消息集合模型、Redis Key 规范、Kafka Topic 与分区键规范 |
+| [05-repo-and-roadmap.md](05-repo-and-roadmap.md) | Go Monorepo 工程目录结构、Docker Compose 多节点本地分布式集群拓扑、测试与压测体系、M0–M4 分阶段迭代路线图 |
+| [06-frontend-architecture.md](06-frontend-architecture.md) | Web IM 前端架构（React/TS/Zustand/IndexedDB）、独立 TS IM SDK（WS/Seq/补拉/多端隔离）与内置分布式 DevTools 面板 |
+| [07-iteration-roadmap.md](07-iteration-roadmap.md) | M5–M10 路线、近期四轮计划、可靠性验收矩阵、性能基准与目标 |
