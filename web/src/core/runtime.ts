@@ -775,6 +775,10 @@ export async function unblockUser(userId: string): Promise<void> {
 
 // ==================== 群组操作 ====================
 
+function assertCurrentSession(owner: IMClient): void {
+  if (owner !== imClient) throw new DOMException('登录会话已切换', 'AbortError');
+}
+
 export async function createGroupAndOpen(
   name: string,
   memberIds: readonly string[],
@@ -784,15 +788,18 @@ export async function createGroupAndOpen(
   if (!trimmedName) {
     throw new Error('请输入群聊名称');
   }
+  const owner = imClient;
   const res = await httpClient.createGroup({
     name: trimmedName,
     avatar,
     member_ids: Array.from(new Set(memberIds.filter(Boolean))),
   });
+  assertCurrentSession(owner);
   const group = res.group;
   useSocialStore.getState().upsertGroup(group);
   const convId = useConversationStore.getState().openGroupChat(group);
   await selectConversation(convId);
+  assertCurrentSession(owner);
   return group;
 }
 
@@ -810,7 +817,9 @@ export async function inviteGroupMemberByUsername(
   if (!trimmed) {
     throw new Error('请输入要邀请的用户名');
   }
+  const owner = imClient;
   const lookup = await httpClient.lookupUserByUsername(trimmed);
+  assertCurrentSession(owner);
   const peer = lookup.profile;
   if (!peer || !peer.user_id) {
     throw new Error(`未找到用户 "${trimmed}"`);
@@ -823,16 +832,21 @@ export async function inviteGroupMembers(
   groupId: string,
   memberIds: readonly string[],
 ): Promise<GroupInfoDTO> {
+  const owner = imClient;
   const res = await httpClient.inviteGroupMembers(groupId, memberIds);
+  assertCurrentSession(owner);
   const group = res.group;
   useSocialStore.getState().upsertGroup(group);
   useConversationStore.getState().syncGroupMetadata([group]);
   await refreshGroupDetail(groupId);
+  assertCurrentSession(owner);
   return group;
 }
 
 export async function kickGroupMember(groupId: string, uid: string): Promise<void> {
+  const owner = imClient;
   await httpClient.kickGroupMember(groupId, uid);
+  if (owner !== imClient) return;
   await refreshGroupDetail(groupId);
 }
 
@@ -842,23 +856,31 @@ export async function muteGroupMember(
   durationMs: number,
 ): Promise<void> {
   const mutedUntilMs = durationMs > 0 ? Date.now() + durationMs : 0;
+  const owner = imClient;
   await httpClient.muteGroupMember(groupId, targetUserId, mutedUntilMs);
+  if (owner !== imClient) return;
   await refreshGroupDetail(groupId);
 }
 
 export async function setGroupMuteAll(groupId: string, muteAll: boolean): Promise<void> {
+  const owner = imClient;
   await httpClient.setGroupMuteAll(groupId, muteAll);
+  if (owner !== imClient) return;
   useSocialStore.getState().updateGroupMuteAll(groupId, muteAll);
   await refreshGroupDetail(groupId);
 }
 
 export async function transferGroupOwner(groupId: string, newOwnerId: string): Promise<void> {
+  const owner = imClient;
   await httpClient.transferGroupOwner(groupId, newOwnerId);
+  if (owner !== imClient) return;
   await refreshGroupDetail(groupId);
 }
 
 export async function leaveGroup(groupId: string): Promise<void> {
+  const owner = imClient;
   await httpClient.leaveGroup(groupId);
+  if (owner !== imClient) return;
   useSocialStore.getState().removeGroup(groupId);
   useConversationStore.getState().removeConversation(makeGroupConversationId(groupId));
 }

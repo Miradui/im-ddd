@@ -1,10 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createIMDatabase, type IMDatabase } from '@/core/storage/db';
 import { DEFAULT_GATEWAY_ENDPOINTS, IMClient } from '@/core/im-client';
+import { useConversationStore } from '@/stores/conversationStore';
 import { useMessageStore } from '@/stores/messageStore';
 import { useSocialStore } from '@/stores/socialStore';
 import { useAuthStore } from '@/stores/authStore';
-import { bootstrapSession, fetchAvailableGateways, getHttpClient, getIMClient, refreshGroups, selectConversation, teardownSession } from './runtime';
+import {
+  bootstrapSession,
+  createGroupAndOpen,
+  fetchAvailableGateways,
+  getHttpClient,
+  getIMClient,
+  inviteGroupMembers,
+  refreshGroups,
+  selectConversation,
+  teardownSession,
+} from './runtime';
 
 vi.mock('@/core/storage/db', () => ({ createIMDatabase: vi.fn() }));
 
@@ -143,4 +154,30 @@ describe('account changes during asynchronous work', () => {
     expect(useSocialStore.getState().groups).toEqual([]);
     expect(useMessageStore.getState().byConversation['c2c:1_3']).toBeUndefined();
   });
+});
+
+it.each(['1', '2'])('discards old group mutations after a new login as %s', async (id) => {
+  signIn('1');
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => { release = resolve; });
+  const response = delayed.then(() => ({
+    group: {
+      group_id: '10', name: 'old', owner_id: '1', avatar: '', member_count: 2,
+      max_members: 100, fanout_mode: 1, mute_all: false, status: 'active',
+    },
+  }));
+  vi.spyOn(getHttpClient(), 'createGroup').mockReturnValue(response);
+  vi.spyOn(getHttpClient(), 'inviteGroupMembers').mockReturnValue(response);
+  const created = createGroupAndOpen('old', ['3']);
+  const invited = inviteGroupMembers('10', ['3']);
+  await teardownSession();
+  signIn(id);
+  const loadGroup = vi.spyOn(getHttpClient(), 'getGroup');
+  release();
+  await Promise.all([created, invited].map((request) =>
+    expect(request).rejects.toMatchObject({ name: 'AbortError' }),
+  ));
+  expect(loadGroup).not.toHaveBeenCalled();
+  expect(useSocialStore.getState().groups).toEqual([]);
+  expect(useConversationStore.getState().activeConversationId).toBeNull();
 });
