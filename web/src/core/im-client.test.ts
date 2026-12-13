@@ -442,7 +442,9 @@ describe('IMClient protocol & sync engine', () => {
     client.destroy();
   });
 
-  it('marks message failed on ACK timeout and reuses the exact same clientMsgId on retry', async () => {
+  it('marks a message failed after all ACK retries and preserves its ID on manual retry', async (t) => {
+    vi.useFakeTimers();
+    t.onTestFinished(() => { vi.useRealTimers(); });
     const { client, sockets } = setupTestClient();
     const onFailed = vi.fn();
     client.on('messageFailed', onFailed);
@@ -469,14 +471,15 @@ describe('IMClient protocol & sync engine', () => {
     );
 
     const first = await client.sendTextMessage('1002', 'Will timeout first');
-    await vi.waitFor(() => {
-      expect(onFailed).toHaveBeenCalledWith(
-        expect.objectContaining({
-          clientMsgId: first.clientMsgId,
-          conversationId: 'c2c:1001_1002',
-        }),
-      );
-    });
+    await vi.advanceTimersByTimeAsync(14_399);
+    expect(onFailed).not.toHaveBeenCalled();
+    const attempts = ws.sentBuffers.map((buf) => codec.decode(buf)).filter((f) => f.command === Command.SEND_MSG_REQ);
+    expect(attempts).toHaveLength(4);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onFailed).toHaveBeenCalledWith(expect.objectContaining({
+      clientMsgId: first.clientMsgId,
+      conversationId: 'c2c:1001_1002',
+    }));
 
     // Retry reusing the exact same clientMsgId
     const retried = await client.sendTextMessage('1002', first.text, {

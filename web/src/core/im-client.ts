@@ -1,4 +1,4 @@
-import { create } from '@bufbuild/protobuf';
+import { create, toBinary } from '@bufbuild/protobuf';
 import {
   IMHttpClient,
   makeGroupConversationId,
@@ -16,11 +16,13 @@ import {
   type ConversationTypeValue,
   type IMDatabase,
   type MessageTypeValue,
+  type PendingOutboxItem,
   type StoredConversation,
   type StoredMessage,
   type StoredMessageStatus,
 } from '@/core/storage/db';
 import { SeqGapTracker, type SeqRange, type TrackerApplyResult } from '@/core/sync/gap-detector';
+import { SendQueue } from '@/core/sync/send-queue';
 import {
   buildFrame,
   decodeFramePayload,
@@ -151,6 +153,7 @@ export interface ChatMessage {
   readonly recalledAtMs?: number;
   readonly createdAtMs: number;
   readonly mentionedUserIds?: readonly string[];
+  readonly mentionAll?: boolean;
   readonly errorReason?: string;
   readonly errorMessage?: string;
 }
@@ -361,17 +364,6 @@ export function rotateGatewayEndpointsBySeed(
 const DEFAULT_ACK_TIMEOUT_MS = 5_000;
 const DEFAULT_SYNC_NOTIFY_DEBOUNCE_MS = 250;
 
-interface PendingSendEntry {
-  readonly clientMsgId: string;
-  readonly requestId: string;
-  readonly conversationId: string;
-  readonly targetId: string;
-  readonly convType: ConversationTypeValue;
-  readonly text: string;
-  readonly createdAtMs: number;
-  readonly timer: ReturnType<typeof setTimeout>;
-}
-
 interface PendingSyncNotifyEntry {
   maxSeq: number;
   updatedAtMs: number;
@@ -565,6 +557,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
   let file: FileMediaPayload | undefined;
   let voice: VoiceMediaPayload | undefined;
   let mentionedUserIds: string[] | undefined;
+  let mentionAll = false;
   let errorReason: string | undefined;
   try {
     const parsed = JSON.parse(stored.payloadJson) as {
@@ -574,9 +567,11 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
       file?: FileMediaPayload;
       voice?: VoiceMediaPayload;
       mentionedUserIds?: string[];
+      mentionAll?: boolean;
       errorReason?: string;
     };
     text = parsed.text ?? parsed.content ?? '';
+    mentionAll = parsed.mentionAll === true;
     if (parsed.image && typeof parsed.image.mediaId === 'string') {
       image = {
         mediaId: parsed.image.mediaId,
@@ -627,6 +622,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
     ...(stored.recalledBy ? { recalledBy: stored.recalledBy } : {}),
     ...(stored.recalledAtMs ? { recalledAtMs: stored.recalledAtMs } : {}),
     createdAtMs: stored.createdAtMs,
+    ...(mentionAll ? { mentionAll } : {}),
     ...(mentionedUserIds ? { mentionedUserIds } : {}),
     ...(errorReason ? { errorReason, errorMessage: errorReason } : {}),
   };
@@ -634,6 +630,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
 
 export function chatMessageToStoredMessage(msg: ChatMessage): StoredMessage {
   const payloadObj: Record<string, unknown> = { text: msg.text };
+  if (msg.mentionAll) payloadObj.mentionAll = true;
   if (msg.image) {
     payloadObj.image = msg.image;
   }
@@ -673,8 +670,7 @@ export class IMClient {
   private readonly gapTracker = new SeqGapTracker();
   private readonly listeners = new Map<IMClientEventName, Set<EventHandler<unknown>>>();
   private readonly unsubscribers: Array<() => void> = [];
-  private readonly pendingSends = new Map<string, PendingSendEntry>();
-  private readonly pendingByRequestId = new Map<string, string>();
+  private sendQueue: SendQueue;
   private readonly pendingSyncNotifies = new Map<string, PendingSyncNotifyEntry>();
   private readonly inflightGapPulls = new Set<string>();
   private readonly knownProfiles = new Map<string, UserProfileDTO>();
@@ -699,6 +695,7 @@ export class IMClient {
     this.codec = config.codec ?? new ProtobufFrameCodec();
     this.httpClient = config.httpClient ?? new IMHttpClient();
     this.ackTimeoutMs = config.ackTimeoutMs ?? DEFAULT_ACK_TIMEOUT_MS;
+    this.sendQueue = this.createSendQueue();
     this.syncNotifyDebounceMs = config.syncNotifyDebounceMs ?? DEFAULT_SYNC_NOTIFY_DEBOUNCE_MS;
     this.transport = new WsTransportClient({
       endpoints: config.endpoints ?? DEFAULT_GATEWAY_ENDPOINTS,
@@ -744,6 +741,14 @@ export class IMClient {
   }
 
   setSessionIdentity(identity: SessionIdentity): void {
+    if (this.session && (identity.userId !== this.session.userId || identity.deviceId !== this.session.deviceId)) {
+      this.disconnect();
+      this.sendQueue.close();
+      this.sendQueue = this.createSendQueue();
+      this.db?.close();
+      this.db = null;
+      this.accessToken = null;
+    }
     this.session = identity;
     if (identity.accessToken !== undefined) {
       this.accessToken = identity.accessToken;
@@ -758,9 +763,11 @@ export class IMClient {
     // Keep an in-progress database private until the session is still current after both awaits.
     const db = createIMDatabase(identity.userId, identity.deviceId);
     let conversations: StoredConversation[];
+    let outbox: PendingOutboxItem[];
     try {
       await db.open();
       conversations = signal?.aborted ? [] : await db.getAllConversations();
+      outbox = signal?.aborted ? [] : await db.restoreOutgoing();
     } catch (error) {
       db.close();
       if (signal?.aborted) return [];
@@ -771,12 +778,15 @@ export class IMClient {
       return [];
     }
 
+    this.setSessionIdentity(identity);
     this.db?.close();
     this.db = db;
-    this.setSessionIdentity(identity);
+    this.sendQueue.close();
+    this.sendQueue = this.createSendQueue(db);
+    for (const item of outbox) void this.sendQueue.add(item);
+    this.sendQueue.setOnline(this.getStatus() === 'connected');
     this.gapTracker.clear();
     this.lastSyncVersion = 0;
-    this.clearPendingSends('会话已重置');
     this.clearPendingSyncNotifies();
     for (const conv of conversations) {
       this.gapTracker.hydrateLocalSeq(conv.conversationId, conv.localSeq);
@@ -875,7 +885,7 @@ export class IMClient {
     this.log('info', 'transport', '主动断开 WebSocket 长连接');
     this.connId = null;
     this.serverGatewayId = null;
-    this.clearPendingSends('连接已断开');
+    this.sendQueue.setOnline(false);
     this.clearPendingSyncNotifies();
     this.transport.disconnect();
   }
@@ -958,7 +968,6 @@ export class IMClient {
       text: trimmed,
       payload,
       mentionedUserIds: validMentionedIds.length > 0 ? validMentionedIds : undefined,
-      logDetail: validMentionedIds.length > 0 ? ` mentions=${validMentionedIds.join(',')}` : '',
     });
   }
 
@@ -1004,7 +1013,6 @@ export class IMClient {
       text: '[图片]',
       payload,
       image: normalizedImage,
-      logDetail: ` mediaId=${normalizedImage.mediaId} (${normalizedImage.width}x${normalizedImage.height})`,
     });
   }
 
@@ -1048,7 +1056,6 @@ export class IMClient {
       text: `[文件] ${normalizedFile.fileName}`,
       payload,
       file: normalizedFile,
-      logDetail: ` mediaId=${normalizedFile.mediaId} file=${normalizedFile.fileName}`,
     });
   }
 
@@ -1124,9 +1131,7 @@ export class IMClient {
   async clearConversationHistory(conversationId: string): Promise<number> {
     const resp = await this.httpClient.clearConversationHistory(conversationId);
     const minVisibleSeq = Number(resp.min_visible_seq ?? 0);
-    if (this.db) {
-      await this.db.clearConversationMessages(conversationId, minVisibleSeq);
-    }
+    await this.sendQueue.clearConversation(conversationId, minVisibleSeq);
     const currentLocalSeq = this.gapTracker.getLocalSeq(conversationId);
     if (minVisibleSeq > currentLocalSeq) {
       this.gapTracker.hydrateLocalSeq(conversationId, minVisibleSeq);
@@ -1139,6 +1144,26 @@ export class IMClient {
     return minVisibleSeq;
   }
 
+  private createSendQueue(db?: IMDatabase): SendQueue {
+    return new SendQueue(this.ackTimeoutMs, {
+      requestId: () => generateId('send'),
+      send: (item, requestId) => {
+        if (this.getStatus() !== 'connected' || !item.request) return false;
+        const frame = buildFrame(Command.SEND_MSG_REQ, requestId);
+        frame.payload = item.request;
+        const sent = this.transport.sendBinary(this.codec.encode(frame));
+        if (sent) this.log('info', 'protocol',
+          `-> SEND_MSG_REQ type=${item.msgType} conv=${item.conversationId} clientMsgId=${item.clientMsgId} retry=${item.retryCount}`);
+        return sent;
+      },
+      failed: ({ conversationId, clientMsgId }, reason, code) => {
+        this.log('warn', 'protocol', `消息发送失败 clientMsgId=${clientMsgId}: ${reason}`);
+        this.emit('messageFailed', { conversationId, clientMsgId, reason, code });
+      },
+      storageError: (err) => this.log('error', 'storage', `待发队列更新失败: ${String(err)}`),
+    }, db);
+  }
+
   private async dispatchOutgoingMessage(params: {
     targetId: string;
     options?: SendMediaMessageOptions;
@@ -1149,7 +1174,6 @@ export class IMClient {
     image?: ImageMediaPayload;
     file?: FileMediaPayload;
     mentionedUserIds?: readonly string[];
-    logDetail?: string;
   }): Promise<ChatMessage> {
     if (!this.session) {
       throw new Error('IMClient session is not initialized');
@@ -1193,27 +1217,9 @@ export class IMClient {
       ...(file ? { file } : {}),
       status: 'sending',
       createdAtMs,
+      ...(payload.body.case === 'text' && payload.body.value.mentionAll ? { mentionAll: true } : {}),
       ...(mentionedUserIds && mentionedUserIds.length > 0 ? { mentionedUserIds } : {}),
     };
-
-    if (this.db) {
-      const stored = chatMessageToStoredMessage(optimistic);
-      await this.db.upsertMessage(stored);
-      await this.db.enqueueOutbox({
-        clientMsgId,
-        conversationId,
-        convType,
-        targetId: normalizedTargetId,
-        msgType,
-        payloadJson: stored.payloadJson,
-        retryCount: options?.retryClientMsgId ? 1 : 0,
-        maxRetries: 3,
-        nextRetryAtMs: createdAtMs + this.ackTimeoutMs,
-        createdAtMs,
-      });
-    }
-
-    this.emit('messageUpserted', { message: optimistic });
 
     const req = create(SendMsgReqSchema, {
       clientMsgId,
@@ -1224,50 +1230,21 @@ export class IMClient {
       payload,
     });
 
-    const requestId = this.nextRequestId('send');
-    const frame = buildFrame(Command.SEND_MSG_REQ, requestId, SendMsgReqSchema, req, createdAtMs);
-    const encoded = this.codec.encode(frame);
-
-    const existingPending = this.pendingSends.get(clientMsgId);
-    if (existingPending) {
-      clearTimeout(existingPending.timer);
-      this.pendingByRequestId.delete(existingPending.requestId);
-      this.pendingSends.delete(clientMsgId);
-    }
-
-    const sent = this.transport.sendBinary(encoded);
-    if (!sent) {
-      const reason = 'WebSocket 未连接，请待重连后点击重试';
-      await this.failPendingMessage(clientMsgId, conversationId, reason);
-      return { ...optimistic, status: 'failed', errorReason: reason, errorMessage: reason };
-    }
-
-    this.log(
-      'info',
-      'protocol',
-      `-> SEND_MSG_REQ type=${msgType} conv=${conversationId} (${convType}) clientMsgId=${clientMsgId}${params.logDetail ?? ''}${options?.retryClientMsgId ? ' (幂等重发)' : ''}`,
-    );
-
-    const timer = setTimeout(() => {
-      void this.failPendingMessage(
-        clientMsgId,
-        conversationId,
-        `等待服务端 ACK 超时 (${Math.round(this.ackTimeoutMs / 1000)}s)`,
-      );
-    }, this.ackTimeoutMs);
-
-    this.pendingSends.set(clientMsgId, {
-      clientMsgId,
-      requestId,
-      conversationId,
+    const stored = chatMessageToStoredMessage(optimistic);
+    const item: PendingOutboxItem = {
+      clientMsgId, conversationId, convType, msgType, createdAtMs,
       targetId: normalizedTargetId,
-      convType,
-      text,
-      createdAtMs,
-      timer,
-    });
-    this.pendingByRequestId.set(requestId, clientMsgId);
-
+      request: toBinary(SendMsgReqSchema, req),
+      payloadJson: stored.payloadJson,
+      retryCount: 0, maxRetries: 3, nextRetryAtMs: createdAtMs,
+    };
+    const queue = this.sendQueue;
+    if (this.db && !(await this.db.queueOutgoing(stored, item))) {
+      throw new Error('消息已确认或正在发送');
+    }
+    if (!this.session || queue !== this.sendQueue) throw new DOMException('会话已切换', 'AbortError');
+    this.emit('messageUpserted', { message: optimistic });
+    await queue.add(item);
     return optimistic;
   }
 
@@ -1404,6 +1381,11 @@ export class IMClient {
         if (this.db) {
           await this.db.upsertMessages(collected.map(chatMessageToStoredMessage));
         }
+        for (const msg of collected) {
+          if (msg.senderId === this.session?.userId && msg.seq > 0) {
+            this.sendQueue.remove(msg.clientMsgId, msg.conversationId);
+          }
+        }
 
         const seqs = collected.map((m) => m.seq).filter((s) => s >= 1);
         const syncRes = this.gapTracker.applySyncedSeqs(conversationId, seqs);
@@ -1488,7 +1470,7 @@ export class IMClient {
   destroy(): void {
     this.session = null;
     this.accessToken = null;
-    this.clearPendingSends('客户端已销毁');
+    this.sendQueue.close();
     this.clearPendingSyncNotifies();
     for (const unsub of this.unsubscribers) {
       unsub();
@@ -1639,6 +1621,7 @@ export class IMClient {
   private bindTransportEvents(): void {
     this.unsubscribers.push(
       this.transport.on('statusChange', (event) => {
+        this.sendQueue.setOnline(event.status === 'connected');
         this.emit('statusChange', event);
         this.log(
           'info',
@@ -1741,7 +1724,7 @@ export class IMClient {
         this.handlePong(frame);
         break;
       case Command.SEND_MSG_ACK:
-        void this.handleSendMsgAck(frame);
+        void this.handleSendMsgAck(frame).catch((err) => this.log('error', 'storage', `确认消息失败: ${String(err)}`));
         break;
       case Command.PUSH_MSG:
         void this.handlePushMsg(frame);
@@ -1833,12 +1816,7 @@ export class IMClient {
     const seq = Number(ack.seq);
     const serverTsMs = Number(ack.serverTsMs) || Date.now();
 
-    const pending = this.pendingSends.get(clientMsgId);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.pendingSends.delete(clientMsgId);
-      this.pendingByRequestId.delete(pending.requestId);
-    }
+    if (!clientMsgId || !conversationId || !Number.isSafeInteger(seq) || seq < 1) return;
 
     this.log(
       'info',
@@ -1846,19 +1824,11 @@ export class IMClient {
       `<- SEND_MSG_ACK conv=${conversationId} seq=${seq} msgId=${msgId} clientMsgId=${clientMsgId}`,
     );
 
-    if (this.db) {
-      await this.db.removeOutbox(clientMsgId);
-      const existing = await this.db.messages.get(clientMsgId);
-      if (existing) {
-        await this.db.upsertMessage({
-          ...existing,
-          msgId,
-          seq,
-          status: 'sent',
-          createdAtMs: serverTsMs,
-        });
-      }
-    }
+    const db = this.db;
+    if (db && !(await db.acknowledgeOutgoing(clientMsgId, conversationId, msgId, seq, serverTsMs))) return;
+    if (this.db !== db) return;
+    this.sendQueue.remove(clientMsgId, conversationId);
+    const seqRes = this.handleIncomingSeq(conversationId, seq);
 
     this.emit('messageAck', {
       clientMsgId,
@@ -1868,12 +1838,9 @@ export class IMClient {
       serverTsMs,
     });
 
-    if (seq >= 1) {
-      const seqRes = this.handleIncomingSeq(conversationId, seq);
-      if (seqRes.evaluation.kind === 'GAP') {
-        const { from, to } = seqRes.evaluation;
-        void this.pullMessageRange(conversationId, from, to, 'gap');
-      }
+    if (seqRes.evaluation.kind === 'GAP') {
+      const { from, to } = seqRes.evaluation;
+      void this.pullMessageRange(conversationId, from, to, 'gap');
     }
   }
 
@@ -1922,6 +1889,7 @@ export class IMClient {
     if (this.db) {
       await this.db.upsertMessage(chatMessageToStoredMessage(msg));
     }
+    if (msg.senderId === this.session?.userId) this.sendQueue.remove(msg.clientMsgId, msg.conversationId);
 
     this.emit('messageUpserted', {
       message: msg,
@@ -2118,73 +2086,7 @@ export class IMClient {
       `<- ERROR code=${payload.code} message=${payload.message} reqId=${frame.requestId}`,
     );
 
-    let clientMsgId = frame.requestId ? this.pendingByRequestId.get(frame.requestId) : undefined;
-    if (!clientMsgId && frame.requestId && this.pendingSends.has(frame.requestId)) {
-      clientMsgId = frame.requestId;
-    }
-    if (!clientMsgId && !frame.requestId && this.pendingSends.size === 1) {
-      clientMsgId = this.pendingSends.keys().next().value;
-    }
-
-    if (clientMsgId) {
-      const pending = this.pendingSends.get(clientMsgId);
-      if (pending) {
-        await this.failPendingMessage(
-          clientMsgId,
-          pending.conversationId,
-          payload.message || `服务端拒绝 (code=${payload.code})`,
-          payload.code,
-        );
-      }
-    }
-  }
-
-  private async failPendingMessage(
-    clientMsgId: string,
-    conversationId: string,
-    reason: string,
-    code?: number,
-  ): Promise<void> {
-    const pending = this.pendingSends.get(clientMsgId);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.pendingSends.delete(clientMsgId);
-      this.pendingByRequestId.delete(pending.requestId);
-    }
-
-    if (this.db) {
-      if (code !== undefined && code >= 400 && code < 500) {
-        await this.db.removeOutbox(clientMsgId);
-      }
-      const existing = await this.db.messages.get(clientMsgId);
-      if (existing && existing.status === 'sending') {
-        let nextPayloadJson = existing.payloadJson;
-        try {
-          const parsed = JSON.parse(existing.payloadJson) as Record<string, unknown>;
-          parsed.errorReason = reason;
-          nextPayloadJson = JSON.stringify(parsed);
-        } catch {
-          nextPayloadJson = JSON.stringify({ text: existing.payloadJson, errorReason: reason });
-        }
-        await this.db.upsertMessage({
-          ...existing,
-          payloadJson: nextPayloadJson,
-          status: 'failed',
-        });
-      }
-    }
-
-    this.log(
-      'warn',
-      'protocol',
-      `消息发送失败 clientMsgId=${clientMsgId}${code !== undefined ? ` code=${code}` : ''}: ${reason}`,
-    );
-    this.emit('messageFailed', {
-      clientMsgId,
-      conversationId,
-      reason,
-      ...(code !== undefined ? { code } : {}),
-    });
+    this.sendQueue.reject(frame.requestId, payload.code, payload.message || `服务端拒绝 (code=${payload.code})`);
   }
 
   private clearPendingSyncNotifies(): void {
@@ -2192,19 +2094,6 @@ export class IMClient {
       clearTimeout(entry.timer);
     }
     this.pendingSyncNotifies.clear();
-  }
-
-  private clearPendingSends(reason: string): void {
-    for (const entry of this.pendingSends.values()) {
-      clearTimeout(entry.timer);
-      this.emit('messageFailed', {
-        clientMsgId: entry.clientMsgId,
-        conversationId: entry.conversationId,
-        reason,
-      });
-    }
-    this.pendingSends.clear();
-    this.pendingByRequestId.clear();
   }
 
   private nextRequestId(prefix: string): string {

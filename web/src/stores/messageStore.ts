@@ -16,13 +16,10 @@ export function mergeAndSortMessages(
 
   const insert = (msg: ChatMessage) => {
     const existingKeyBySeq = msg.seq > 0 ? seqToClientId.get(msg.seq) : undefined;
-    const key =
-      (msg.clientMsgId && byClientId.has(msg.clientMsgId) ? msg.clientMsgId : undefined) ??
-      existingKeyBySeq ??
-      msg.clientMsgId ??
-      msg.localKey;
+    const key = existingKeyBySeq ?? `${msg.senderId}:${msg.clientMsgId || msg.localKey}`;
 
     const prev = byClientId.get(key);
+    if (prev && prev.seq > 0 && msg.seq === 0) return;
     if (!prev) {
       byClientId.set(key, msg);
       if (msg.seq > 0) {
@@ -132,8 +129,8 @@ export const useMessageStore = create<MessageState>((set) => ({
   markMessageAck: (ack) =>
     set((state) => {
       const current = state.byConversation[ack.conversationId] ?? [];
-      const idx = current.findIndex((m) => m.clientMsgId === ack.clientMsgId);
-      if (idx === -1) {
+      const idx = current.findIndex((m) => m.clientMsgId === ack.clientMsgId && m.seq === 0);
+      if (idx === -1 || current[idx].seq > 0) {
         return state;
       }
       const updated: ChatMessage = {
@@ -158,12 +155,12 @@ export const useMessageStore = create<MessageState>((set) => ({
   markMessageFailed: (conversationId, clientMsgId, reason) =>
     set((state) => {
       const current = state.byConversation[conversationId] ?? [];
-      const idx = current.findIndex((m) => m.clientMsgId === clientMsgId);
+      const idx = current.findIndex((m) => m.clientMsgId === clientMsgId && m.seq === 0);
       if (idx === -1) {
         return state;
       }
       const target = current[idx];
-      if (target.status === 'sent' && target.seq > 0) {
+      if (target.seq > 0) {
         return state;
       }
       const copy = [...current];

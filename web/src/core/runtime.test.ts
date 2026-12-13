@@ -13,6 +13,8 @@ import {
   getIMClient,
   inviteGroupMembers,
   refreshGroups,
+  sendChatFileMessage,
+  sendChatImageMessage,
   selectConversation,
   teardownSession,
 } from './runtime';
@@ -27,7 +29,7 @@ function signIn(id: string) {
 }
 
 function database(name: string, open = async () => {}) {
-  return { name, open, close: vi.fn(), getAllConversations: async () => [] } as unknown as IMDatabase;
+  return { name, open, close: vi.fn(), getAllConversations: async () => [], restoreOutgoing: async () => [] } as unknown as IMDatabase;
 }
 
 const primary = [{ id: 'gw-2', url: '/ws-gw2' }];
@@ -97,6 +99,24 @@ describe('gateway discovery and session startup', () => {
 });
 
 describe('account changes during asynchronous work', () => {
+  it.each([sendChatFileMessage, sendChatImageMessage])('drops a late upload before sending as another user', async (send) => {
+    signIn('1');
+    let release!: () => void;
+    const presign = vi.spyOn(getHttpClient(), 'presignMediaUpload').mockReturnValue(new Promise((resolve) => {
+      release = () => resolve({ media_id: 'old', instant_hit: true, upload_url: '', expires_at_ms: 0 });
+    }));
+    const upload = send('grp:10', 'group', '10', new File(['data'], 'old.txt'));
+    await vi.waitFor(() => expect(presign).toHaveBeenCalledOnce());
+    await teardownSession();
+    signIn('2');
+    const file = vi.spyOn(getIMClient(), 'sendFileMessage');
+    const image = vi.spyOn(getIMClient(), 'sendImageMessage');
+    release();
+    await expect(upload).rejects.toMatchObject({ name: 'AbortError' });
+    expect(file).not.toHaveBeenCalled();
+    expect(image).not.toHaveBeenCalled();
+  });
+
   it('retires the old database before manual sync while the next database opens', async () => {
     vi.spyOn(IMClient.prototype, 'connect').mockImplementation(() => {});
     vi.stubGlobal('fetch', async () => new Response('{}'));

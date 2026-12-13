@@ -934,6 +934,7 @@ export async function retryFailedMessage(
     convType: failedMsg.convType,
     retryClientMsgId: failedMsg.clientMsgId,
     mentionedUserIds: failedMsg.mentionedUserIds,
+    mentionAll: failedMsg.mentionAll,
   });
 }
 
@@ -953,11 +954,13 @@ export async function sendChatImageMessage(
   file: File,
   onProgress?: (stage: MediaUploadStage) => void,
 ): Promise<{ message: ChatMessage; instantHit: boolean }> {
+  const owner = imClient;
   const uploaded = await uploadMediaFile(httpClient, file, {
     kind: 'image',
     onProgress,
   });
-  const message = await imClient.sendImageMessage(
+  assertCurrentSession(owner);
+  const message = await owner.sendImageMessage(
     targetId,
     {
       mediaId: uploaded.mediaId,
@@ -978,11 +981,13 @@ export async function sendChatFileMessage(
   file: File,
   onProgress?: (stage: MediaUploadStage) => void,
 ): Promise<{ message: ChatMessage; instantHit: boolean }> {
+  const owner = imClient;
   const uploaded = await uploadMediaFile(httpClient, file, {
     kind: 'file',
     onProgress,
   });
-  const message = await imClient.sendFileMessage(
+  assertCurrentSession(owner);
+  const message = await owner.sendFileMessage(
     targetId,
     {
       mediaId: uploaded.mediaId,

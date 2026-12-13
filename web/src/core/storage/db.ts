@@ -6,7 +6,7 @@ export type MessageTypeValue = 'text' | 'image' | 'voice' | 'file' | 'system';
 export type StoredMessageStatus = 'sending' | 'sent' | 'failed' | 'recalled';
 
 export interface StoredMessage {
-  /** 主键：优先使用 clientMsgId，无则使用服务端唯一键 srv:<conversationId>:<seq> */
+  /** 本人消息沿用 clientMsgId，其他发送者的消息按发送者隔离。 */
   localKey: string;
   /** 服务端 Snowflake 消息 ID（uint64 字符串表示，避免 JS 精度丢失） */
   msgId: string;
@@ -65,6 +65,10 @@ export interface PendingOutboxItem {
   nextRetryAtMs: number;
   createdAtMs: number;
   lastError?: string;
+  /** Serialized SendMsgReq, independent of the transport's per-attempt frame ID. */
+  request?: Uint8Array;
+  requestId?: string;
+  terminalError?: string;
 }
 
 const DB_NAME_PREFIX = 'im_ddd';
@@ -103,6 +107,10 @@ export class IMDatabase extends Dexie {
       conversations:
         'conversationId, updatedAtMs, lastMessageAtMs, [isPinned+lastMessageAtMs]',
       pendingOutbox: 'clientMsgId, conversationId, nextRetryAtMs, createdAtMs',
+    });
+    this.version(2).stores({
+      messages:
+        'localKey, &[conversationId+senderId+clientMsgId], [conversationId+seq], conversationId, msgId, status, createdAtMs',
     });
   }
 
@@ -157,31 +165,28 @@ export class IMDatabase extends Dexie {
   }
 
   async upsertMessage(message: StoredMessage): Promise<string> {
-    const normalized = normalizeStoredMessage(message);
-    return this.messages.put(normalized);
+    const normalized = normalizeStoredMessage(message, this.userId);
+    await this.upsertMessages([normalized]);
+    return normalized.localKey;
   }
 
   async upsertMessages(messages: readonly StoredMessage[]): Promise<void> {
     if (messages.length === 0) {
       return;
     }
-    const normalized = messages.map(normalizeStoredMessage);
-    await this.transaction('rw', this.messages, async () => {
+    const normalized = messages.map((message) => normalizeStoredMessage(message, this.userId));
+    await this.transaction('rw', this.messages, this.pendingOutbox, async () => {
       for (const msg of normalized) {
-        const existingByKey = await this.messages.get(msg.localKey);
-        if (existingByKey) {
-          await this.messages.put({ ...existingByKey, ...msg });
-          continue;
+        if (msg.senderId === this.userId && msg.seq > 0) {
+          await this.pendingOutbox.delete(msg.clientMsgId);
         }
-        const existingByClientId = await this.messages
-          .where('[conversationId+clientMsgId]')
-          .equals([msg.conversationId, msg.clientMsgId])
+        const existing = await this.messages
+          .where('[conversationId+senderId+clientMsgId]')
+          .equals([msg.conversationId, msg.senderId, msg.clientMsgId])
           .first();
-        if (existingByClientId) {
-          await this.messages.put({ ...existingByClientId, ...msg, localKey: existingByClientId.localKey });
-        } else {
-          await this.messages.put(msg);
-        }
+        if (existing?.status === 'recalled' || (existing?.seq && !msg.seq)) continue;
+        if (existing && existing.localKey !== msg.localKey) await this.messages.delete(existing.localKey);
+        await this.messages.put(msg);
       }
     });
   }
@@ -336,7 +341,8 @@ export class IMDatabase extends Dexie {
   }
 
   async clearConversationMessages(conversationId: string, minVisibleSeq: number): Promise<void> {
-    await this.transaction('rw', this.messages, this.conversations, async () => {
+    await this.transaction('rw', this.messages, this.conversations, this.pendingOutbox, async () => {
+      await this.pendingOutbox.where('conversationId').equals(conversationId).delete();
       const rows = await this.messages.where('conversationId').equals(conversationId).toArray();
       const keysToDelete = rows
         .filter((m) => (minVisibleSeq > 0 ? m.seq <= minVisibleSeq : true))
@@ -377,26 +383,102 @@ export class IMDatabase extends Dexie {
     return [...committed.reverse(), ...pending];
   }
 
-  async enqueueOutbox(item: PendingOutboxItem): Promise<string> {
-    return this.pendingOutbox.put(item);
+  async queueOutgoing(message: StoredMessage, item: PendingOutboxItem): Promise<boolean> {
+    return this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, async () => {
+      const current = await this.messages.get(message.localKey);
+      if (current && (current.status !== 'failed' || current.seq > 0)) return false;
+      await this.messages.put(message);
+      await this.pendingOutbox.put(item);
+      // A first message sent offline must leave a selectable conversation after reload.
+      if (!(await this.conversations.get(item.conversationId))) {
+        await this.conversations.put({
+          conversationId: item.conversationId, convType: item.convType, targetId: item.targetId,
+          title: '', fanoutMode: 'write', localSeq: 0, serverMaxSeq: 0, readSeq: 0,
+          unreadCount: 0, isPinned: false, isMuted: false, lastMessagePreview: '',
+          lastMessageAtMs: item.createdAtMs, updatedAtMs: item.createdAtMs,
+        });
+      }
+      return true;
+    });
   }
 
-  async removeOutbox(clientMsgId: string): Promise<void> {
-    await this.pendingOutbox.delete(clientMsgId);
+  async transitionOutgoing(
+    previous: PendingOutboxItem,
+    next: PendingOutboxItem | string,
+  ): Promise<boolean> {
+    return this.transaction('rw', this.messages, this.pendingOutbox, async () => {
+      const id = previous.clientMsgId;
+      const current = await this.pendingOutbox.get(id);
+      if (!current || current.requestId !== previous.requestId ||
+          current.retryCount !== previous.retryCount || current.createdAtMs !== previous.createdAtMs) {
+        return false;
+      }
+      if (typeof next !== 'string') {
+        if (current.terminalError) return false;
+        await this.pendingOutbox.put(next);
+      } else {
+        const row = await this.messages.get(id);
+        if (row?.status === 'sending' && !row.seq) {
+          await this.messages.update(id, {
+            status: 'failed',
+            payloadJson: JSON.stringify({ ...JSON.parse(row.payloadJson), errorReason: next }),
+          });
+        }
+        await this.pendingOutbox.delete(id);
+      }
+      return true;
+    });
   }
 
-  async getDueOutboxItems(nowMs = Date.now()): Promise<PendingOutboxItem[]> {
-    return this.pendingOutbox.where('nextRetryAtMs').belowOrEqual(nowMs).toArray();
+  // Keep the rejection across reloads even if the subsequent bubble update aborts.
+  async recordRejection(item: PendingOutboxItem, reason: string): Promise<void> {
+    await this.pendingOutbox.where('clientMsgId').equals(item.clientMsgId)
+      .filter((current) => current.requestId === item.requestId)
+      .modify({ terminalError: reason });
+  }
+
+  async acknowledgeOutgoing(
+    clientMsgId: string, conversationId: string, msgId: string, seq: number, createdAtMs: number,
+  ): Promise<boolean> {
+    return this.transaction('rw', this.messages, this.pendingOutbox, async () => {
+      const row = await this.messages.get(clientMsgId);
+      if (!row || row.conversationId !== conversationId || row.senderId !== this.userId) return false;
+      await this.pendingOutbox.delete(clientMsgId);
+      if (row.seq > 0 || row.status === 'recalled') return false;
+      await this.messages.update(clientMsgId, { msgId, seq, status: 'sent', createdAtMs });
+      return true;
+    });
+  }
+
+  async restoreOutgoing(): Promise<PendingOutboxItem[]> {
+    return this.transaction('rw', this.pendingOutbox, this.messages, async () => {
+      const items = await this.pendingOutbox.orderBy('createdAtMs').toArray();
+      const result: PendingOutboxItem[] = [];
+      for (const item of items) {
+        const row = await this.messages.get(item.clientMsgId);
+        if (item.terminalError) {
+          await this.transitionOutgoing(item, item.terminalError);
+        } else if (row?.status === 'sending' && !row.seq && row.senderId === this.userId &&
+            row.conversationId === item.conversationId && item.request?.length) {
+          result.push(item);
+        } else {
+          // Old clients never persisted the full request. Keep the bubble for explicit retry.
+          if (row?.status === 'sending' && !row.seq) await this.messages.update(row.localKey, { status: 'failed' });
+          await this.pendingOutbox.delete(item.clientMsgId);
+        }
+      }
+      return result;
+    });
   }
 }
 
-function normalizeStoredMessage(message: StoredMessage): StoredMessage {
+function normalizeStoredMessage(message: StoredMessage, userId: string): StoredMessage {
   const fallbackKey =
     message.seq > 0
       ? `srv:${message.conversationId}:${message.seq}`
       : message.localKey || `tmp:${message.conversationId}:${Date.now()}`;
   const clientMsgId = message.clientMsgId?.trim() || fallbackKey;
-  const localKey = message.localKey?.trim() || clientMsgId;
+  const localKey = message.senderId === userId ? clientMsgId : `peer:${message.senderId}:${clientMsgId}`;
   return {
     ...message,
     localKey,

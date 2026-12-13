@@ -39,6 +39,7 @@ import type { MediaUploadStage } from '@/core/api/http-client';
 import type { ChatMessage } from '@/core/im-client';
 import {
   clearConversationHistory,
+  getIMClient,
   recallChatMessage,
   retryFailedMessage,
   sendChatFileMessage,
@@ -244,6 +245,13 @@ export function ChatPanel({
         text,
         mentionsToSend.length > 0 ? { mentionedUserIds: mentionsToSend } : undefined,
       );
+    } catch (err) {
+      if (useConversationStore.getState().activeConversationId !== activeConv.conversationId) return;
+      if (!textareaRef.current?.value) {
+        setDraft(draft);
+        setMentionedUserIds(mentionsToSend);
+      }
+      setNoticeBanner({ tone: 'error', text: err instanceof Error ? err.message : '保存待发消息失败' });
     } finally {
       setSending(false);
       textareaRef.current?.focus();
@@ -261,7 +269,11 @@ export function ChatPanel({
     if (!activeConv || !activeConv.peerId) {
       return;
     }
-    await retryFailedMessage(activeConv.conversationId, activeConv.peerId, msg);
+    try {
+      await retryFailedMessage(activeConv.conversationId, activeConv.peerId, msg);
+    } catch (err) {
+      setNoticeBanner({ tone: 'error', text: err instanceof Error ? err.message : '重试失败' });
+    }
   };
 
   const handleRecall = async (msg: ChatMessage) => {
@@ -288,7 +300,9 @@ export function ChatPanel({
     }
 
     setNoticeBanner(null);
+    const owner = getIMClient();
     for (const file of files) {
+      if (owner !== getIMClient()) return;
       const isImage = forceKind === 'image' || (!forceKind && file.type.startsWith('image/'));
       setUploadState({ fileName: file.name || '文件', stage: 'hashing' });
       try {
@@ -308,6 +322,7 @@ export function ChatPanel({
               (stage) => setUploadState({ fileName: file.name || '文件', stage }),
             );
 
+        if (owner !== getIMClient()) return;
         if (res.instantHit) {
           setNoticeBanner({
             tone: 'instant',
@@ -315,6 +330,7 @@ export function ChatPanel({
           });
         }
       } catch (err) {
+        if (owner !== getIMClient() || (err instanceof DOMException && err.name === 'AbortError')) return;
         setNoticeBanner({
           tone: 'error',
           text: err instanceof Error ? `上传「${file.name}」失败：${err.message}` : '媒体上传失败',
@@ -748,7 +764,7 @@ export function ChatPanel({
             ) : (
               <div className="mx-auto flex max-w-3xl flex-col gap-3.5">
                 {messages.map((msg) => {
-                  const rowKey = msg.clientMsgId || msg.localKey;
+                  const rowKey = `${msg.senderId}:${msg.clientMsgId || msg.localKey}`;
                   const isHighlighted = Boolean(highlightedMsgId && msg.msgId === highlightedMsgId);
 
                   // 已撤回消息渲染为居中淡灰色小提示胶囊
