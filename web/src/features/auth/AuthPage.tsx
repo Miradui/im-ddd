@@ -1,8 +1,9 @@
 import { trimAuthField } from '@/core/api/auth-input';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  ChevronDown,
   Cpu,
   Loader2,
   Lock,
@@ -16,7 +17,8 @@ import {
 } from 'lucide-react';
 import { ApiError } from '@/core/api/http-client';
 import { DEFAULT_GATEWAY_ENDPOINTS } from '@/core/im-client';
-import { loginWithPassword, registerAndLogin } from '@/core/runtime';
+import { fetchAvailableGateways, loginWithPassword, registerAndLogin } from '@/core/runtime';
+import type { GatewayEndpoint } from '@/core/transport/ws-client';
 import { useAuthStore } from '@/stores/authStore';
 import { validateLoginForm, validateRegisterForm } from './validation';
 
@@ -40,6 +42,25 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [availableGateways, setAvailableGateways] = useState<readonly GatewayEndpoint[]>(
+    DEFAULT_GATEWAY_ENDPOINTS,
+  );
+
+  useEffect(() => {
+    if (!showAdvanced) {
+      return;
+    }
+    let cancelled = false;
+    void fetchAvailableGateways().then((gateways) => {
+      if (!cancelled) {
+        setAvailableGateways(gateways);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showAdvanced]);
 
   const errorMessage = localError ?? storeError;
 
@@ -264,61 +285,112 @@ export function AuthPage({ darkMode, onToggleDarkMode }: AuthPageProps) {
             </button>
           </form>
 
-          {/* 底部：初始接入网关节点选择 */}
-          <div className="mt-6 border-t border-slate-200/80 pt-5 dark:border-slate-800">
-            <div className="mb-2.5 flex items-center justify-between">
-              <span className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+          {/* 底部：高级连接选项（默认折叠，正常情况自动分配 Gateway） */}
+          <div className="mt-6 border-t border-slate-200/80 pt-4 dark:border-slate-800">
+            <button
+              type="button"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((prev) => !prev)}
+              className="flex w-full items-center justify-between rounded-xl px-2 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100/80 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200"
+            >
+              <span className="flex items-center gap-1.5 font-medium">
                 <Server className="h-3.5 w-3.5 text-indigo-500" />
-                初始接入 Gateway 节点
+                {selectedGatewayId ? (
+                  <>
+                    调试节点覆盖：<span className="font-mono text-indigo-600 dark:text-indigo-400">{selectedGatewayId}</span>
+                  </>
+                ) : (
+                  'Gateway 自动分配（负载均衡）'
+                )}
               </span>
-              <span className="font-mono text-[11px] text-slate-400">WS Binary Protobuf</span>
-            </div>
+              <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                调试选项
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`}
+                />
+              </span>
+            </button>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              {DEFAULT_GATEWAY_ENDPOINTS.map((gw) => {
-                const active = selectedGatewayId === gw.id;
-                return (
+            {showAdvanced && (
+              <div className="mt-3 space-y-3 rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800/80 dark:bg-slate-950/50">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    接入节点策略
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-400">WS Binary Protobuf</span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
                   <button
-                    key={gw.id}
                     type="button"
-                    onClick={() => setSelectedGatewayId(gw.id)}
-                    className={`flex flex-col rounded-xl border px-3 py-2 text-left transition ${
-                      active
+                    onClick={() => setSelectedGatewayId(null)}
+                    className={`flex flex-col rounded-xl border px-2.5 py-2 text-left transition ${
+                      selectedGatewayId === null
                         ? 'border-indigo-500 bg-indigo-50/80 text-indigo-700 ring-1 ring-indigo-500/20 dark:border-indigo-400/80 dark:bg-indigo-950/60 dark:text-indigo-200'
-                        : 'border-slate-200 bg-slate-50/60 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400 dark:hover:bg-slate-800/70'
+                        : 'border-slate-200 bg-white/80 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:bg-slate-800/70'
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold">{gw.id}</span>
+                      <span className="text-xs font-bold">自动</span>
                       <span
                         className={`h-2 w-2 rounded-full ${
-                          active ? 'bg-indigo-500 dark:bg-indigo-400' : 'bg-slate-300 dark:bg-slate-700'
+                          selectedGatewayId === null
+                            ? 'bg-indigo-500 dark:bg-indigo-400'
+                            : 'bg-slate-300 dark:bg-slate-700'
                         }`}
                       />
                     </div>
-                    <span className="mt-0.5 font-mono text-[11px] opacity-75">
-                      {gw.id === 'gw-1' ? ':8881 (/ws-gw1)' : ':8882 (/ws-gw2)'}
-                    </span>
+                    <span className="mt-0.5 text-[10px] opacity-75">服务端分配</span>
                   </button>
-                );
-              })}
-            </div>
 
-            {/* Tab 级 device_id 展示 */}
-            <div className="mt-4 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3.5 py-2.5 dark:border-slate-800/80 dark:bg-slate-950/60">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-                  <Cpu className="h-3.5 w-3.5 text-emerald-500" />
-                  本标签页 device_id
-                </span>
-                <code className="rounded-md bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 shadow-2xs dark:bg-slate-900 dark:text-emerald-300">
-                  {deviceId}
-                </code>
+                  {availableGateways.map((gw) => {
+                    const active = selectedGatewayId === gw.id;
+                    return (
+                      <button
+                        key={gw.id}
+                        type="button"
+                        onClick={() => setSelectedGatewayId(gw.id)}
+                        className={`flex flex-col rounded-xl border px-2.5 py-2 text-left transition ${
+                          active
+                            ? 'border-indigo-500 bg-indigo-50/80 text-indigo-700 ring-1 ring-indigo-500/20 dark:border-indigo-400/80 dark:bg-indigo-950/60 dark:text-indigo-200'
+                            : 'border-slate-200 bg-white/80 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono text-xs font-bold">{gw.id}</span>
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              active
+                                ? 'bg-indigo-500 dark:bg-indigo-400'
+                                : 'bg-slate-300 dark:bg-slate-700'
+                            }`}
+                          />
+                        </div>
+                        <span className="mt-0.5 truncate font-mono text-[10px] opacity-75">
+                          {gw.url}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Tab 级 device_id 展示 */}
+                <div className="rounded-xl border border-slate-200/80 bg-white/80 px-3 py-2 dark:border-slate-800/80 dark:bg-slate-900/70">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                      <Cpu className="h-3.5 w-3.5 text-emerald-500" />
+                      本标签页 device_id
+                    </span>
+                    <code className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:bg-slate-950 dark:text-emerald-300">
+                      {deviceId}
+                    </code>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    基于 <code className="font-mono">sessionStorage</code> 隔离：多开标签页可自动分散到不同 Gateway，或在登录后通过右上角 DevTools 手动切换节点。
+                  </p>
+                </div>
               </div>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                基于 <code className="font-mono">sessionStorage</code> 隔离：多开标签页可同时模拟多用户跨节点单聊或同账号多端同步。
-              </p>
-            </div>
+            )}
           </div>
         </div>
       </div>

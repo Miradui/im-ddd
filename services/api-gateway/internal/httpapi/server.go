@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -50,8 +51,9 @@ type Dependencies struct {
 
 // Server exposes the control-plane REST API over Go standard library net/http.ServeMux.
 type Server struct {
-	deps    Dependencies
-	handler http.Handler
+	deps      Dependencies
+	handler   http.Handler
+	gatewayRR atomic.Uint64
 }
 
 // NewServer builds the HTTP handler with CORS, trace/logging, and JWT auth middleware.
@@ -235,13 +237,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var endpoints []discovery.GatewayEndpoint
-	if s.deps.Gateways != nil {
-		endpoints = s.deps.Gateways.OnlineGateways()
-	}
-	if len(endpoints) == 0 {
-		endpoints = discovery.DefaultWSEndpoints()
-	}
+	endpoints := s.allocateWSEndpoints()
 
 	writeJSON(w, http.StatusOK, LoginResp{
 		Profile:         ToUserProfileJSON(resp.GetProfile()),
@@ -250,6 +246,29 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		AccessExpiresAt: resp.GetAccessExpiresAt(),
 		WSEndpoints:     endpoints,
 	})
+}
+
+func (s *Server) allocateWSEndpoints() []discovery.GatewayEndpoint {
+	var endpoints []discovery.GatewayEndpoint
+	if s.deps.Gateways != nil {
+		endpoints = s.deps.Gateways.OnlineGateways()
+	}
+	if len(endpoints) == 0 {
+		endpoints = discovery.DefaultWSEndpoints()
+	}
+	if len(endpoints) <= 1 {
+		return endpoints
+	}
+	// Round-robin rotation: index 0 is the load-balanced primary gateway for this login,
+	// while preserving all online nodes for client failover.
+	offset := int((s.gatewayRR.Add(1) - 1) % uint64(len(endpoints)))
+	if offset == 0 {
+		return endpoints
+	}
+	rotated := make([]discovery.GatewayEndpoint, len(endpoints))
+	copy(rotated, endpoints[offset:])
+	copy(rotated[len(endpoints)-offset:], endpoints[:offset])
+	return rotated
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {

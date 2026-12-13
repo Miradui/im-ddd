@@ -888,3 +888,38 @@ func TestAPI_M3Routes_RecallMediaSearchConversationSettingsAndClear(t *testing.T
 		t.Fatalf("unexpected clear history response: %s err=%v", rec.Body.String(), err)
 	}
 }
+
+func TestLoginRoundRobinGatewayAllocation(t *testing.T) {
+	ident := &fakeIdentity{}
+	gwDir := discovery.NewGatewayDirectory()
+	s := NewServer(Dependencies{
+		Identity: ident,
+		Gateways: gwDir,
+	})
+	h := s.Handler()
+
+	var firstIDs []string
+	for i := 0; i < 3; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"alice","password":"secret","device_id":"dev-rr","platform":"web"}`))
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login #%d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+		var resp LoginResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal login #%d: %v", i, err)
+		}
+		if len(resp.WSEndpoints) != 2 {
+			t.Fatalf("expected 2 endpoints on login #%d, got %+v", i, resp.WSEndpoints)
+		}
+		firstIDs = append(firstIDs, resp.WSEndpoints[0].ID)
+	}
+
+	want := []string{"gw-1", "gw-2", "gw-1"}
+	for i := range want {
+		if firstIDs[i] != want[i] {
+			t.Fatalf("expected round-robin primary order %v, got %v", want, firstIDs)
+		}
+	}
+}

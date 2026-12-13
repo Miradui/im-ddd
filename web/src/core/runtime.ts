@@ -6,6 +6,7 @@ import {
   parseSingleConversationPeerId,
   PLATFORM_WEB,
   uploadMediaFile,
+  type GatewayEndpointDTO,
   type GroupInfoDTO,
   type LoginResponse,
   type MediaUploadStage,
@@ -16,31 +17,47 @@ import {
   type UpdateConversationSettingsRequest,
   type UserProfileDTO,
 } from '@/core/api/http-client';
-import { IMClient, type ChatMessage, type SystemNotifyEvent } from '@/core/im-client';
+import {
+  DEFAULT_GATEWAY_ENDPOINTS,
+  IMClient,
+  normalizeGatewayEndpoints,
+  rotateGatewayEndpointsBySeed,
+  type ChatMessage,
+  type SystemNotifyEvent,
+} from '@/core/im-client';
+import type { GatewayEndpoint } from '@/core/transport/ws-client';
 import { useAuthStore } from '@/stores/authStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useMessageStore } from '@/stores/messageStore';
 import { useSocialStore } from '@/stores/socialStore';
 
-const httpClient = new IMHttpClient();
-const imClient = new IMClient({ httpClient });
+// Each login lifetime owns its transport, in-flight sync, cache and database.
+// Retired clients never receive the next account's HTTP hooks or event listeners.
+function createSessionClients() {
+  const httpClient = new IMHttpClient();
+  const imClient = new IMClient({ httpClient });
+  httpClient.setAuthHooks({
+    getAccessToken: () => useAuthStore.getState().accessToken,
+    getRefreshToken: () => useAuthStore.getState().refreshToken,
+    getDeviceId: () => useAuthStore.getState().deviceId,
+    onTokensRefreshed: (tokens) => {
+      useAuthStore.getState().updateTokens(tokens);
+      imClient.setAccessToken(tokens.access_token);
+    },
+    onAuthExpired: () => {
+      void teardownSession(true);
+    },
+  });
+  return { httpClient, imClient };
+}
 
-httpClient.setAuthHooks({
-  getAccessToken: () => useAuthStore.getState().accessToken,
-  getRefreshToken: () => useAuthStore.getState().refreshToken,
-  getDeviceId: () => useAuthStore.getState().deviceId,
-  onTokensRefreshed: (tokens) => {
-    useAuthStore.getState().updateTokens(tokens);
-    imClient.setAccessToken(tokens.access_token);
-  },
-  onAuthExpired: () => {
-    void teardownSession(true);
-  },
-});
+let { httpClient, imClient } = createSessionClients();
 
 let boundUnsubs: Array<() => void> = [];
 let activeSessionKey: string | null = null;
+let bootstrapPromise: Promise<void> | null = null;
+let activeBootstrap: AbortController | null = null;
 const lastMarkedReadSeq = new Map<string, number>();
 const fetchingUserProfiles = new Set<string>();
 const mediaUrlCache = new Map<string, { url: string; expiresAtMs: number }>();
@@ -55,6 +72,7 @@ export function getIMClient(): IMClient {
 }
 
 export async function ensureUserProfilesLoaded(userIds: readonly string[]): Promise<void> {
+  const owner = imClient;
   const existingMap = useConversationStore.getState().userProfiles;
   const missing = Array.from(
     new Set(
@@ -72,14 +90,15 @@ export async function ensureUserProfilesLoaded(userIds: readonly string[]): Prom
   }
   try {
     const resp = await httpClient.batchGetUsers(missing);
+    if (owner !== imClient) return;
     if (resp.profiles?.length) {
       useConversationStore.getState().upsertProfiles(resp.profiles);
     }
   } catch {
     // 忽略资料补拉瞬时错误，保留 userId 兜底展示
   } finally {
-    for (const id of missing) {
-      fetchingUserProfiles.delete(id);
+    if (owner === imClient) {
+      for (const id of missing) fetchingUserProfiles.delete(id);
     }
   }
 }
@@ -88,6 +107,7 @@ export async function markConversationRead(
   conversationId: string,
   targetSeq: number,
 ): Promise<void> {
+  const owner = imClient;
   if (!conversationId || targetSeq <= 0) {
     return;
   }
@@ -98,6 +118,7 @@ export async function markConversationRead(
   lastMarkedReadSeq.set(conversationId, targetSeq);
 
   const result = await imClient.markRead(conversationId, targetSeq);
+  if (owner !== imClient) return;
   if (result) {
     useConversationStore
       .getState()
@@ -110,25 +131,29 @@ export async function markConversationRead(
 // ==================== 社交与群组刷新函数 ====================
 
 export async function refreshFriends(): Promise<void> {
+  const owner = imClient;
   const social = useSocialStore.getState();
   social.setLoadingFriends(true);
   try {
     const resp = await httpClient.listFriends();
+    if (owner !== imClient) return;
     const list = resp.friends ?? [];
     useSocialStore.getState().setFriends(list);
     await ensureUserProfilesLoaded(list.map((f) => f.user_id));
   } catch {
     // 保留现有数据
   } finally {
-    useSocialStore.getState().setLoadingFriends(false);
+    if (owner === imClient) useSocialStore.getState().setLoadingFriends(false);
   }
 }
 
 export async function refreshFriendRequests(): Promise<void> {
+  const owner = imClient;
   const social = useSocialStore.getState();
   social.setLoadingRequests(true);
   try {
     const resp = await httpClient.listFriendRequests();
+    if (owner !== imClient) return;
     const list = resp.requests ?? [];
     useSocialStore.getState().setFriendRequests(list);
     const ids = list.flatMap((r) => [r.from_user_id, r.to_user_id]);
@@ -136,26 +161,29 @@ export async function refreshFriendRequests(): Promise<void> {
   } catch {
     // 保留现有数据
   } finally {
-    useSocialStore.getState().setLoadingRequests(false);
+    if (owner === imClient) useSocialStore.getState().setLoadingRequests(false);
   }
 }
 
 export async function refreshGroups(): Promise<void> {
+  const owner = imClient;
   const social = useSocialStore.getState();
   social.setLoadingGroups(true);
   try {
     const resp = await httpClient.listGroups();
+    if (owner !== imClient) return;
     const list = resp.groups ?? [];
     useSocialStore.getState().setGroups(list);
     useConversationStore.getState().syncGroupMetadata(list);
   } catch {
     // 保留现有数据
   } finally {
-    useSocialStore.getState().setLoadingGroups(false);
+    if (owner === imClient) useSocialStore.getState().setLoadingGroups(false);
   }
 }
 
 export async function refreshGroupDetail(groupId: string): Promise<GroupInfoDTO | null> {
+  const owner = imClient;
   if (!groupId) {
     return null;
   }
@@ -165,6 +193,7 @@ export async function refreshGroupDetail(groupId: string): Promise<GroupInfoDTO 
       httpClient.getGroup(groupId),
       httpClient.listGroupMembers(groupId),
     ]);
+    if (owner !== imClient) return null;
     const group = groupRes.group ?? null;
     if (group) {
       useSocialStore.getState().upsertGroup(group);
@@ -173,11 +202,11 @@ export async function refreshGroupDetail(groupId: string): Promise<GroupInfoDTO 
     const members = membersRes.members ?? [];
     useSocialStore.getState().setGroupMembers(groupId, members);
     await ensureUserProfilesLoaded(members.map((m) => m.user_id));
-    return group;
+    return owner === imClient ? group : null;
   } catch {
     return null;
   } finally {
-    useSocialStore.getState().setLoadingGroupMembers(groupId, false);
+    if (owner === imClient) useSocialStore.getState().setLoadingGroupMembers(groupId, false);
   }
 }
 
@@ -420,15 +449,43 @@ function bindClientToStores(selfUserId: string): void {
 }
 
 /**
- * 启动已登录用户的 IM 运行时：初始化隔离 IndexedDB、绑定事件、连接选定 Gateway 节点。
+ * 拉取当前在线的 Gateway 节点列表（失败或为空时回退本地默认节点）。
  */
-export async function bootstrapSession(): Promise<void> {
+export async function fetchAvailableGateways(signal?: AbortSignal): Promise<GatewayEndpoint[]> {
+  const request = new AbortController();
+  const abort = () => request.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timeout = setTimeout(abort, 3000);
+  try {
+    const res = await httpClient.listGateways(request.signal);
+    if (res.gateways && res.gateways.length > 0) {
+      return normalizeGatewayEndpoints(res.gateways);
+    }
+  } catch {
+    // 后端未启动或网络波动时静默回退默认列表
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+  }
+  return [...DEFAULT_GATEWAY_ENDPOINTS];
+}
+
+/**
+ * 启动已登录用户的 IM 运行时：初始化隔离 IndexedDB、解析在线网关、绑定事件并建立连接。
+ * 默认使用自动选择（优先消费登录响应的负载均衡顺序，页面刷新时从 /api/v1/gateways 拉取并按 deviceId 散列分配）。
+ */
+export async function bootstrapSession(
+  initialWsEndpoints?: readonly GatewayEndpointDTO[],
+): Promise<void> {
   const { profile, accessToken, deviceId, selectedGatewayId } = useAuthStore.getState();
   if (!profile || !accessToken) {
     return;
   }
 
   const sessionKey = `${profile.user_id}:${deviceId}`;
+  if (bootstrapPromise && activeSessionKey === sessionKey) {
+    return bootstrapPromise;
+  }
   if (
     activeSessionKey === sessionKey &&
     imClient.getStatus() !== 'idle' &&
@@ -436,42 +493,71 @@ export async function bootstrapSession(): Promise<void> {
   ) {
     return;
   }
+
+  activeBootstrap?.abort();
+  const bootstrap = new AbortController();
+  activeBootstrap = bootstrap;
+  const { signal } = bootstrap;
   activeSessionKey = sessionKey;
   lastMarkedReadSeq.clear();
 
-  bindClientToStores(profile.user_id);
+  const run = async (): Promise<void> => {
+    bindClientToStores(profile.user_id);
 
-  const storedConversations = await imClient.initSession({
-    userId: profile.user_id,
-    deviceId,
-    accessToken,
+    let resolvedEndpoints: GatewayEndpoint[];
+    if (initialWsEndpoints && initialWsEndpoints.length > 0) {
+      resolvedEndpoints = normalizeGatewayEndpoints(initialWsEndpoints);
+    } else {
+      const discovered = await fetchAvailableGateways(signal);
+      if (signal.aborted) return;
+      resolvedEndpoints = rotateGatewayEndpointsBySeed(discovered, deviceId);
+    }
+
+    const storedConversations = await imClient.initSession({
+      userId: profile.user_id,
+      deviceId,
+      accessToken,
+    }, signal);
+
+    if (signal.aborted) {
+      return;
+    }
+
+    useConversationStore.getState().hydrateFromDb(storedConversations);
+    const targetGateway = imClient.setGatewayEndpoints(resolvedEndpoints, selectedGatewayId);
+    imClient.connect(targetGateway.id);
+
+    // 异步刷新自身最新 Profile 与社交/群组基础数据
+    void httpClient
+      .getMe()
+      .then((res) => {
+        if (!signal.aborted && res.profile) {
+          useAuthStore.getState().updateProfile(res.profile);
+        }
+      })
+      .catch(() => {
+        // 忽略首次拉取资料失败，401 已由 httpClient 处理
+      });
+
+    void refreshSocialData();
+  };
+
+  bootstrapPromise = run().finally(() => {
+    if (activeBootstrap === bootstrap) bootstrapPromise = null;
   });
 
-  useConversationStore.getState().hydrateFromDb(storedConversations);
-  imClient.connect(selectedGatewayId);
-
-  // 异步刷新自身最新 Profile 与社交/群组基础数据
-  void httpClient
-    .getMe()
-    .then((res) => {
-      if (res.profile) {
-        useAuthStore.getState().updateProfile(res.profile);
-      }
-    })
-    .catch(() => {
-      // 忽略首次拉取资料失败，401 已由 httpClient 处理
-    });
-
-  void refreshSocialData();
+  return bootstrapPromise;
 }
 
 export async function loginWithPassword(
   username: string,
   password: string,
-  gatewayId: string,
+  gatewayId?: string | null,
 ): Promise<LoginResponse> {
   const { deviceId, setSelectedGatewayId, setSession } = useAuthStore.getState();
-  setSelectedGatewayId(gatewayId);
+  if (gatewayId !== undefined) {
+    setSelectedGatewayId(gatewayId);
+  }
 
   const resp = await httpClient.login({
     username: trimAuthField(username),
@@ -487,13 +573,13 @@ export async function loginWithPassword(
     accessExpiresAt: resp.access_expires_at,
   });
 
-  await bootstrapSession();
+  await bootstrapSession(resp.ws_endpoints);
   return resp;
 }
 
 export async function registerAndLogin(
   req: RegisterRequest,
-  gatewayId: string,
+  gatewayId?: string | null,
 ): Promise<LoginResponse> {
   await httpClient.register({
     username: trimAuthField(req.username),
@@ -505,6 +591,9 @@ export async function registerAndLogin(
 
 export async function teardownSession(expired = false): Promise<void> {
   activeSessionKey = null;
+  bootstrapPromise = null;
+  activeBootstrap?.abort();
+  activeBootstrap = null;
   lastMarkedReadSeq.clear();
   fetchingUserProfiles.clear();
   mediaUrlCache.clear();
@@ -515,8 +604,9 @@ export async function teardownSession(expired = false): Promise<void> {
   }
   boundUnsubs = [];
 
-  imClient.disconnect();
-  imClient.setAccessToken(null);
+  httpClient.setAuthHooks(null);
+  imClient.destroy();
+  ({ httpClient, imClient } = createSessionClients());
 
   useConversationStore.getState().reset();
   useMessageStore.getState().reset();
@@ -530,6 +620,7 @@ export async function teardownSession(expired = false): Promise<void> {
 }
 
 export async function logoutCurrentSession(): Promise<void> {
+  const owner = imClient;
   try {
     if (useAuthStore.getState().accessToken) {
       await httpClient.logout();
@@ -537,11 +628,12 @@ export async function logoutCurrentSession(): Promise<void> {
   } catch {
     // 即使网络异常或 token 失效也保证本地彻底退出
   } finally {
-    await teardownSession(false);
+    if (owner === imClient) await teardownSession(false);
   }
 }
 
 export async function selectConversation(conversationId: string): Promise<void> {
+  const owner = imClient;
   const convStore = useConversationStore.getState();
   convStore.setActiveConversation(conversationId);
 
@@ -560,6 +652,7 @@ export async function selectConversation(conversationId: string): Promise<void> 
       conv?.serverMaxSeq ?? 0,
       conv?.minVisibleSeq ?? 0,
     );
+    if (owner !== imClient) return;
     msgStore.upsertMessages(conversationId, messages);
 
     if (groupId && messages.length > 0) {
@@ -583,7 +676,7 @@ export async function selectConversation(conversationId: string): Promise<void> 
       void markConversationRead(conversationId, readTarget);
     }
   } finally {
-    msgStore.setLoading(conversationId, false);
+    if (owner === imClient) msgStore.setLoading(conversationId, false);
   }
 }
 

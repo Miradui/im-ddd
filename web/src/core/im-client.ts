@@ -6,6 +6,7 @@ import {
   parseGroupConversationId,
   parseSingleConversationPeerId,
   type ConversationDTO,
+  type GatewayEndpointDTO,
   type MessageDTO,
   type UpdateConversationSettingsRequest,
   type UserProfileDTO,
@@ -220,6 +221,10 @@ export interface KickedEvent {
 export interface IMClientEventMap {
   statusChange: StatusChangeEvent;
   gatewaySwitched: GatewaySwitchedEvent;
+  gatewaysUpdated: {
+    readonly gateways: readonly GatewayEndpoint[];
+    readonly currentGatewayId: string;
+  };
   rttUpdate: RttUpdateEvent;
   binaryFrame: { readonly data: ArrayBuffer; readonly receivedAtMs: number };
   gapDetected: GapDetectedEvent;
@@ -278,6 +283,80 @@ export const DEFAULT_GATEWAY_ENDPOINTS: readonly GatewayEndpoint[] = [
   { id: 'gw-1', url: '/ws-gw1', label: 'Gateway 1 (:8881)' },
   { id: 'gw-2', url: '/ws-gw2', label: 'Gateway 2 (:8882)' },
 ];
+
+const LOCAL_PROXY_WS_MAP: Record<string, string> = {
+  'gw-1': '/ws-gw1',
+  'gw-2': '/ws-gw2',
+};
+
+function isLoopbackWsUrl(rawUrl: string): boolean {
+  return /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(rawUrl.trim());
+}
+
+/**
+ * 将服务端返回的 ws_endpoints 规范化为前端可用端点，保留服务端负载均衡顺序。
+ * 对 gw-1 / gw-2 的本地回环地址自动映射到同源代理路径（/ws-gw1、/ws-gw2），兼容 Vite 与 Nginx 反向代理。
+ */
+export function normalizeGatewayEndpoints(
+  dtos?: readonly GatewayEndpointDTO[] | null,
+): GatewayEndpoint[] {
+  if (!dtos || dtos.length === 0) {
+    return [...DEFAULT_GATEWAY_ENDPOINTS];
+  }
+
+  const seen = new Set<string>();
+  const normalized: GatewayEndpoint[] = [];
+  for (const dto of dtos) {
+    const id = dto.id?.trim();
+    const rawUrl = dto.url?.trim();
+    if (!id || !rawUrl || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+
+    const proxyPath = LOCAL_PROXY_WS_MAP[id];
+    const resolvedUrl =
+      proxyPath && (rawUrl === proxyPath || isLoopbackWsUrl(rawUrl)) ? proxyPath : rawUrl;
+    const defaultMeta = DEFAULT_GATEWAY_ENDPOINTS.find((ep) => ep.id === id);
+
+    normalized.push({
+      id,
+      url: resolvedUrl,
+      label: defaultMeta?.label ?? `${id} (${resolvedUrl})`,
+    });
+  }
+
+  return normalized.length > 0 ? normalized : [...DEFAULT_GATEWAY_ENDPOINTS];
+}
+
+/**
+ * 当仅获取到稳定排序的在线节点列表（如刷新页面恢复会话或兜底默认列表）时，
+ * 基于 seed（例如 deviceId）进行确定性散列旋转，让多标签页/多客户端均匀分散接入不同节点。
+ */
+export function rotateGatewayEndpointsBySeed(
+  endpoints: readonly GatewayEndpoint[],
+  seed: string,
+): GatewayEndpoint[] {
+  if (endpoints.length <= 1) {
+    return [...endpoints];
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  // Murmur3 fmix32 finalizer，保证低位在 2 节点等小模数下分布均匀
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x85ebca6b);
+  hash ^= hash >>> 13;
+  hash = Math.imul(hash, 0xc2b2ae35);
+  hash ^= hash >>> 16;
+  const offset = (hash >>> 0) % endpoints.length;
+  if (offset === 0) {
+    return [...endpoints];
+  }
+  return [...endpoints.slice(offset), ...endpoints.slice(0, offset)];
+}
 
 const DEFAULT_ACK_TIMEOUT_MS = 5_000;
 const DEFAULT_SYNC_NOTIFY_DEBOUNCE_MS = 250;
@@ -674,26 +753,31 @@ export class IMClient {
   /**
    * 初始化按 (userId, deviceId) 隔离的本地 IndexedDB 并水合会话 Seq 水位线。
    */
-  async initSession(identity: SessionIdentity): Promise<StoredConversation[]> {
-    if (this.db) {
-      this.db.close();
-      this.db = null;
+  async initSession(identity: SessionIdentity, signal?: AbortSignal): Promise<StoredConversation[]> {
+    if (signal?.aborted) return [];
+    // Keep an in-progress database private until the session is still current after both awaits.
+    const db = createIMDatabase(identity.userId, identity.deviceId);
+    let conversations: StoredConversation[];
+    try {
+      await db.open();
+      conversations = signal?.aborted ? [] : await db.getAllConversations();
+    } catch (error) {
+      db.close();
+      if (signal?.aborted) return [];
+      throw error;
+    }
+    if (signal?.aborted) {
+      db.close();
+      return [];
     }
 
-    this.session = identity;
-    if (identity.accessToken !== undefined) {
-      this.accessToken = identity.accessToken;
-    }
+    this.db?.close();
+    this.db = db;
+    this.setSessionIdentity(identity);
     this.gapTracker.clear();
     this.lastSyncVersion = 0;
     this.clearPendingSends('会话已重置');
     this.clearPendingSyncNotifies();
-
-    const db = createIMDatabase(identity.userId, identity.deviceId);
-    await db.open();
-    this.db = db;
-
-    const conversations = await db.getAllConversations();
     for (const conv of conversations) {
       this.gapTracker.hydrateLocalSeq(conv.conversationId, conv.localSeq);
     }
@@ -760,6 +844,24 @@ export class IMClient {
 
   isDropNextPushEnabled(): boolean {
     return this.dropNextPush;
+  }
+
+  setGatewayEndpoints(
+    endpoints: readonly GatewayEndpoint[],
+    preferredGatewayId?: string | null,
+  ): GatewayEndpoint {
+    const selected = this.transport.setEndpoints(endpoints, preferredGatewayId);
+    const available = this.transport.getAvailableGateways();
+    this.emit('gatewaysUpdated', {
+      gateways: available,
+      currentGatewayId: selected.id,
+    });
+    this.log(
+      'info',
+      'transport',
+      `已更新可用 Gateway 列表 [${available.map((g) => g.id).join(', ')}]，首选节点: ${selected.id}`,
+    );
+    return selected;
   }
 
   connect(gatewayId?: string): void {
@@ -1384,6 +1486,8 @@ export class IMClient {
   }
 
   destroy(): void {
+    this.session = null;
+    this.accessToken = null;
     this.clearPendingSends('客户端已销毁');
     this.clearPendingSyncNotifies();
     for (const unsub of this.unsubscribers) {
@@ -1403,6 +1507,7 @@ export class IMClient {
       return;
     }
 
+    const session = this.session;
     const sinceVer = reason === 'manual' ? 0 : this.lastSyncVersion;
     this.log('info', 'sync', `启动 Two-Phase Sync (${reason}) since_ver=${sinceVer}`);
 
@@ -1415,6 +1520,7 @@ export class IMClient {
       while (pages < 10) {
         pages += 1;
         const resp = await this.httpClient.syncConversations(currentVer, 50);
+        if (this.session !== session) return;
         const list = resp.conversations ?? [];
         allConversations.push(...list);
         latestVersion = Math.max(latestVersion, Number(resp.latest_version ?? 0));
@@ -1445,6 +1551,7 @@ export class IMClient {
       if (missingPeerIds.length > 0) {
         try {
           const batchResp = await this.httpClient.batchGetUsers(missingPeerIds);
+          if (this.session !== session) return;
           fetchedProfiles = batchResp.profiles ?? [];
           for (const p of fetchedProfiles) {
             this.knownProfiles.set(p.user_id, p);
@@ -1458,6 +1565,7 @@ export class IMClient {
         }
       }
 
+      if (this.session !== session) return;
       // 落盘会话元数据
       if (this.db && allConversations.length > 0) {
         const storedList: StoredConversation[] = allConversations.map((conv) => {
@@ -1493,6 +1601,7 @@ export class IMClient {
           };
         });
         await this.db.upsertConversations(storedList);
+        if (this.session !== session) return;
       }
 
       this.emit('conversationsSynced', {
@@ -1515,6 +1624,7 @@ export class IMClient {
         const fromSeq = Math.max(localSeq + 1, minVisibleSeq + 1);
         if (maxSeq >= fromSeq) {
           await this.pullMessageRange(conv.conversation_id, fromSeq, maxSeq, reason);
+          if (this.session !== session) return;
         }
       }
     } catch (err) {

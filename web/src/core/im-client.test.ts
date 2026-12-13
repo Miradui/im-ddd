@@ -5,6 +5,8 @@ import {
   chatMessageToStoredMessage,
   dtoToChatMessage,
   IMClient,
+  normalizeGatewayEndpoints,
+  rotateGatewayEndpointsBySeed,
   storedMessageToChatMessage,
 } from '@/core/im-client';
 import {
@@ -1254,5 +1256,53 @@ describe('mergeAndSortMessages', () => {
 
     expect(merged.map((m) => m.seq)).toEqual([2, 3, 0]);
     expect(merged.map((m) => m.text)).toEqual(['second (recovered)', 'third', 'sending...']);
+  });
+});
+
+describe('gateway auto-selection & endpoint normalization', () => {
+  it('normalizes backend ws_endpoints, preserves LB order, and auto-connects to primary gateway', () => {
+    const normalized = normalizeGatewayEndpoints([
+      { id: 'gw-2', url: 'ws://127.0.0.1:8882/ws' },
+      { id: 'gw-1', url: 'ws://127.0.0.1:8881/ws' },
+      { id: 'gw-3', url: 'wss://gw3.example.com/ws' },
+    ]);
+    expect(normalized.map((g) => ({ id: g.id, url: g.url }))).toEqual([
+      { id: 'gw-2', url: '/ws-gw2' },
+      { id: 'gw-1', url: '/ws-gw1' },
+      { id: 'gw-3', url: 'wss://gw3.example.com/ws' },
+    ]);
+
+    const sockets: MockWebSocket[] = [];
+    const client = new IMClient({
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws as unknown as WebSocket;
+      },
+      heartbeatIntervalMs: 0,
+    });
+
+    const updates: Array<{ gateways: string[]; current: string }> = [];
+    client.on('gatewaysUpdated', (ev) => {
+      updates.push({
+        gateways: ev.gateways.map((g) => g.id),
+        current: ev.currentGatewayId,
+      });
+    });
+
+    const primary = client.setGatewayEndpoints(normalized);
+    expect(primary.id).toBe('gw-2');
+    expect(updates).toEqual([{ gateways: ['gw-2', 'gw-1', 'gw-3'], current: 'gw-2' }]);
+
+    client.connect();
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].url).toBe('/ws-gw2');
+
+    // Deterministic seed rotation distributes across endpoints
+    const seeds = ['web-aaaa', 'web-bbbb', 'web-cccc', 'web-dddd', 'web-eeee', 'web-ffff'];
+    const picked = new Set(
+      seeds.map((seed) => rotateGatewayEndpointsBySeed(normalized.slice(0, 2), seed)[0].id),
+    );
+    expect(picked.size).toBe(2);
   });
 });

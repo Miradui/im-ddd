@@ -30,6 +30,7 @@ export function DevToolsDrawer({ open, onClose }: DevToolsDrawerProps) {
 
   const gatewayId = useConnectionStore((s) => s.gatewayId);
   const serverGatewayId = useConnectionStore((s) => s.serverGatewayId);
+  const availableGateways = useConnectionStore((s) => s.availableGateways);
   const status = useConnectionStore((s) => s.status);
   const connId = useConnectionStore((s) => s.connId);
   const rttMs = useConnectionStore((s) => s.rttMs);
@@ -53,6 +54,10 @@ export function DevToolsDrawer({ open, onClose }: DevToolsDrawerProps) {
 
   const client = getIMClient();
   const displayGateway = serverGatewayId ?? gatewayId;
+  const nextGateway =
+    availableGateways.find((g) => g.id !== displayGateway) ??
+    availableGateways.find((g) => g.id !== gatewayId) ??
+    null;
   const isGw1 = displayGateway.includes('1');
   const statusMeta = CONNECTION_STATUS_META[status];
   const missingRanges = activeConv
@@ -193,14 +198,15 @@ export function DevToolsDrawer({ open, onClose }: DevToolsDrawerProps) {
             <button
               type="button"
               onClick={handleSwitchOtherGateway}
-              className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-indigo-400 hover:bg-indigo-50/50 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/40"
+              disabled={!nextGateway}
+              className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:border-indigo-400 hover:bg-indigo-50/50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-200 dark:hover:border-indigo-500/60 dark:hover:bg-indigo-950/40"
             >
               <span className="flex items-center gap-2">
                 <ArrowLeftRight className="h-3.5 w-3.5 text-indigo-500" />
                 切换至另一个 Gateway 节点
               </span>
               <span className="font-mono text-[10px] text-slate-400">
-                {gatewayId === 'gw-1' ? '-> gw-2' : '-> gw-1'}
+                {nextGateway ? `-> ${nextGateway.id}` : '单节点'}
               </span>
             </button>
 

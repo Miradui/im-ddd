@@ -39,6 +39,10 @@ export interface GatewayEndpointDTO {
   grpc_addr?: string;
 }
 
+export interface GatewaysResponse {
+  gateways: GatewayEndpointDTO[];
+}
+
 export interface LoginResponse {
   profile: UserProfileDTO;
   access_token: string;
@@ -421,6 +425,14 @@ export class IMHttpClient {
 
   getFetchImpl(): typeof fetch {
     return this.fetchImpl;
+  }
+
+  async listGateways(signal?: AbortSignal): Promise<GatewaysResponse> {
+    return this.request<GatewaysResponse>('/api/v1/gateways', {
+      signal,
+      method: 'GET',
+      requireAuth: false,
+    });
   }
 
   async register(req: RegisterRequest): Promise<RegisterResponse> {
@@ -820,6 +832,7 @@ export class IMHttpClient {
       body?: unknown;
       requireAuth: boolean;
       retried?: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<T> {
     const headers: Record<string, string> = {
@@ -840,6 +853,7 @@ export class IMHttpClient {
     const url = `${this.baseUrl}${path}`;
     const response = await this.fetchImpl(url, {
       method: options.method,
+      signal: options.signal,
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });

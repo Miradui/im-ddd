@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 import type { RefreshResponse, UserProfileDTO } from '@/core/api/http-client';
-import { DEFAULT_GATEWAY_ENDPOINTS } from '@/core/im-client';
 
 const STORAGE_AUTH_KEY = 'im_ddd_tab_auth_v1';
 const STORAGE_DEVICE_KEY = 'im_ddd_tab_device_id_v1';
@@ -45,13 +44,13 @@ function loadOrCreateDeviceId(): string {
   return created;
 }
 
-function loadSelectedGatewayId(): string {
+function loadSelectedGatewayId(): string | null {
   const storage = getSessionStorage();
-  const saved = storage?.getItem(STORAGE_GATEWAY_KEY);
-  if (saved && DEFAULT_GATEWAY_ENDPOINTS.some((g) => g.id === saved)) {
+  const saved = storage?.getItem(STORAGE_GATEWAY_KEY)?.trim();
+  if (saved && saved !== 'auto') {
     return saved;
   }
-  return DEFAULT_GATEWAY_ENDPOINTS[0].id;
+  return null;
 }
 
 function loadPersistedSession(): PersistedAuthSession | null {
@@ -104,7 +103,8 @@ export interface AuthState {
   refreshToken: string | null;
   accessExpiresAt: number;
   deviceId: string;
-  selectedGatewayId: string;
+  /** 手动覆盖的 Gateway ID；null 表示由服务端/客户端自动分配 */
+  selectedGatewayId: string | null;
   isAuthenticated: boolean;
   authError: string | null;
 
@@ -116,7 +116,7 @@ export interface AuthState {
   }) => void;
   updateProfile: (profile: UserProfileDTO) => void;
   updateTokens: (tokens: RefreshResponse) => void;
-  setSelectedGatewayId: (gatewayId: string) => void;
+  setSelectedGatewayId: (gatewayId: string | null) => void;
   setAuthError: (error: string | null) => void;
   clearSession: () => void;
 }
@@ -177,8 +177,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   setSelectedGatewayId: (gatewayId) => {
     const storage = getSessionStorage();
-    storage?.setItem(STORAGE_GATEWAY_KEY, gatewayId);
-    set({ selectedGatewayId: gatewayId });
+    const normalized = gatewayId?.trim() || null;
+    if (!normalized || normalized === 'auto') {
+      storage?.removeItem(STORAGE_GATEWAY_KEY);
+      set({ selectedGatewayId: null });
+      return;
+    }
+    storage?.setItem(STORAGE_GATEWAY_KEY, normalized);
+    set({ selectedGatewayId: normalized });
   },
 
   setAuthError: (authError) => set({ authError }),

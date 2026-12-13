@@ -135,7 +135,7 @@ function resolveWebSocketUrl(rawUrl: string): string {
 }
 
 export class WsTransportClient {
-  private readonly endpoints: GatewayEndpoint[];
+  private endpoints: GatewayEndpoint[];
   private readonly policy: ReconnectPolicy;
   private readonly heartbeatIntervalMs: number;
   private readonly webSocketFactory: (url: string) => WebSocket;
@@ -192,6 +192,41 @@ export class WsTransportClient {
 
   getAvailableGateways(): readonly GatewayEndpoint[] {
     return this.endpoints;
+  }
+
+  /**
+   * 运行时更新可用 Gateway 节点列表（例如从 api-gateway 动态发现），并定位首选节点。
+   */
+  setEndpoints(
+    endpoints: readonly GatewayEndpoint[],
+    preferredGatewayId?: string | null,
+  ): GatewayEndpoint {
+    if (endpoints.length === 0) {
+      throw new Error('WsTransportClient requires at least one GatewayEndpoint');
+    }
+    const prevCurrentId = this.getCurrentGateway()?.id;
+    const isActiveConnection =
+      this.status === 'connecting' ||
+      this.status === 'authenticating' ||
+      this.status === 'connected';
+
+    this.endpoints = [...endpoints];
+
+    let nextIdx = 0;
+    if (preferredGatewayId) {
+      const preferredIdx = this.endpoints.findIndex((ep) => ep.id === preferredGatewayId);
+      if (preferredIdx >= 0) {
+        nextIdx = preferredIdx;
+      }
+    } else if (isActiveConnection && prevCurrentId) {
+      const existingIdx = this.endpoints.findIndex((ep) => ep.id === prevCurrentId);
+      if (existingIdx >= 0) {
+        nextIdx = existingIdx;
+      }
+    }
+
+    this.currentEndpointIndex = nextIdx;
+    return this.endpoints[this.currentEndpointIndex];
   }
 
   getReconnectAttempt(): number {

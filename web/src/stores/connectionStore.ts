@@ -115,6 +115,12 @@ export const useConnectionStore = create<ConnectionState>((set) => ({
           connId: null,
         });
       }),
+      client.on('gatewaysUpdated', (event) => {
+        set({
+          availableGateways: event.gateways,
+          gatewayId: event.currentGatewayId,
+        });
+      }),
       client.on('authenticated', (event) => {
         set({
           serverGatewayId: event.gatewayId,
