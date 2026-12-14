@@ -280,6 +280,35 @@ describe('IMClient persistent outbox', () => {
     expect(ws.sends).toHaveLength(0);
   });
 
+  it('upgrades v2 recalled rows to terminal markers and erases their payloads', async () => {
+    const old = new Dexie(buildDatabaseName(identity.userId, identity.deviceId));
+    old.version(2).stores({
+      messages: 'localKey, &[conversationId+senderId+clientMsgId], [conversationId+seq], conversationId, msgId, status, createdAtMs',
+      conversations: 'conversationId, updatedAtMs, lastMessageAtMs, [isPinned+lastMessageAtMs]',
+      pendingOutbox: 'clientMsgId, conversationId, nextRetryAtMs, createdAtMs',
+    });
+    await old.table('messages').put({
+      localKey: 'legacy-recalled', clientMsgId: 'legacy-recalled', msgId: '900001',
+      conversationId: 'c2c:1001_1002', convType: 'single', seq: 1, senderId: '1002',
+      msgType: 'file', payloadJson: '{"text":"secret body","file":{"mediaId":"private-id"}}',
+      status: 'recalled', recalledBy: '1001', recalledAtMs: 1234, createdAtMs: Date.now(),
+    });
+    await old.table('conversations').put({
+      conversationId: 'c2c:1001_1002', convType: 'single', targetId: '1002', title: 'peer',
+      fanoutMode: 'write', localSeq: 1, serverMaxSeq: 1, readSeq: 0, unreadCount: 1,
+      isPinned: false, isMuted: false, lastMessagePreview: 'secret body', previewSeq: 1,
+      lastMessageAtMs: Date.now(), updatedAtMs: Date.now(),
+    });
+    old.close();
+
+    const { db } = await connectedSession();
+    expect(await db.messages.get('legacy-recalled')).toMatchObject({ status: 'recalled', payloadJson: '{}' });
+    expect(await db.getAllRecalls()).toMatchObject([
+      { conversationId: 'c2c:1001_1002', seq: 1, msgId: '900001', operatorId: '1001', recalledAtMs: 1234 },
+    ]);
+    expect(await db.conversations.get('c2c:1001_1002')).toMatchObject({ lastMessagePreview: '[消息已撤回]' });
+  });
+
   it('persists a first send and commits a single message on ACK', async () => {
     const { client, db, ws } = await connectedSession();
     const { clientMsgId, conversationId } = await client.sendTextMessage('1002', 'hello');

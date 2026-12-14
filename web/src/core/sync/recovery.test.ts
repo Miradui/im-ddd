@@ -4,11 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { IMHttpClient, type ConversationDTO, type MessageDTO } from '@/core/api/http-client';
 import { IMClient } from '@/core/im-client';
 import { buildFrame, ProtobufFrameCodec } from '@/core/transport/frame-codec';
-import { Command, ReadReceiptNotifySchema, SendMsgAckSchema, type Frame } from '@/gen/proto/gateway/v1/frame_pb';
+import { Command, PushMsgSchema, ReadReceiptNotifySchema, RecallNotifySchema, SendMsgAckSchema, type Frame } from '@/gen/proto/gateway/v1/frame_pb';
 import { useConversationStore } from '@/stores/conversationStore';
 import { useMessageStore } from '@/stores/messageStore';
 import { useAuthStore } from '@/stores/authStore';
-import { bootstrapSession, clearConversationHistory, getHttpClient, getIMClient, teardownSession } from '@/core/runtime';
+import { bootstrapSession, clearConversationHistory, getHttpClient, getIMClient, searchHistoryMessages, teardownSession } from '@/core/runtime';
 
 const id = 'grp:5001';
 const identity = { userId: '10', deviceId: 'web-sync-test' };
@@ -249,6 +249,205 @@ describe('runtime recovery', () => {
       clientMsgId, conversationId: id, msgId: 1000n + seq, seq, serverTsMs: seq,
     })));
   }
+
+  async function recall(seq = 1n) {
+    const notified = vi.fn();
+    const off = sdk.on('messageRecalled', notified);
+    receive(buildFrame(Command.RECALL_NOTIFY, 'recall', RecallNotifySchema, create(RecallNotifySchema, {
+      conversationId: id, msgId: 1000n + seq, seq, operatorId: 20n, recalledAtMs: 1234n,
+    })));
+    await expect.poll(() => notified.mock.calls.length).toBe(1);
+    off();
+  }
+
+  it.each(['early', 'after', 'refresh'] as const)('keeps recall through stale history, search and snapshots (%s)', async (order) => {
+    const batch = page(1, 1);
+    const api = getHttpClient();
+    vi.spyOn(api, 'syncMessages').mockResolvedValue(batch);
+    vi.spyOn(api, 'syncConversations').mockResolvedValue({
+      latest_version: 42, conversations: [{ ...conversation(1), last_msg_id: '1001' }], has_more: false,
+    });
+    vi.spyOn(api, 'searchMessages').mockResolvedValue({
+      hits: [{ message: batch.messages[0], highlight: '<mark>message-1</mark>' }], next_cursor: '',
+    });
+    if (order === 'after') await sdk.pullMessageRange(id, 1, 1, 'manual');
+    await recall();
+    if (order !== 'after') expect(sdk.getGapTracker().getLocalSeq(id)).toBe(0);
+    if (order === 'refresh') await sdk.initSession({ ...sdk.getSession()! });
+    await sdk.syncAll('manual');
+    const replay = await sdk.pullMessageRange(id, 1, 1, 'manual');
+    const expected = { status: 'recalled', seq: 1, recalledBy: '20', recalledAtMs: 1234, text: '' };
+    expect(replay).toMatchObject([expected]);
+    expect(messages()).toMatchObject([expected]);
+    expect(view()).toMatchObject({ lastMessagePreview: '[消息已撤回]', localSeq: 1, unreadCount: 1 });
+    expect((await searchHistoryMessages({ q: 'message' })).hits).toEqual([]);
+    const db = sdk.getDatabase()!;
+    expect((await db.conversations.get(id))?.lastMessagePreview).toBe('[消息已撤回]');
+    expect(await db.messages.toArray()).toMatchObject([{ status: 'recalled', payloadJson: '{}' }]);
+    await sdk.initSession({ ...sdk.getSession()! });
+    expect(await sdk.loadConversationMessages(id)).toMatchObject([expected]);
+  });
+
+  it.each([false, true])('settles a late ACK as recalled (failed marker write: %s)', async (failWrite) => {
+    const pending = await sdk.sendTextMessage('5001', 'pending body', { convType: 'group' });
+    const db = sdk.getDatabase()!;
+    if (failWrite) vi.spyOn(db, 'markMessageRecalled').mockRejectedValue(new Error('write aborted'));
+    await recall();
+    acknowledge(pending.clientMsgId);
+    await expect.poll(() => messages()[0]?.seq).toBe(1);
+    expect(messages()).toMatchObject([{ status: 'recalled', text: '', recalledBy: '20' }]);
+    expect(await db.pendingOutbox.count()).toBe(0);
+    expect(await db.messages.toArray()).toMatchObject([{ status: 'recalled', payloadJson: '{}' }]);
+    expect(view()).toMatchObject({ localSeq: 1, lastMessagePreview: '[消息已撤回]' });
+    await sdk.initSession({ ...sdk.getSession()! });
+    expect(sdk.isRecalled(id, 1)).toBe(true);
+    expect(await sdk.loadConversationMessages(id)).toMatchObject([{ status: 'recalled', text: '' }]);
+  });
+
+  it('retries a transient marker write without a second notification', async () => {
+    const db = sdk.getDatabase()!;
+    const persist = vi.spyOn(db, 'markMessageRecalled').mockRejectedValueOnce(new Error('write aborted'));
+    await recall();
+    await expect.poll(() => db.getAllRecalls()).toMatchObject([{ seq: 1, msgId: '1001' }]);
+    expect(persist).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])('checks the latest cached push against a recall preview (recalled: %s)', async (recalled) => {
+    const text = recalled ? 'message-1' : '[消息已撤回]';
+    receive(buildFrame(Command.PUSH_MSG, 'late', PushMsgSchema, create(PushMsgSchema, {
+      message: { conversationId: id, convType: 2, seq: 1n, msgId: 1001n, clientMsgId: 'test-1',
+        senderId: 20n, msgType: 1, status: 1, payload: { body: { case: 'text', value: { content: text } } } },
+    })));
+    await expect.poll(() => view()?.localSeq).toBe(1);
+    const list = vi.spyOn(getHttpClient(), 'syncConversations').mockResolvedValue({
+      latest_version: 42, has_more: false,
+      conversations: [{ ...conversation(1), last_msg_id: '1001', last_msg_preview: '[消息已撤回]' }],
+    });
+    const batch = page(1, 1);
+    Object.assign(batch.messages[0], { text, status: recalled ? 2 : 1 });
+    const pull = vi.spyOn(getHttpClient(), 'syncMessages').mockRejectedValueOnce(new Error('offline')).mockResolvedValue(batch);
+    await sdk.syncAll();
+    await sdk.syncAll();
+    expect(list.mock.calls.map(([since]) => since)).toEqual([0, 0]);
+    expect(pull).toHaveBeenLastCalledWith(id, 1, 1, 50);
+    expect(sdk.isRecalled(id, 1)).toBe(recalled);
+    expect(messages()).toMatchObject([{ status: recalled ? 'recalled' : 'sent', text: recalled ? '' : text }]);
+    if (recalled) expect(await sdk.getDatabase()!.messages.toArray()).toMatchObject([{ payloadJson: '{}' }]);
+  });
+
+  it.each([true, false])('does not verify a recall with a pre-snapshot pull (cached: %s)', async (cached) => {
+    const api = getHttpClient();
+    const pull = vi.spyOn(api, 'syncMessages').mockResolvedValue(page(1, 1));
+    if (cached) await sdk.pullMessageRange(id, 1, 1, 'open');
+    const fresh = page(1, 1);
+    fresh.messages[0].status = 2;
+    let release!: () => void;
+    pull.mockClear().mockImplementationOnce(() => new Promise((resolve) => {
+      release = () => resolve(page(1, 1));
+    })).mockResolvedValue(fresh);
+    const stale = sdk.pullMessageRange(id, 1, 1, 'open');
+    vi.spyOn(api, 'syncConversations').mockResolvedValue({
+      latest_version: 42, has_more: false,
+      conversations: [{ ...conversation(1), last_msg_id: '1001', last_msg_preview: '[消息已撤回]' }],
+    });
+    sdk.on('conversationsSynced', release);
+    await Promise.all([stale, sdk.syncAll()]);
+    expect(pull).toHaveBeenCalledTimes(2);
+    expect(messages()).toMatchObject([{ status: 'recalled', text: '' }]);
+    expect(await sdk.getDatabase()!.messages.toArray()).toMatchObject([{ status: 'recalled', payloadJson: '{}' }]);
+  });
+
+  it('keeps the sync cursor when a fresh response still contradicts the recall preview', async () => {
+    const list = vi.spyOn(getHttpClient(), 'syncConversations').mockResolvedValue({
+      latest_version: 42, has_more: false,
+      conversations: [{ ...conversation(1), last_msg_id: '1001', last_msg_preview: '[消息已撤回]' }],
+    });
+    const fresh = page(1, 1);
+    fresh.messages[0].status = 2;
+    vi.spyOn(getHttpClient(), 'syncMessages').mockResolvedValueOnce(page(1, 1)).mockResolvedValue(fresh);
+    await sdk.syncAll();
+    await sdk.syncAll();
+    expect(list.mock.calls.map(([since]) => since)).toEqual([0, 0]);
+    expect(messages()).toMatchObject([{ status: 'recalled', text: '' }]);
+  });
+
+  it('retains a confirmed recall if writing the history page fails', async () => {
+    const db = sdk.getDatabase()!;
+    const fresh = page(1, 2);
+    fresh.messages[0].status = 2;
+    const pull = vi.spyOn(getHttpClient(), 'syncMessages').mockResolvedValue(page(1, 1));
+    await sdk.pullMessageRange(id, 1, 1, 'open');
+    pull.mockResolvedValueOnce(fresh);
+    vi.spyOn(db, 'upsertMessages').mockRejectedValueOnce(new Error('aborted'));
+    expect(await sdk.pullMessageRange(id, 1, 2, 'manual')).toEqual([]);
+    expect(sdk.getGapTracker().getLocalSeq(id)).toBe(1);
+    expect(messages()).toMatchObject([{ status: 'recalled', text: '' }]);
+    expect(await db.getAllRecalls()).toMatchObject([{ seq: 1, msgId: '1001' }]);
+    await sdk.pullMessageRange(id, 1, 1, 'manual');
+    expect(await db.messages.toArray()).toMatchObject([{ status: 'recalled', payloadJson: '{}' }]);
+  });
+
+  it('holds the sync cursor until an unsaved recall can be persisted', async () => {
+    const db = sdk.getDatabase()!;
+    const api = getHttpClient();
+    const list = vi.spyOn(api, 'syncConversations').mockResolvedValue({
+      latest_version: 42, has_more: false,
+      conversations: [{ ...conversation(1), last_msg_id: '1001', last_msg_preview: '[消息已撤回]' }],
+    });
+    const fresh = page(1, 1);
+    fresh.messages[0].status = 2;
+    vi.spyOn(api, 'syncMessages').mockResolvedValueOnce(page(1, 1)).mockResolvedValue(fresh);
+    await sdk.pullMessageRange(id, 1, 1, 'open');
+    vi.spyOn(db, 'upsertMessages').mockRejectedValueOnce(new Error('aborted'));
+    const persist = vi.spyOn(db, 'markMessageRecalled').mockRejectedValue(new Error('write failed'));
+    await sdk.syncAll();
+    await sdk.syncAll();
+    expect(messages()).toMatchObject([{ status: 'recalled', text: '' }]);
+    persist.mockRestore();
+    await sdk.syncAll();
+    await sdk.syncAll();
+    expect(list.mock.calls.map(([since]) => since)).toEqual([0, 0, 0, 42]);
+    expect(await db.messages.toArray()).toMatchObject([{ status: 'recalled', payloadJson: '{}' }]);
+  });
+
+  it('persists only the marker if a recalled push fails to commit', async () => {
+    const db = sdk.getDatabase()!;
+    vi.spyOn(db, 'upsertMessages').mockRejectedValueOnce(new Error('aborted'));
+    const publish = vi.fn();
+    sdk.on('messageUpserted', publish);
+    receive(buildFrame(Command.PUSH_MSG, 'recalled', PushMsgSchema, create(PushMsgSchema, {
+      message: { conversationId: id, convType: 2, seq: 1n, msgId: 1001n, clientMsgId: 'test-1',
+        senderId: 20n, msgType: 1, status: 2, recalledBy: 20n },
+    })));
+    await expect.poll(() => db.getAllRecalls()).toMatchObject([{ seq: 1, msgId: '1001' }]);
+    expect(publish).not.toHaveBeenCalled();
+    expect(await db.messages.count()).toBe(0);
+    expect(sdk.getGapTracker().getLocalSeq(id)).toBe(0);
+    vi.spyOn(getHttpClient(), 'syncMessages').mockResolvedValue(page(1, 1));
+    expect(await sdk.pullMessageRange(id, 1, 1, 'gap')).toMatchObject([{ status: 'recalled', text: '' }]);
+  });
+
+  it('removes stale media from a recalled history row and preserves a newer preview', async () => {
+    const batch = page(1, 2);
+    Object.assign(batch.messages[0], { status: 2, recalled_by: '20', recalled_at_ms: 1234, msg_type: 4,
+      payload: { file: { media_id: 'private-id', file_name: 'private.pdf', size_bytes: 50 } } });
+    vi.spyOn(getHttpClient(), 'syncMessages').mockResolvedValueOnce(batch).mockResolvedValueOnce(page(1, 1));
+    await sdk.pullMessageRange(id, 1, 2, 'manual');
+    await sdk.pullMessageRange(id, 1, 1, 'manual');
+    expect(messages()[0]).toMatchObject({ text: '', status: 'recalled' });
+    expect(messages()[0].file).toBeUndefined();
+    const db = sdk.getDatabase()!;
+    expect((await db.messages.where('msgId').equals('1001').first())?.payloadJson).toBe('{}');
+    const replay = vi.fn();
+    sdk.on('messageRecalled', replay);
+    vi.spyOn(getHttpClient(), 'recallMessage').mockResolvedValue({ ok: true, recalled_at_ms: 1234 });
+    const persist = vi.spyOn(db, 'markMessageRecalled');
+    await sdk.recallMessage(id, '1001', 1);
+    expect(persist).toHaveBeenCalledOnce();
+    expect(replay).not.toHaveBeenCalled();
+    expect(view().lastMessagePreview).toBe('message-2');
+    expect((await db.conversations.get(id))?.lastMessagePreview).toBe('message-2');
+  });
 
   it('reconciles a self-send followed by a peer message in one page across UI and storage', async () => {
     const batch = page(1, 3);

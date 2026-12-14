@@ -23,6 +23,7 @@ import {
 } from '@/core/storage/db';
 import { SeqGapTracker, type SeqRange, type TrackerApplyResult } from '@/core/sync/gap-detector';
 import { SendQueue } from '@/core/sync/send-queue';
+import { RECALLED_PREVIEW, recallOf, redactMessage, sanitizeMessage } from '@/core/sync/recall';
 import {
   buildFrame,
   decodeFramePayload,
@@ -173,6 +174,7 @@ export interface MessageAckEvent {
   readonly seq: number;
   readonly serverTsMs: number;
   readonly hidden?: boolean;
+  readonly recall?: MessageRecalledEvent;
 }
 
 export interface MessageFailedEvent {
@@ -465,7 +467,7 @@ export function protoMessageToChatMessage(item: MessageItem): ChatMessage {
   const recalledBy = item.recalledBy > 0n ? item.recalledBy.toString() : undefined;
   const recalledAtMs = Number(item.recalledAtMs) > 0 ? Number(item.recalledAtMs) : undefined;
 
-  return {
+  return sanitizeMessage({
     localKey: clientMsgId,
     msgId: item.msgId.toString(),
     conversationId,
@@ -483,7 +485,7 @@ export function protoMessageToChatMessage(item: MessageItem): ChatMessage {
     ...(recalledAtMs ? { recalledAtMs } : {}),
     createdAtMs: Number(item.createdAtMs) || Date.now(),
     ...(mentionedUserIds ? { mentionedUserIds } : {}),
-  };
+  });
 }
 
 export function dtoToChatMessage(dto: MessageDTO): ChatMessage {
@@ -532,7 +534,7 @@ export function dtoToChatMessage(dto: MessageDTO): ChatMessage {
   const recalledAtMs =
     dto.recalled_at_ms && Number(dto.recalled_at_ms) > 0 ? Number(dto.recalled_at_ms) : undefined;
 
-  return {
+  return sanitizeMessage({
     localKey: clientMsgId,
     msgId: String(dto.msg_id ?? ''),
     conversationId: dto.conversation_id,
@@ -550,7 +552,7 @@ export function dtoToChatMessage(dto: MessageDTO): ChatMessage {
     ...(recalledAtMs ? { recalledAtMs } : {}),
     createdAtMs: Number(dto.created_at_ms) || Date.now(),
     ...(mentionedUserIds ? { mentionedUserIds } : {}),
-  };
+  });
 }
 
 export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
@@ -607,7 +609,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
   } catch {
     text = stored.payloadJson;
   }
-  return {
+  return sanitizeMessage({
     localKey: stored.localKey,
     msgId: stored.msgId,
     conversationId: stored.conversationId,
@@ -627,7 +629,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
     ...(mentionAll ? { mentionAll } : {}),
     ...(mentionedUserIds ? { mentionedUserIds } : {}),
     ...(errorReason ? { errorReason, errorMessage: errorReason } : {}),
-  };
+  });
 }
 
 export function chatMessageToStoredMessage(msg: ChatMessage): StoredMessage {
@@ -658,7 +660,7 @@ export function chatMessageToStoredMessage(msg: ChatMessage): StoredMessage {
     senderId: msg.senderId,
     clientMsgId: msg.clientMsgId,
     msgType: msg.msgType,
-    payloadJson: JSON.stringify(payloadObj),
+    payloadJson: msg.status === 'recalled' ? '{}' : JSON.stringify(payloadObj),
     status: msg.status,
     ...(msg.recalledBy ? { recalledBy: msg.recalledBy } : {}),
     ...(msg.recalledAtMs ? { recalledAtMs: msg.recalledAtMs } : {}),
@@ -676,6 +678,8 @@ export class IMClient {
   private readonly pendingSyncNotifies = new Map<string, PendingSyncNotifyEntry>();
   private readonly inflightGapPulls = new Map<string, Promise<ChatMessage[]>>();
   private readonly visibilityFloors = new Map<string, number>();
+  private readonly recalls = new Map<string, MessageRecalledEvent>();
+  private readonly unsavedRecalls = new Set<MessageRecalledEvent>();
   private readonly knownProfiles = new Map<string, UserProfileDTO>();
   private readonly ackTimeoutMs: number;
   private readonly syncNotifyDebounceMs: number;
@@ -746,6 +750,8 @@ export class IMClient {
 
   setSessionIdentity(identity: SessionIdentity): void {
     if (this.session && (identity.userId !== this.session.userId || identity.deviceId !== this.session.deviceId)) {
+      this.recalls.clear();
+      this.unsavedRecalls.clear();
       this.disconnect();
       this.sendQueue.close();
       this.sendQueue = this.createSendQueue();
@@ -768,10 +774,12 @@ export class IMClient {
     const db = createIMDatabase(identity.userId, identity.deviceId);
     let conversations: StoredConversation[];
     let outbox: PendingOutboxItem[];
+    let recalls: MessageRecalledEvent[];
     const buffered = new Map<string, number[]>();
     try {
       await db.open();
       conversations = signal?.aborted ? [] : await db.getAllConversations();
+      recalls = signal?.aborted ? [] : await db.getAllRecalls();
       await Promise.all(conversations.filter((conv) => conv.serverMaxSeq > conv.localSeq).map(async (conv) => {
         buffered.set(conv.conversationId, await db.getBufferedSeqs(conv));
       }));
@@ -789,6 +797,9 @@ export class IMClient {
     this.setSessionIdentity(identity);
     this.db?.close();
     this.db = db;
+    this.recalls.clear();
+    for (const marker of recalls) this.recalls.set(`${marker.conversationId}:${marker.seq}`, marker);
+    for (const marker of this.unsavedRecalls) this.recalls.set(`${marker.conversationId}:${marker.seq}`, marker);
     this.sendQueue.close();
     this.sendQueue = this.createSendQueue(db);
     for (const item of outbox) void this.sendQueue.add(item);
@@ -818,6 +829,60 @@ export class IMClient {
 
   getDatabase(): IMDatabase | null {
     return this.db;
+  }
+
+  isRecalled(conversationId: string, seq: number): boolean {
+    return this.recalls.has(`${conversationId}:${seq}`);
+  }
+
+  private applyRecall(message: ChatMessage): ChatMessage {
+    const marker = this.recalls.get(`${message.conversationId}:${message.seq}`);
+    return marker ? redactMessage(message, marker) : message;
+  }
+
+  private rememberRecall(event: MessageRecalledEvent): MessageRecalledEvent {
+    const key = `${event.conversationId}:${event.seq}`;
+    const existing = this.recalls.get(key);
+    if (existing) return existing;
+    this.recalls.set(key, event);
+    this.emit('messageRecalled', event);
+    return event;
+  }
+
+  private async receiveRecall(event: MessageRecalledEvent): Promise<void> {
+    if (!event.conversationId || !event.msgId || event.msgId === '0' ||
+        !Number.isSafeInteger(event.seq) || event.seq < 1) return;
+    // Hide the body synchronously. Retry a transient abort in a fresh transaction.
+    const marker = this.rememberRecall(event);
+    const db = this.db;
+    if (!db) return;
+    this.unsavedRecalls.add(marker);
+    try {
+      await db.markMessageRecalled(marker);
+    } catch {
+      if (db !== this.db) return;
+      await db.markMessageRecalled(marker);
+    }
+    if (db === this.db) this.unsavedRecalls.delete(marker);
+  }
+
+  private safeSnapshot(conv: ConversationDTO): ConversationDTO {
+    return this.isRecalled(conv.conversation_id, conv.max_seq)
+      ? { ...conv, last_msg_preview: RECALLED_PREVIEW } : conv;
+  }
+
+  private async storeIncoming(batch: ChatMessage[]): Promise<void> {
+    const db = this.db;
+    const markers = batch.filter((msg) => msg.status === 'recalled')
+      .map((msg) => this.rememberRecall(recallOf(msg)));
+    if (!db) return;
+    try {
+      await db.upsertMessages(batch.map(chatMessageToStoredMessage));
+    } catch (error) {
+      // Keep confirmed recalls even when the page and its progress roll back.
+      if (db === this.db) await Promise.allSettled(markers.map((marker) => this.receiveRecall(marker)));
+      throw error;
+    }
   }
 
   getSession(): SessionIdentity | null {
@@ -1085,30 +1150,17 @@ export class IMClient {
     if (!this.session) {
       throw new Error('IMClient session is not initialized');
     }
+    const session = this.session;
     const resp = await this.httpClient.recallMessage(msgId);
+    if (session !== this.session) throw new DOMException('会话已切换', 'AbortError');
     const recalledAtMs = Number(resp.recalled_at_ms) || Date.now();
     if (resp.ok) {
-      if (this.db) {
-        await this.db.markMessageRecalled(
-          conversationId,
-          msgId,
-          seq,
-          this.session.userId,
-          recalledAtMs,
-        );
-      }
+      await this.receiveRecall({ conversationId, msgId, seq, operatorId: session.userId, recalledAtMs });
       this.log(
         'info',
         'client',
         `消息撤回成功 conv=${conversationId} msgId=${msgId} seq=${seq}`,
       );
-      this.emit('messageRecalled', {
-        conversationId,
-        msgId,
-        seq,
-        operatorId: this.session.userId,
-        recalledAtMs,
-      });
     }
     return {
       ok: Boolean(resp.ok),
@@ -1331,7 +1383,7 @@ export class IMClient {
     }
 
     const floor = Math.max(minVisibleSeq, this.visibilityFloors.get(conversationId) ?? 0);
-    return cached.filter((msg) => !msg.seq || msg.seq > floor);
+    return cached.filter((msg) => !msg.seq || msg.seq > floor).map((msg) => this.applyRecall(msg));
   }
 
   /**
@@ -1389,6 +1441,7 @@ export class IMClient {
 
   private async pullPages(
     conversationId: string, fromSeq: number, toSeq: number, reason: MessagesSyncedEvent['reason'],
+    verifyLastId?: string,
   ): Promise<ChatMessage[]> {
     const session = this.session;
     const db = this.db;
@@ -1412,6 +1465,9 @@ export class IMClient {
         const batch = (resp.messages ?? []).map(dtoToChatMessage)
           .filter((msg) => msg.conversationId === conversationId && Number.isSafeInteger(msg.seq) &&
             msg.seq >= cursor && msg.seq > floor() && (!toSeq || msg.seq <= toSeq))
+          .map((msg) => this.applyRecall(msg))
+          .filter((msg) => verifyLastId === undefined || msg.seq !== toSeq ||
+            (msg.msgId === verifyLastId && (msg.status === 'recalled' || msg.text === RECALLED_PREVIEW)))
           .sort((a, b) => a.seq - b.seq);
         if (!batch.length) {
           // A clear can cover the complete in-flight page without covering the next one.
@@ -1420,9 +1476,9 @@ export class IMClient {
           continue;
         }
         cursor = batch[batch.length - 1].seq + 1;
-        if (db) await db.upsertMessages(batch.map(chatMessageToStoredMessage));
+        await this.storeIncoming(batch);
         if (!isCurrent()) return [];
-        const visible = batch.filter((msg) => msg.seq > floor());
+        const visible = batch.filter((msg) => msg.seq > floor()).map((msg) => this.applyRecall(msg));
         for (const msg of visible) {
           if (msg.senderId === this.session?.userId && msg.seq > 0) {
             this.sendQueue.remove(msg.clientMsgId, msg.conversationId);
@@ -1452,7 +1508,7 @@ export class IMClient {
         `区间补拉失败 conv=${conversationId} [${fromSeq}..${toSeq}]: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    return collected.filter((msg) => msg.seq > floor());
+    return collected.filter((msg) => msg.seq > floor()).map((msg) => this.applyRecall(msg));
   }
 
   /**
@@ -1495,6 +1551,8 @@ export class IMClient {
 
   destroy(): void {
     this.session = null;
+    this.recalls.clear();
+    this.unsavedRecalls.clear();
     this.accessToken = null;
     this.sendQueue.close();
     this.clearPendingSyncNotifies();
@@ -1520,6 +1578,17 @@ export class IMClient {
     this.log('info', 'sync', `启动 Two-Phase Sync (${reason}) since_ver=${sinceVer}`);
 
     try {
+      for (const marker of this.unsavedRecalls) {
+        if (!this.db) break;
+        try {
+          await this.db.markMessageRecalled(marker);
+          if (this.session !== session) return;
+          this.unsavedRecalls.delete(marker);
+        } catch (err) {
+          if (this.session !== session) return;
+          this.log('error', 'storage', `保存撤回失败: ${String(err)}`);
+        }
+      }
       const allConversations: ConversationDTO[] = [];
       let currentVer = sinceVer;
       let latestVersion = sinceVer;
@@ -1599,7 +1668,7 @@ export class IMClient {
             isPinned: Boolean(conv.is_pinned),
             isMuted: Boolean(conv.is_muted),
             draft: conv.draft ?? '',
-            lastMessagePreview: conv.last_msg_preview ?? '',
+            lastMessagePreview: this.safeSnapshot(conv).last_msg_preview ?? '',
             lastMessageAtMs: Number(conv.last_msg_at_ms ?? 0),
             updatedAtMs: Date.now(),
           };
@@ -1615,7 +1684,7 @@ export class IMClient {
         this.gapTracker.hydrateLocalSeq(id, floor);
       }
       this.emit('conversationsSynced', {
-        conversations: allConversations,
+        conversations: allConversations.map((conv) => this.safeSnapshot(conv)),
         latestVersion,
         profiles: fetchedProfiles,
       });
@@ -1633,14 +1702,22 @@ export class IMClient {
         const minVisibleSeq = Number(conv.min_visible_seq ?? 0);
         const maxSeq = Number(conv.max_seq ?? 0);
         const fromSeq = Math.max(localSeq + 1, minVisibleSeq + 1);
-        if (maxSeq >= fromSeq) {
+        if (maxSeq > minVisibleSeq && conv.last_msg_preview === RECALLED_PREVIEW &&
+            !this.isRecalled(conv.conversation_id, maxSeq)) {
+          // A pre-snapshot request may still return the original body. Read afresh
+          // even when a replayed push has already closed the gap at maxSeq.
+          const verified = await this.pullPages(conv.conversation_id, Math.min(fromSeq, maxSeq), maxSeq,
+            reason, conv.last_msg_id);
+          if (this.session !== session) return;
+          if (!verified.some((m) => m.msgId === conv.last_msg_id && m.seq === maxSeq)) complete = false;
+        } else if (maxSeq >= fromSeq) {
           await this.pullMessageRange(conv.conversation_id, fromSeq, maxSeq, reason);
           if (this.session !== session) return;
-          if (this.gapTracker.getLocalSeq(conv.conversation_id) < maxSeq) complete = false;
         }
+        if (this.gapTracker.getLocalSeq(conv.conversation_id) < maxSeq) complete = false;
       }
-      // A failed message page must still be discoverable by the next incremental sync.
-      if (complete) this.lastSyncVersion = Math.max(this.lastSyncVersion, latestVersion);
+      // Keep failed pages and in-memory-only recalls discoverable by the next sync.
+      if (complete && !this.unsavedRecalls.size) this.lastSyncVersion = Math.max(this.lastSyncVersion, latestVersion);
     } catch (err) {
       this.log(
         'error',
@@ -1768,7 +1845,7 @@ export class IMClient {
         void this.handleReadReceiptNotify(frame);
         break;
       case Command.RECALL_NOTIFY:
-        void this.handleRecallNotify(frame);
+        void this.handleRecallNotify(frame).catch((err) => this.log('error', 'storage', `保存撤回失败: ${String(err)}`));
         break;
       case Command.SYSTEM_NOTIFY:
         this.handleSystemNotify(frame);
@@ -1857,13 +1934,15 @@ export class IMClient {
     );
 
     const db = this.db;
-    const result = db ? await db.acknowledgeOutgoing(clientMsgId, conversationId, msgId, seq, serverTsMs) : 'accepted';
+    const marker = this.recalls.get(`${conversationId}:${seq}`);
+    const result = db ? await db.acknowledgeOutgoing(clientMsgId, conversationId, msgId, seq, serverTsMs, marker) : 'accepted';
     if (this.db !== db || result === 'ignored') return;
     this.sendQueue.remove(clientMsgId, conversationId);
     if (result === 'hidden' || seq <= (this.visibilityFloors.get(conversationId) ?? 0)) {
       this.emit('messageAck', { clientMsgId, conversationId, msgId, seq, serverTsMs, hidden: true });
       return;
     }
+    const recall = this.recalls.get(`${conversationId}:${seq}`);
     const seqRes = this.handleIncomingSeq(conversationId, seq);
 
     this.emit('messageAck', {
@@ -1872,6 +1951,7 @@ export class IMClient {
       msgId,
       seq,
       serverTsMs,
+      ...(recall ? { recall } : {}),
     });
 
     if (seqRes.evaluation.kind === 'GAP') {
@@ -1887,7 +1967,7 @@ export class IMClient {
       return;
     }
 
-    const msg = protoMessageToChatMessage(item);
+    const msg = this.applyRecall(protoMessageToChatMessage(item));
 
     // DevTools 混沌测试：主动丢弃下一条下行 PUSH_MSG 包，制造真实空洞！
     if (this.dropNextPush) {
@@ -1907,16 +1987,16 @@ export class IMClient {
       `<- PUSH_MSG conv=${msg.conversationId} seq=${msg.seq} sender=${msg.senderId}${push.isSelfSync ? ' (self-sync)' : ''}`,
     );
 
-    if (!Number.isSafeInteger(msg.seq) || msg.seq <= this.gapTracker.getLocalSeq(msg.conversationId)) {
+    if (!Number.isSafeInteger(msg.seq) || msg.seq < 1) return;
+    if (msg.seq <= this.gapTracker.getLocalSeq(msg.conversationId)) {
+      if (msg.status === 'recalled') await this.receiveRecall(recallOf(msg));
       return;
     }
 
     // Publish only after the message and its contiguous watermark have committed.
     const db = this.db;
-    if (db) {
-      await db.upsertMessage(chatMessageToStoredMessage(msg));
-      if (this.db !== db) return;
-    }
+    await this.storeIncoming([msg]);
+    if (this.db !== db) return;
     const result = this.handleIncomingSeq(msg.conversationId, msg.seq);
 
     if (result.evaluation.kind === 'DUPLICATE') {
@@ -1931,7 +2011,7 @@ export class IMClient {
     if (msg.senderId === this.session?.userId) this.sendQueue.remove(msg.clientMsgId, msg.conversationId);
 
     this.emit('messageUpserted', {
-      message: msg,
+      message: this.applyRecall(msg),
       isSelfSync: push.isSelfSync,
     });
 
@@ -2085,17 +2165,7 @@ export class IMClient {
       `<- RECALL_NOTIFY conv=${event.conversationId} seq=${event.seq} msgId=${event.msgId} operator=${event.operatorId}`,
     );
 
-    if (this.db) {
-      await this.db.markMessageRecalled(
-        event.conversationId,
-        event.msgId,
-        event.seq,
-        event.operatorId,
-        event.recalledAtMs,
-      );
-    }
-
-    this.emit('messageRecalled', event);
+    await this.receiveRecall(event);
   }
 
   private handleKickNotify(frame: Frame): void {

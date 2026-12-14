@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { SearchMessageHitDTO } from '@/core/api/http-client';
-import { jumpToSearchHit, searchHistoryMessages } from '@/core/runtime';
+import { getIMClient, isVisibleSearchHit, jumpToSearchHit, searchHistoryMessages } from '@/core/runtime';
 import {
   formatConversationTime,
   getAvatarGradient,
@@ -80,7 +80,8 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
 
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<SearchScope>('all');
-  const [hits, setHits] = useState<SearchMessageHitDTO[]>([]);
+  const [results, setHits] = useState<SearchMessageHitDTO[]>([]);
+  const hits = results.filter(isVisibleSearchHit);
   const [nextCursor, setNextCursor] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -91,6 +92,10 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
   const reqSeqRef = useRef(0);
 
   const activeConv = activeConversationId ? conversations[activeConversationId] : undefined;
+
+  useEffect(() => getIMClient().on('messageRecalled', () => {
+    setHits((previous) => previous.filter(isVisibleSearchHit));
+  }), [selfUserId]);
 
   useEffect(() => {
     if (!open) {
@@ -325,7 +330,7 @@ export function SearchModal({ open, onClose }: SearchModalProps) {
               <Loader2 className="h-4 w-4 animate-spin text-indigo-500" />
               正在检索历史消息...
             </div>
-          ) : hits.length === 0 && hasSearched ? (
+          ) : hits.length === 0 && hasSearched && !nextCursor ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
                 未找到包含「{query.trim()}」的消息

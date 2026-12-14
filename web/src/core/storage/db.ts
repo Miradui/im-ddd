@@ -1,5 +1,6 @@
 import Dexie, { type EntityTable } from 'dexie';
 import { parseGroupConversationId, parseSingleConversationPeerId } from '@/core/api/http-client';
+import { RECALLED_PREVIEW } from '@/core/sync/recall';
 
 export type ConversationTypeValue = 'single' | 'group';
 export type FanoutModeValue = 'write' | 'read';
@@ -24,6 +25,15 @@ export interface StoredMessage {
   recalledBy?: string;
   recalledAtMs?: number;
   createdAtMs: number;
+}
+
+export interface StoredRecall {
+  /** Global message ID. It is the stable identity even before the message body arrives. */
+  msgId: string;
+  conversationId: string;
+  seq: number;
+  operatorId: string;
+  recalledAtMs: number;
 }
 
 export interface StoredConversation {
@@ -98,6 +108,7 @@ export class IMDatabase extends Dexie {
   messages!: EntityTable<StoredMessage, 'localKey'>;
   conversations!: EntityTable<StoredConversation, 'conversationId'>;
   pendingOutbox!: EntityTable<PendingOutboxItem, 'clientMsgId'>;
+  recalledMessages!: Dexie.Table<StoredRecall, [string, number]>;
 
   constructor(userId: string, deviceId: string) {
     super(buildDatabaseName(userId, deviceId));
@@ -114,6 +125,19 @@ export class IMDatabase extends Dexie {
     this.version(2).stores({
       messages:
         'localKey, &[conversationId+senderId+clientMsgId], [conversationId+seq], conversationId, msgId, status, createdAtMs',
+    });
+    this.version(3).stores({ recalledMessages: '[conversationId+seq]' }).upgrade(async (tx) => {
+      const messages = tx.table<StoredMessage>('messages');
+      const rows = await messages.where('status').equals('recalled').toArray();
+      for (const row of rows) {
+        if (row.seq < 1 || !row.msgId || row.msgId === '0') continue;
+        await tx.table('recalledMessages').put(storedRecall(row));
+        await messages.update(row.localKey, { payloadJson: '{}' });
+        const conv = await tx.table<StoredConversation>('conversations').get(row.conversationId);
+        if (conv && row.seq === (conv.previewSeq ?? conv.serverMaxSeq) && row.seq > (conv.minVisibleSeq ?? 0)) {
+          await tx.table('conversations').update(row.conversationId, { lastMessagePreview: RECALLED_PREVIEW });
+        }
+      }
     });
   }
 
@@ -149,16 +173,23 @@ export class IMDatabase extends Dexie {
       return;
     }
     const normalized = messages.map((message) => normalizeStoredMessage(message, this.userId));
-    await this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, async () => {
+    await this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, this.recalledMessages, async () => {
       const timelines = new Map<string, { max: number; self: number; floor: number }>();
-      for (const msg of normalized) {
-        let timeline = timelines.get(msg.conversationId);
+      for (const original of normalized) {
+        let timeline = timelines.get(original.conversationId);
         if (!timeline) {
-          const conv = await this.conversations.get(msg.conversationId);
+          const conv = await this.conversations.get(original.conversationId);
           timeline = { max: 0, self: 0, floor: conv?.minVisibleSeq ?? 0 };
-          timelines.set(msg.conversationId, timeline);
+          timelines.set(original.conversationId, timeline);
         }
-        if (msg.seq > 0 && msg.seq <= timeline.floor) continue;
+        if (original.seq > 0 && original.seq <= timeline.floor) continue;
+        let recall = original.seq > 0
+          ? await this.recalledMessages.get([original.conversationId, original.seq]) : undefined;
+        if (!recall && original.status === 'recalled' && original.seq > 0) {
+          recall = storedRecall(original);
+          await this.recalledMessages.put(recall);
+        }
+        const msg = recall ? redactStoredMessage(original, recall) : original;
         timeline.max = Math.max(timeline.max, msg.seq);
         if (msg.senderId === this.userId && msg.seq > 0) {
           timeline.self = Math.max(timeline.self, msg.seq);
@@ -171,6 +202,7 @@ export class IMDatabase extends Dexie {
         if (existing?.status === 'recalled' || (existing?.seq && !msg.seq)) continue;
         if (existing && existing.localKey !== msg.localKey) await this.messages.delete(existing.localKey);
         await this.messages.put(msg);
+        if (recall) await this.recallPreview(recall);
       }
       for (const [id, timeline] of timelines) {
         await this.advanceTimeline(id, timeline.max, timeline.self);
@@ -236,7 +268,7 @@ export class IMDatabase extends Dexie {
     if (conversations.length === 0) {
       return;
     }
-    await this.transaction('rw', this.conversations, this.messages, async () => {
+    await this.transaction('rw', this.conversations, this.messages, this.recalledMessages, async () => {
       for (const conv of conversations) {
         const existing = await this.conversations.get(conv.conversationId);
         const floor = Math.max(existing?.minVisibleSeq ?? 0, conv.minVisibleSeq ?? 0);
@@ -246,15 +278,16 @@ export class IMDatabase extends Dexie {
         }
         const readSeq = Math.max(existing?.readSeq ?? 0, conv.readSeq, floor);
         const serverMaxSeq = Math.max(existing?.serverMaxSeq ?? 0, conv.serverMaxSeq);
-        const preview = (existing?.previewSeq ?? 0) > conv.serverMaxSeq ? existing : conv;
-        const previewSeq = preview === conv ? conv.serverMaxSeq : existing?.previewSeq ?? 0;
+        const previewSeq = Math.max(existing?.previewSeq ?? 0, conv.serverMaxSeq);
+        const preview = previewSeq > conv.serverMaxSeq ? existing : conv;
+        const recalled = await this.recalledMessages.get([conv.conversationId, previewSeq]);
         await this.conversations.put({
           ...existing, ...conv,
           localSeq: Math.max(existing?.localSeq ?? 0, conv.localSeq, floor),
           serverMaxSeq, minVisibleSeq: floor, readSeq,
           unreadCount: Math.max(0, serverMaxSeq - readSeq),
           previewSeq,
-          lastMessagePreview: previewSeq > floor ? preview?.lastMessagePreview ?? '' : '',
+          lastMessagePreview: previewSeq <= floor ? '' : recalled ? RECALLED_PREVIEW : preview?.lastMessagePreview ?? '',
           peerReadSeq: Math.max(existing?.peerReadSeq ?? 0, conv.peerReadSeq ?? 0),
           title: conv.title || existing?.title || '',
           avatarUrl: conv.avatarUrl || existing?.avatarUrl,
@@ -305,47 +338,28 @@ export class IMDatabase extends Dexie {
     });
   }
 
-  async markMessageRecalled(
-    conversationId: string,
-    msgId: string,
-    seq: number,
-    operatorId: string,
-    recalledAtMs: number,
-  ): Promise<StoredMessage | null> {
-    return this.transaction('rw', this.messages, this.conversations, async () => {
-      let target: StoredMessage | undefined;
-      if (msgId && msgId !== '0') {
-        target = await this.messages.where('msgId').equals(msgId).first();
-      }
-      if (!target && seq > 0) {
-        target = await this.messages
-          .where('[conversationId+seq]')
-          .equals([conversationId, seq])
-          .first();
-      }
+  private async recallPreview({ conversationId, seq }: StoredRecall): Promise<void> {
+    const conv = await this.conversations.get(conversationId);
+    if (conv && seq > (conv.minVisibleSeq ?? 0) && seq >= (conv.previewSeq ?? conv.serverMaxSeq)) {
+      await this.conversations.update(conversationId, {
+        lastMessagePreview: RECALLED_PREVIEW, previewSeq: seq, updatedAtMs: Date.now(),
+      });
+    }
+  }
 
-      let updated: StoredMessage | null = null;
-      if (target) {
-        updated = {
-          ...target,
-          status: 'recalled',
-          recalledBy: operatorId || target.recalledBy,
-          recalledAtMs: recalledAtMs || Date.now(),
-        };
-        await this.messages.put(updated);
-      }
-
-      const conv = await this.conversations.get(conversationId);
-      if (conv && seq > 0 && seq >= Math.max(conv.serverMaxSeq, conv.localSeq)) {
-        await this.conversations.update(conversationId, {
-          lastMessagePreview: '[消息已撤回]',
-          previewSeq: seq,
-          updatedAtMs: Date.now(),
-        });
-      }
-
-      return updated;
+  async markMessageRecalled(event: StoredRecall): Promise<void> {
+    const { conversationId, seq } = event;
+    await this.transaction('rw', this.messages, this.conversations, this.recalledMessages, async () => {
+      const marker = await this.recalledMessages.get([conversationId, seq]) ?? event;
+      await this.recalledMessages.put(marker);
+      await this.messages.where('[conversationId+seq]').equals([conversationId, seq])
+        .modify((row) => { Object.assign(row, redactStoredMessage(row, marker)); });
+      await this.recallPreview(marker);
     });
+  }
+
+  async getAllRecalls(): Promise<StoredRecall[]> {
+    return this.recalledMessages.toArray();
   }
 
   async updateConversationSettings(
@@ -476,8 +490,9 @@ export class IMDatabase extends Dexie {
 
   async acknowledgeOutgoing(
     clientMsgId: string, conversationId: string, msgId: string, seq: number, createdAtMs: number,
+    knownRecall?: StoredRecall,
   ): Promise<'ignored' | 'hidden' | 'accepted'> {
-    return this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, async () => {
+    return this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, this.recalledMessages, async () => {
       const row = await this.messages.get(clientMsgId);
       if (!row || row.conversationId !== conversationId || row.senderId !== this.userId) return 'ignored';
       await this.pendingOutbox.delete(clientMsgId);
@@ -487,7 +502,12 @@ export class IMDatabase extends Dexie {
         await this.messages.delete(clientMsgId);
         return 'hidden';
       }
-      await this.messages.update(clientMsgId, { msgId, seq, status: 'sent', createdAtMs });
+      const persisted = await this.recalledMessages.get([conversationId, seq]);
+      const recall = persisted ?? knownRecall;
+      if (!persisted && recall) await this.recalledMessages.put(recall);
+      const confirmed: StoredMessage = { ...row, msgId, seq, status: 'sent', createdAtMs };
+      await this.messages.put(recall ? redactStoredMessage(confirmed, recall) : confirmed);
+      if (recall) await this.recallPreview(recall);
       await this.advanceTimeline(conversationId, seq, seq);
       return 'accepted';
     });
@@ -526,6 +546,23 @@ function normalizeStoredMessage(message: StoredMessage, userId: string): StoredM
     ...message,
     localKey,
     clientMsgId,
+  };
+}
+
+function storedRecall(message: StoredMessage): StoredRecall {
+  return {
+    msgId: message.msgId, conversationId: message.conversationId, seq: message.seq,
+    operatorId: message.recalledBy ?? '', recalledAtMs: message.recalledAtMs ?? 0,
+  };
+}
+
+function redactStoredMessage(message: StoredMessage, recall: StoredRecall): StoredMessage {
+  return {
+    ...message,
+    payloadJson: '{}',
+    status: 'recalled',
+    recalledBy: recall.operatorId || message.recalledBy,
+    recalledAtMs: recall.recalledAtMs || message.recalledAtMs,
   };
 }
 

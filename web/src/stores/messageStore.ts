@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { ChatMessage, MessageAckEvent, MessageRecalledEvent } from '@/core/im-client';
+import { redactMessage, sanitizeMessage } from '@/core/sync/recall';
 
 /**
  * 合并并按严格 seq 升序排序会话消息：
@@ -21,7 +22,7 @@ export function mergeAndSortMessages(
     const prev = byClientId.get(key);
     if (prev && prev.seq > 0 && msg.seq === 0) return;
     if (!prev) {
-      byClientId.set(key, msg);
+      byClientId.set(key, sanitizeMessage(msg));
       if (msg.seq > 0) {
         seqToClientId.set(msg.seq, key);
       }
@@ -53,7 +54,7 @@ export function mergeAndSortMessages(
           : (msg.errorReason ?? msg.errorMessage ?? prev.errorReason ?? prev.errorMessage),
     };
 
-    byClientId.set(key, merged);
+    byClientId.set(key, sanitizeMessage(merged));
     if (merged.seq > 0) {
       seqToClientId.set(merged.seq, key);
     }
@@ -147,7 +148,7 @@ export const useMessageStore = create<MessageState>((set) => ({
         errorMessage: undefined,
       };
       const copy = [...current];
-      copy[idx] = updated;
+      copy[idx] = ack.recall ? redactMessage(updated, ack.recall) : updated;
       return {
         byConversation: {
           ...state.byConversation,
@@ -196,14 +197,7 @@ export const useMessageStore = create<MessageState>((set) => ({
       if (idx === -1) {
         return state;
       }
-      const target = current[idx];
-      const copy = [...current];
-      copy[idx] = {
-        ...target,
-        status: 'recalled',
-        recalledBy: event.operatorId || target.recalledBy,
-        recalledAtMs: event.recalledAtMs || Date.now(),
-      };
+      const copy = current.with(idx, redactMessage(current[idx], event));
       return {
         byConversation: {
           ...state.byConversation,

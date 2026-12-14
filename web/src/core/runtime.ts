@@ -26,6 +26,7 @@ import {
   type SystemNotifyEvent,
 } from '@/core/im-client';
 import type { GatewayEndpoint } from '@/core/transport/ws-client';
+import { MessageStatus } from '@/gen/proto/common/v1/types_pb';
 import { useAuthStore } from '@/stores/authStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useConversationStore } from '@/stores/conversationStore';
@@ -1066,8 +1067,13 @@ export async function clearConversationHistory(conversationId: string): Promise<
 export async function searchHistoryMessages(
   params: SearchMessagesParams,
 ): Promise<SearchMessagesResponse> {
+  const owner = imClient;
+  if (bootstrapPromise) await bootstrapPromise;
+  assertCurrentSession(owner);
+  if (!owner.getDatabase()) throw new Error('本地历史消息尚未加载');
   const res = await httpClient.searchMessages(params);
-  const hits = res.hits ?? [];
+  assertCurrentSession(owner);
+  const hits = (res.hits ?? []).filter(isVisibleSearchHit);
   const senderIds = hits
     .map((h) => h.message?.sender_id)
     .filter((id): id is string => Boolean(id && id !== '0'));
@@ -1078,6 +1084,11 @@ export async function searchHistoryMessages(
     hits,
     next_cursor: res.next_cursor ?? '',
   };
+}
+
+export function isVisibleSearchHit({ message }: SearchMessageHitDTO): boolean {
+  return message.status !== MessageStatus.RECALLED && !imClient.isRecalled(message.conversation_id, message.seq) &&
+    message.seq > (useConversationStore.getState().conversations[message.conversation_id]?.minVisibleSeq ?? 0);
 }
 
 export async function jumpToSearchHit(hit: SearchMessageHitDTO): Promise<void> {

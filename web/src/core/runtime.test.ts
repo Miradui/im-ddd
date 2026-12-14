@@ -13,6 +13,7 @@ import {
   getIMClient,
   inviteGroupMembers,
   refreshGroups,
+  searchHistoryMessages,
   sendChatFileMessage,
   sendChatImageMessage,
   selectConversation,
@@ -29,7 +30,7 @@ function signIn(id: string) {
 }
 
 function database(name: string, open = async () => {}) {
-  return { name, open, close: vi.fn(), getAllConversations: async () => [], restoreOutgoing: async () => [] } as unknown as IMDatabase;
+  return { name, open, close: vi.fn(), getAllConversations: async () => [], getAllRecalls: async () => [], restoreOutgoing: async () => [] } as unknown as IMDatabase;
 }
 
 const primary = [{ id: 'gw-2', url: '/ws-gw2' }];
@@ -43,6 +44,27 @@ afterEach(async () => {
 });
 
 describe('gateway discovery and session startup', () => {
+  it('waits for persisted recall markers before allowing a search during startup', async () => {
+    vi.stubGlobal('fetch', async () => new Response('{}'));
+    vi.spyOn(IMClient.prototype, 'connect').mockImplementation(() => {});
+    let finish!: () => void;
+    const db = database('restoring', () => new Promise<void>((resolve) => { finish = resolve; }));
+    db.getAllRecalls = async () => [{ conversationId: 'grp:10', seq: 1, msgId: '42', operatorId: '1', recalledAtMs: 123 }];
+    vi.mocked(createIMDatabase).mockReturnValue(db);
+    signIn('1');
+    const search = vi.spyOn(getHttpClient(), 'searchMessages').mockResolvedValue({
+      hits: [{ message: { conversation_id: 'grp:10', seq: 1, msg_id: '42', status: 1 } as import('./api/http-client').MessageDTO,
+        highlight: 'old body' }], next_cursor: '',
+    });
+    const opening = bootstrapSession(primary);
+    const result = searchHistoryMessages({ q: 'old' });
+    expect(search).not.toHaveBeenCalled();
+    finish();
+    await opening;
+    expect((await result).hits).toEqual([]);
+    expect(search).toHaveBeenCalledOnce();
+  });
+
   it('aborts a stalled discovery request before falling back to defaults', async () => {
     vi.useFakeTimers();
     const aborted = vi.fn();

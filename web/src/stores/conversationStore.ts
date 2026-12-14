@@ -608,9 +608,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
     set((state) => {
       const conv = state.conversations[event.conversationId];
       if (!conv) return state;
-      const latestSeq = Math.max(conv.serverMaxSeq, conv.localSeq);
-      const isLatest = event.seq > 0 ? event.seq >= latestSeq : true;
-      if (!isLatest) {
+      if (event.seq <= conv.minVisibleSeq || event.seq < (conv.previewSeq ?? conv.serverMaxSeq)) {
         return state;
       }
       return {
