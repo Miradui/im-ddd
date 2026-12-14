@@ -2,8 +2,13 @@ package search_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -15,6 +20,7 @@ import (
 	grpcadapter "github.com/hxf/im-ddd/services/search/internal/adapter/inbound/grpc"
 	"github.com/hxf/im-ddd/services/search/internal/adapter/inbound/subscriber"
 	"github.com/hxf/im-ddd/services/search/internal/adapter/outbound/memory"
+	"github.com/hxf/im-ddd/services/search/internal/adapter/outbound/opensearch"
 	"github.com/hxf/im-ddd/services/search/internal/usecase/command"
 	"github.com/hxf/im-ddd/services/search/internal/usecase/query"
 )
@@ -65,7 +71,11 @@ func TestSearchService_EndToEnd_ACLMinVisibleSeqAndRecall(t *testing.T) {
 	queryHandler := query.NewHandler(store, acl)
 	grpcSrv := grpcadapter.NewServer(queryHandler)
 
-	// Ingest 3 accepted messages via Kafka subscriber.
+	// A recall with only the message ID arrives before the corresponding file.
+	earlyRecall := wrapEvent(t, "im.message.recalled.v1", &eventsv1.MessageRecalledEvent{MsgId: 504})
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageRecalled, Value: earlyRecall}); err != nil {
+		t.Fatal(err)
+	}
 	acceptedEvents := []*commonv1.MessageItem{
 		{
 			MsgId:          501,
@@ -96,6 +106,13 @@ func TestSearchService_EndToEnd_ACLMinVisibleSeqAndRecall(t *testing.T) {
 			MsgType:        commonv1.MessageType_MESSAGE_TYPE_FILE,
 			Payload:        &commonv1.MessagePayload{Body: &commonv1.MessagePayload_File{File: &commonv1.FileBody{FileName: "群文件-关键字.pdf"}}},
 			CreatedAtMs:    3000,
+		},
+		{
+			MsgId:          504,
+			ConversationId: "grp:300",
+			Seq:            2,
+			MsgType:        commonv1.MessageType_MESSAGE_TYPE_FILE,
+			Payload:        &commonv1.MessagePayload{Body: &commonv1.MessagePayload_File{File: &commonv1.FileBody{FileName: "撤回-关键字.pdf"}}},
 		},
 	}
 	for _, m := range acceptedEvents {
@@ -139,8 +156,16 @@ func TestSearchService_EndToEnd_ACLMinVisibleSeqAndRecall(t *testing.T) {
 		SenderId:       20,
 		OperatorId:     20,
 	})
-	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageRecalled, Value: recallRaw}); err != nil {
-		t.Fatalf("handle recall failed: %v", err)
+	recall := kafka.Record{Topic: subscriber.TopicMessageRecalled, Value: recallRaw}
+	// Replaying the original accepted event after duplicate recalls must not restore the text.
+	replay := kafka.Record{
+		Topic: subscriber.TopicMessageAccepted,
+		Value: wrapEvent(t, "im.message.accepted.v1", &eventsv1.MessageAcceptedEvent{Message: acceptedEvents[1]}),
+	}
+	for _, rec := range []kafka.Record{recall, recall, replay, replay} {
+		if err := consumer.HandleRecord(ctx, rec); err != nil {
+			t.Fatalf("handle %s failed: %v", rec.Topic, err)
+		}
 	}
 
 	resp10AfterRecall, err := grpcSrv.SearchMessages(ctx, &searchv1.SearchMessagesRequest{
@@ -166,5 +191,72 @@ func TestSearchService_EndToEnd_ACLMinVisibleSeqAndRecall(t *testing.T) {
 		resp20.GetHits()[0].GetMessage().GetMsgId() != 503 ||
 		resp20.GetHits()[1].GetMessage().GetMsgId() != 501 {
 		t.Fatalf("expected [503, 501] for user 20, got %+v", resp20.GetHits())
+	}
+}
+
+func messageRecords(t *testing.T) (kafka.Record, kafka.Record) {
+	t.Helper()
+	accepted := kafka.Record{
+		Topic: subscriber.TopicMessageAccepted,
+		Value: wrapEvent(t, "im.message.accepted.v1", &eventsv1.MessageAcceptedEvent{Message: &commonv1.MessageItem{
+			MsgId: 42, ConversationId: "grp:1", Seq: 1,
+			Payload: &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: "report"}}},
+		}}),
+	}
+	recall := kafka.Record{
+		Topic: subscriber.TopicMessageRecalled,
+		Value: wrapEvent(t, "im.message.recalled.v1", &eventsv1.MessageRecalledEvent{MsgId: 42}),
+	}
+	return accepted, recall
+}
+
+func TestSearchService_ConcurrentAcceptanceAndRecall(t *testing.T) {
+	store := memory.NewIndexStore()
+	consumer := subscriber.NewMessageConsumer(command.NewIndexer(store), nil)
+	server := grpcadapter.NewServer(query.NewHandler(store, staticACL{rules: map[uint64]map[string]uint64{1: {"grp:1": 0}}}))
+	accepted, recall := messageRecords(t)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, rec := range []kafka.Record{accepted, recall, accepted, recall} {
+		wg.Go(func() {
+			<-start
+			if err := consumer.HandleRecord(t.Context(), rec); err != nil {
+				t.Errorf("handle %s: %v", rec.Topic, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if err := consumer.HandleRecord(t.Context(), accepted); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.SearchMessages(t.Context(), &searchv1.SearchMessagesRequest{UserId: 1, Query: "report"})
+	if err != nil || len(resp.GetHits()) != 0 {
+		t.Fatalf("concurrent recall and replay: hits=%v err=%v", resp.GetHits(), err)
+	}
+}
+
+func TestSearchService_OpenSearchFailuresReachKafka(t *testing.T) {
+	accepted, recall := messageRecords(t)
+	for _, status := range []int{http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, http.StatusText(status), status)
+			}))
+			defer srv.Close()
+			store := opensearch.NewAdapter(srv.URL, srv.Client())
+			consumer := subscriber.NewMessageConsumer(command.NewIndexer(store), nil)
+			for _, rec := range []kafka.Record{accepted, recall} {
+				err := consumer.HandleRecord(t.Context(), rec)
+				if err == nil || !strings.Contains(err.Error(), strconv.Itoa(status)) {
+					t.Fatalf("%s: expected HTTP %d to reach Kafka, got %v", rec.Topic, status, err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if err := consumer.HandleRecord(ctx, recall); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected recall cancellation to reach Kafka, got %v", err)
+			}
+		})
 	}
 }

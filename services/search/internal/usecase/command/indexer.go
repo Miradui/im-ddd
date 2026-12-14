@@ -32,7 +32,7 @@ func (i *Indexer) IndexMessage(ctx context.Context, doc model.IndexedMessage) er
 	return nil
 }
 
-// DeleteMessage removes a recalled message from the search index immediately.
+// DeleteMessage records a recall even if the accepted event has not arrived yet.
 func (i *Indexer) DeleteMessage(ctx context.Context, msgID uint64) error {
 	if msgID == 0 {
 		return nil

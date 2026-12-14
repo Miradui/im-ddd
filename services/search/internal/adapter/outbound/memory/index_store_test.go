@@ -2,6 +2,7 @@ package memory_test
 
 import (
 	"context"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -129,4 +130,48 @@ func TestMemoryIndexStore_ConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestMemoryIndexStore_RecallTombstoneSurvivesReplayAndConcurrentEvents(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewIndexStore()
+	index := func(doc model.IndexedMessage) {
+		if err := store.Index(ctx, doc); err != nil {
+			t.Errorf("index %d: %v", doc.MsgID, err)
+		}
+	}
+	recall := func(id uint64) {
+		if err := store.Delete(ctx, id); err != nil {
+			t.Errorf("recall %d: %v", id, err)
+		}
+	}
+	early := model.IndexedMessage{MsgID: math.MaxUint64, ConversationID: "grp:50", Seq: 1, FileName: "report.pdf"}
+	for range 2 {
+		recall(early.MsgID)
+	}
+	for range 2 {
+		index(early)
+	}
+
+	racing := model.IndexedMessage{MsgID: 900, ConversationID: "grp:50", Seq: 2, TextContent: "report"}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 32 {
+		wg.Go(func() { <-start; index(racing) })
+		wg.Go(func() { <-start; recall(racing.MsgID) })
+	}
+	close(start)
+	wg.Wait()
+
+	normal := model.IndexedMessage{MsgID: 901, ConversationID: "grp:50", Seq: 3, TextContent: "draft"}
+	index(normal)
+	normal.TextContent = "updated report"
+	index(normal)
+	hits, _, err := store.Search(ctx, outbound.SearchStoreRequest{
+		AllowedConversations: map[string]uint64{"grp:50": 0},
+		Query:                "report",
+	})
+	if err != nil || len(hits) != 1 || hits[0].Message != normal {
+		t.Fatalf("expected only the updated document: hits=%+v err=%v", hits, err)
+	}
 }

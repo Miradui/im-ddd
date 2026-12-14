@@ -14,8 +14,9 @@ import (
 
 // IndexStore is a thread-safe in-memory MessageIndexStore used as graceful fallback when OpenSearch is unavailable.
 type IndexStore struct {
-	mu   sync.RWMutex
-	docs map[uint64]model.IndexedMessage
+	mu       sync.RWMutex
+	docs     map[uint64]model.IndexedMessage
+	recalled map[uint64]struct{}
 }
 
 var _ outbound.MessageIndexStore = (*IndexStore)(nil)
@@ -23,7 +24,8 @@ var _ outbound.MessageIndexStore = (*IndexStore)(nil)
 // NewIndexStore creates an empty thread-safe in-memory search index.
 func NewIndexStore() *IndexStore {
 	return &IndexStore{
-		docs: make(map[uint64]model.IndexedMessage),
+		docs:     make(map[uint64]model.IndexedMessage),
+		recalled: make(map[uint64]struct{}),
 	}
 }
 
@@ -31,6 +33,9 @@ func NewIndexStore() *IndexStore {
 func (s *IndexStore) Index(_ context.Context, doc model.IndexedMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, recalled := s.recalled[doc.MsgID]; recalled {
+		return nil
+	}
 	s.docs[doc.MsgID] = doc
 	return nil
 }
@@ -40,6 +45,7 @@ func (s *IndexStore) Delete(_ context.Context, msgID uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.docs, msgID)
+	s.recalled[msgID] = struct{}{}
 	return nil
 }
 

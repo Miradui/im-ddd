@@ -84,6 +84,7 @@ func (a *Adapter) EnsureIndex(ctx context.Context) error {
 				"file_name":       map[string]any{"type": "text"},
 				"content":         map[string]any{"type": "text"},
 				"created_at_ms":   map[string]any{"type": "long"},
+				"recalled":        map[string]any{"type": "boolean"},
 			},
 		},
 	}
@@ -127,9 +128,10 @@ type osDocument struct {
 	FileName       string `json:"file_name"`
 	Content        string `json:"content"`
 	CreatedAtMs    int64  `json:"created_at_ms"`
+	Recalled       bool   `json:"recalled,omitempty"`
 }
 
-// Index writes a message document via PUT /im_messages_v1/_doc/{msg_id}.
+// Index atomically writes a message document unless its recall tombstone already exists.
 func (a *Adapter) Index(ctx context.Context, doc model.IndexedMessage) error {
 	payload := osDocument{
 		MsgID:          doc.MsgID,
@@ -144,50 +146,57 @@ func (a *Adapter) Index(ctx context.Context, doc model.IndexedMessage) error {
 		Content:        doc.SearchableText(),
 		CreatedAtMs:    doc.CreatedAtMs,
 	}
-	body, err := json.Marshal(payload)
+	return a.update(ctx, doc.MsgID, payload)
+}
+
+// Delete keeps only a recall marker. The OpenSearch _id already identifies the message.
+func (a *Adapter) Delete(ctx context.Context, msgID uint64) error {
+	return a.update(ctx, msgID, map[string]bool{"recalled": true})
+}
+
+// Both events replace the entire source until a recall wins. A conflict retry
+// rechecks the marker on the primary, including when both events race to create.
+func (a *Adapter) update(ctx context.Context, msgID uint64, doc any) error {
+	const replaceUnlessRecalled = `
+if (ctx._source.containsKey('recalled') && ctx._source.recalled == true) {
+    ctx.op = 'noop';
+} else {
+    ctx._source.clear();
+    ctx._source.putAll(params.doc);
+}`
+	body, err := json.Marshal(map[string]any{
+		"scripted_upsert": true,
+		"upsert":          map[string]any{},
+		"script": map[string]any{
+			"lang":   "painless",
+			"source": replaceUnlessRecalled,
+			"params": map[string]any{"doc": doc},
+		},
+	})
 	if err != nil {
-		return fmt.Errorf("search/opensearch: marshal doc %d: %w", doc.MsgID, err)
+		return fmt.Errorf("search/opensearch: marshal update for doc %d: %w", msgID, err)
 	}
 
-	endpoint := fmt.Sprintf("%s/%s/_doc/%d", a.baseURL, a.index, doc.MsgID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(body))
+	endpoint := fmt.Sprintf("%s/%s/_update/%d?retry_on_conflict=5", a.baseURL, a.index, msgID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("search/opensearch: build index request: %w", err)
+		return fmt.Errorf("search/opensearch: build update request for doc %d: %w", msgID, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("search/opensearch: index doc %d: %w", doc.MsgID, err)
+		return fmt.Errorf("search/opensearch: update doc %d: %w", msgID, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBody, _ := io.ReadAll(resp.Body)
-
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("search/opensearch: read update response for doc %d: %w", msgID, err)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("search/opensearch: index doc %d status %d: %s", doc.MsgID, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return fmt.Errorf("search/opensearch: update doc %d status %d: %s", msgID, resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 	return nil
-}
-
-// Delete removes a message document via DELETE /im_messages_v1/_doc/{msg_id} (404 treated as idempotent success).
-func (a *Adapter) Delete(ctx context.Context, msgID uint64) error {
-	endpoint := fmt.Sprintf("%s/%s/_doc/%d", a.baseURL, a.index, msgID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
-	if err != nil {
-		return fmt.Errorf("search/opensearch: build delete request: %w", err)
-	}
-
-	resp, err := a.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("search/opensearch: delete doc %d: %w", msgID, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
-		return nil
-	}
-	return fmt.Errorf("search/opensearch: delete doc %d status %d: %s", msgID, resp.StatusCode, strings.TrimSpace(string(respBody)))
 }
 
 // Search queries POST /im_messages_v1/_search with bool.should per-conversation (term + range seq > min_visible_seq)
@@ -232,6 +241,9 @@ func (a *Adapter) Search(ctx context.Context, req outbound.SearchStoreRequest) (
 		"size": limit + 1,
 		"query": map[string]any{
 			"bool": map[string]any{
+				"must_not": []map[string]any{
+					{"term": map[string]any{"recalled": true}},
+				},
 				"must": []map[string]any{
 					{
 						"multi_match": map[string]any{
@@ -315,6 +327,9 @@ func (a *Adapter) Search(ctx context.Context, req outbound.SearchStoreRequest) (
 
 	hits := make([]model.SearchHit, 0, len(rawHits))
 	for _, h := range rawHits {
+		if h.Source.Recalled {
+			continue
+		}
 		doc := model.IndexedMessage{
 			MsgID:          h.Source.MsgID,
 			ConversationID: h.Source.ConversationID,

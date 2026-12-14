@@ -15,6 +15,7 @@ type SearchStoreRequest struct {
 }
 
 // MessageIndexStore abstracts full-text message indexing and querying (OpenSearch or Memory fallback).
+// Delete records a terminal recall, even before the first Index. Later Index calls for that ID are no-ops.
 type MessageIndexStore interface {
 	Index(ctx context.Context, doc model.IndexedMessage) error
 	Delete(ctx context.Context, msgID uint64) error

@@ -2,7 +2,9 @@ package subscriber_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"math"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -17,16 +19,17 @@ import (
 type spyCommand struct {
 	indexed []model.IndexedMessage
 	deleted []uint64
+	err     error
 }
 
 func (s *spyCommand) IndexMessage(_ context.Context, doc model.IndexedMessage) error {
 	s.indexed = append(s.indexed, doc)
-	return nil
+	return s.err
 }
 
 func (s *spyCommand) DeleteMessage(_ context.Context, msgID uint64) error {
 	s.deleted = append(s.deleted, msgID)
-	return nil
+	return s.err
 }
 
 func mustMarshalEnvelope(t *testing.T, eventType string, payload proto.Message) []byte {
@@ -122,5 +125,38 @@ func TestMessageConsumer_AcceptedAndRecalled(t *testing.T) {
 	}
 	if len(spy.deleted) != 1 || spy.deleted[0] != 1001 {
 		t.Fatalf("expected deleted=[1001], got %+v", spy.deleted)
+	}
+}
+
+func TestMessageConsumer_RecallByIDAndRetry(t *testing.T) {
+	ctx := context.Background()
+	spy := &spyCommand{err: errors.New("index unavailable")}
+	consumer := subscriber.NewMessageConsumer(spy, nil)
+	recall := func(id uint64) kafka.Record {
+		return kafka.Record{
+			Topic: subscriber.TopicMessageRecalled,
+			Value: mustMarshalEnvelope(t, "im.message.recalled.v1", &eventsv1.MessageRecalledEvent{MsgId: id}),
+		}
+	}
+	if err := consumer.HandleRecord(ctx, recall(0)); err != nil || len(spy.deleted) != 0 {
+		t.Fatalf("zero ID reached the indexer: deleted=%v err=%v", spy.deleted, err)
+	}
+	rec := recall(math.MaxUint64)
+	if err := consumer.HandleRecord(ctx, rec); !errors.Is(err, spy.err) {
+		t.Fatalf("recall failure must reach Kafka: %v", err)
+	}
+	spy.err = nil
+	for range 2 {
+		if err := consumer.HandleRecord(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(spy.deleted) != 3 {
+		t.Fatalf("expected all recall attempts, got %v", spy.deleted)
+	}
+	for _, id := range spy.deleted {
+		if id != math.MaxUint64 {
+			t.Fatalf("truncated recall ID: %d", id)
+		}
 	}
 }
