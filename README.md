@@ -27,6 +27,7 @@
   - **双模式会话级 `Seq` 候选号**：支持 **Redis 原子递增 + MongoDB 冷启动安全恢复** 与 **MongoDB Leaf-Segment 双 Buffer 异步预取号段发号器**（`SEQ_ALLOCATOR_MODE=segment`，消耗达 80% 后台预取下一号段，不依赖 Redis 持久化）。[M5 消息事务](docs/architecture/08-message-consistency.md)按已提交会话尾序号校准候选值，避免重启或回滚引入空号。
   - **强事务 Outbox**：MongoDB 副本集（`rs0`）多文档 ACID 事务原子写入 `messages + outbox_events`，PG 业务域使用 `FOR UPDATE SKIP LOCKED` Outbox Relay 可靠投递 Kafka；
   - **Push + Pull 空洞自愈 & 三层幂等**：客户端自动检测 `seq > local_seq + 1` 并精准补拉缺失区间；`(sender_id, client_msg_id)` Redis + DB 唯一索引 + 消费端 `consumed_events` 实现全链路幂等。
+  - **[Web 消息恢复](docs/architecture/09-web-recovery.md)** 支持丢 ACK 后刷新重试、离线历史逐页保存，以及补齐空洞后更新已读进度。
 - **混合扩散群聊（Hybrid Fanout + 迟滞防抖）**：所有会话统一**单份消息落库**；普通群（≤ 500 人）写扩散 + 按网关合并 `BatchPush`，超大群（> 500 人，回切阈值 < 400 防抖）自动切读扩散，仅写单行 `group_timeline_meta` 并推送轻量 `SyncNotify`，未读数读时动态计算。
 - **全功能 IM 业务闭环**：
   - 多端同时在线自同步、同端互踢（`KickNotify`）、已读回执与多端红点实时清零；
@@ -118,7 +119,7 @@ im-ddd/
 │   └── grafana/              # 自动预置 Prometheus Datasource 与 12 面板 IM Overview Dashboard
 ├── scripts/                  # 数据库迁移与 13 进程一键启停脚本
 ├── tests/e2e/                # M1–M4 分布式端到端与真进程级 SIGKILL 故障演练测试套件
-└── .github/workflows/ci.yml  # 4-Job GitHub Actions CI（Go Race+Arch / Web / Compose / Docker Build）
+└── .github/workflows/        # 常规 CI 与独立集群可靠性回归
 ```
 
 ---
@@ -200,7 +201,20 @@ docker compose -f deployments/compose/docker-compose.infra.yml \
 make verify   # go vet + go test -race (含 7 项 archtest) + web typecheck/vitest/build
 ```
 
-### 2. M1–M4 分布式端到端与真进程级 `SIGKILL` 故障演练
+### 2. Web 浏览器回归
+
+启动本地双网关测试集群后运行。测试会注册账号，自动在 `15173` 端口启动 Vite。场景和预期结果见 [Web 消息重试与离线恢复](docs/architecture/09-web-recovery.md#复验步骤)。
+
+```bash
+cd web
+npm ci
+npx playwright install chromium
+npm run test:e2e
+```
+
+### 3. M1–M4 分布式端到端与真进程级 `SIGKILL` 故障演练
+
+在可中断的独立测试环境中，从仓库根目录运行。[Reliability 工作流](.github/workflows/reliability.yml) 在推送到 `main` 或手动触发时单独运行这组演练和浏览器回归。
 ```bash
 SEQ_ALLOCATOR_MODE=segment SEQ_SEGMENT_STEP=20 \
 GROUP_READ_FANOUT_THRESHOLD=3 GATEWAY_CHAOS_ENABLED=true ./scripts/dev-m1.sh up
@@ -209,7 +223,7 @@ make e2e      # 5/5 端到端套件（含真实 SIGKILL gateway-1 -> etcd 租约
 make chaos    # CLI 4 项分布式混沌演练清单（跨网关 / 并发幂等 / 服务端丢包补拉 / 断线切换）
 ```
 
-### 3. 本地实机压测基准（`cli-bench`，M5 调整前的历史样本）
+### 4. 本地实机压测基准（`cli-bench`，M5 调整前的历史样本）
 ```bash
 go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 ```
@@ -234,6 +248,7 @@ go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 6. [06. Web 前端架构与纯 TS IM SDK 内核设计](docs/architecture/06-frontend-architecture.md)
 7. [07. M5–M10 迭代路线图与验收计划](docs/architecture/07-iteration-roadmap.md)
 8. [08. 已提交消息的连续序号与幂等回执](docs/architecture/08-message-consistency.md)
+9. [09. Web 消息重试与离线恢复](docs/architecture/09-web-recovery.md)
 
 ---
 

@@ -83,7 +83,16 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 make m1-up
 make verify
 ```
 
-When modifying cross-service flows, gateway routing, fanout, or recovery paths, also run the distributed suites against a live local cluster:
+For Web recovery changes, run the [browser regression suite](docs/architecture/09-web-recovery.md) against a test cluster with both gateways running. It creates test accounts and starts Vite on port 15173.
+
+```bash
+cd web
+npm ci
+npx playwright install chromium
+npm run test:e2e
+```
+
+For cross-service flows, gateway routing, fanout, or recovery changes, also run the distributed suites from the repository root on a disposable cluster. The Go E2E suite kills a gateway process. The [Reliability workflow](.github/workflows/reliability.yml) provisions its own cluster on pushes to `main` and manual runs.
 
 ```bash
 # End-to-end M1–M4 suite (requires running infra + migrated DBs + local cluster)

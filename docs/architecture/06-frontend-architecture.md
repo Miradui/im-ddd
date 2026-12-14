@@ -12,7 +12,7 @@
 | 样式与交互 | Tailwind CSS v4 + Lucide Icons | 现代简洁聊天界面、暗/亮色主题、高定制效率 |
 | 状态管理 | Zustand | 细粒度订阅，高频消息到达时避免全树重渲染 |
 | 虚拟列表 | `@tanstack/react-virtual` | 支撑单会话数万条历史消息流畅滚动不卡顿 |
-| 本地持久化 | IndexedDB（Dexie.js） | 按 `user_id` 隔离本地消息与会话 `local_seq`，刷新页面秒开并支撑真正断点续传 |
+| 本地持久化 | IndexedDB（Dexie.js） | 按 `(user_id, device_id)` 隔离本地消息、待发请求和会话 `local_seq`，支持[刷新重试与断点续传](09-web-recovery.md) |
 | 协议编解码 | `@bufbuild/protobuf`（Protobuf-ES v2） | 与 Go 后端共享同一份 `api/proto/`，二进制 WebSocket 帧 100% 强类型对齐 |
 | 调试可观测 | 内置 **IM DevTools 调试抽屉** | 实时展示当前连接 `gateway_id`、`conn_id`、心跳 RTT、会话 `local_seq / server_max_seq / read_seq`、空洞补拉日志、模拟弱网/手动断连切换节点 |
 
@@ -33,7 +33,7 @@ web/
     │   │                          #   - Seq 空洞检测 (seq > local_seq + 1 自动触发 SyncRange 补拉)
     │   │                          #   - 大群 SyncNotify 合并节流拉取 (250ms debounce)
     │   │                          #   - 断线重连 Two-Phase Sync (先拉会话列表 -> 按需补拉消息)
-    │   ├── storage/               # IndexedDB 本地库（按 user_id 隔离：messages, conversations, pending_outbox）
+    │   ├── storage/               # 按用户和设备分库，包含 messages、conversations、pendingOutbox
     │   ├── api/                   # 控制面 HTTP REST Client（自动附带 JWT、401 RefreshToken 无感续签）
     │   └── im-client.ts           # 统一门面 IMClient（向外发射强类型事件供 Zustand 订阅）
     ├── stores/                    # 【应用状态层：Zustand 切片，消费 IMClient 事件】
