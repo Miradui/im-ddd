@@ -150,6 +150,8 @@ func (h *Handler) CreateGroup(ctx context.Context, cmd inbound.CreateGroupComman
 		cmd.OwnerID,
 		allMemberIDs,
 		group.MemberCount,
+		group.Version,
+		int16(group.FanoutMode),
 		now,
 	))
 	if group.FanoutMode == model.FanoutModeRead {
@@ -159,6 +161,7 @@ func (h *Handler) CreateGroup(ctx context.Context, cmd inbound.CreateGroupComman
 			int16(model.FanoutModeWrite),
 			int16(model.FanoutModeRead),
 			group.MemberCount,
+			group.Version,
 			now,
 		))
 	}
@@ -288,6 +291,8 @@ func (h *Handler) InviteMembers(ctx context.Context, cmd inbound.InviteMembersCo
 			cmd.OperatorID,
 			addedIDs,
 			group.MemberCount,
+			group.Version,
+			int16(group.FanoutMode),
 			now,
 		))
 		if modeChanged {
@@ -297,6 +302,7 @@ func (h *Handler) InviteMembers(ctx context.Context, cmd inbound.InviteMembersCo
 				int16(oldMode),
 				int16(newMode),
 				group.MemberCount,
+				group.Version,
 				now,
 			))
 		}
@@ -384,6 +390,8 @@ func (h *Handler) KickMember(ctx context.Context, cmd inbound.KickMemberCommand)
 			cmd.OperatorID,
 			[]uint64{cmd.TargetUserID},
 			group.MemberCount,
+			group.Version,
+			int16(group.FanoutMode),
 			now,
 		))
 		if modeChanged {
@@ -393,6 +401,7 @@ func (h *Handler) KickMember(ctx context.Context, cmd inbound.KickMemberCommand)
 				int16(oldMode),
 				int16(newMode),
 				group.MemberCount,
+				group.Version,
 				now,
 			))
 		}
@@ -468,6 +477,8 @@ func (h *Handler) LeaveGroup(ctx context.Context, cmd inbound.LeaveGroupCommand)
 			cmd.UserID,
 			[]uint64{cmd.UserID},
 			group.MemberCount,
+			group.Version,
+			int16(group.FanoutMode),
 			now,
 		))
 		if modeChanged {
@@ -477,6 +488,7 @@ func (h *Handler) LeaveGroup(ctx context.Context, cmd inbound.LeaveGroupCommand)
 				int16(oldMode),
 				int16(newMode),
 				group.MemberCount,
+				group.Version,
 				now,
 			))
 		}

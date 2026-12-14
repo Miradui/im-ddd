@@ -135,6 +135,30 @@ func (f *fakeOutbox) SaveEvents(_ context.Context, evs []ddd.DomainEvent) error 
 	return nil
 }
 
+func (f *fakeOutbox) checkChange(t *testing.T, groupID uint64, action string, version int64, count uint32, oldMode, mode model.FanoutMode) {
+	t.Helper()
+	wantEvents := 1
+	if oldMode != mode {
+		wantEvents++
+	}
+	if len(f.events) != wantEvents {
+		t.Fatalf("%s v%d: got %d events, want %d", action, version, len(f.events), wantEvents)
+	}
+	member, ok := f.events[0].(event.GroupMemberChangedDomainEvent)
+	if !ok || member.GroupID != groupID || member.Action != action || member.GroupVersion != version ||
+		member.MemberCount != count || member.FanoutMode != int16(mode) {
+		t.Fatalf("%s v%d: unexpected member event: %+v", action, version, f.events[0])
+	}
+	if oldMode != mode {
+		scale, ok := f.events[1].(event.GroupScaleModeChangedDomainEvent)
+		if !ok || scale.GroupID != groupID || scale.GroupVersion != version || scale.MemberCount != count ||
+			scale.OldMode != int16(oldMode) || scale.NewMode != int16(mode) {
+			t.Fatalf("%s v%d: unexpected scale event: %+v", action, version, f.events[1])
+		}
+	}
+	f.events = nil
+}
+
 type fakeNotifier struct{ count int }
 
 func (f *fakeNotifier) Notify() { f.count++ }
@@ -204,9 +228,7 @@ func TestGroupCommandLifecycleAndScaleEvents(t *testing.T) {
 	if g.MemberCount != 3 || g.FanoutMode != model.FanoutModeWrite {
 		t.Fatalf("expected 3 members WriteFanout, got count=%d mode=%v", g.MemberCount, g.FanoutMode)
 	}
-	if len(ob.events) != 1 {
-		t.Fatalf("expected 1 CREATED event, got %d", len(ob.events))
-	}
+	ob.checkChange(t, g.GroupID, event.ActionCreated, 1, 3, model.FanoutModeWrite, model.FanoutModeWrite)
 
 	// 2. Invite user 4 -> count=4 > 3 => triggers JOINED + GroupScaleModeChanged(Write->Read).
 	g, err = cmd.InviteMembers(ctx, inbound.InviteMembersCommand{
@@ -220,13 +242,7 @@ func TestGroupCommandLifecycleAndScaleEvents(t *testing.T) {
 	if g.MemberCount != 4 || g.FanoutMode != model.FanoutModeRead {
 		t.Fatalf("expected 4 members ReadFanout, got count=%d mode=%v", g.MemberCount, g.FanoutMode)
 	}
-	if len(ob.events) != 3 {
-		t.Fatalf("expected 3 total events (CREATED, JOINED, SCALE), got %d", len(ob.events))
-	}
-	scaleEv, ok := ob.events[2].(event.GroupScaleModeChangedDomainEvent)
-	if !ok || scaleEv.OldMode != int16(model.FanoutModeWrite) || scaleEv.NewMode != int16(model.FanoutModeRead) {
-		t.Fatalf("unexpected scale event: %+v", ob.events[2])
-	}
+	ob.checkChange(t, g.GroupID, event.ActionJoined, 2, 4, model.FanoutModeWrite, model.FanoutModeRead)
 
 	// 3. Owner cannot leave directly.
 	if err := cmd.LeaveGroup(ctx, inbound.LeaveGroupCommand{GroupID: g.GroupID, UserID: 1}); !errors.Is(err, model.ErrOwnerCannotLeave) {
@@ -237,9 +253,11 @@ func TestGroupCommandLifecycleAndScaleEvents(t *testing.T) {
 	if err := cmd.KickMember(ctx, inbound.KickMemberCommand{GroupID: g.GroupID, OperatorID: 1, TargetUserID: 4}); err != nil {
 		t.Fatalf("KickMember: %v", err)
 	}
+	ob.checkChange(t, g.GroupID, event.ActionKicked, 3, 3, model.FanoutModeRead, model.FanoutModeRead)
 	if err := cmd.LeaveGroup(ctx, inbound.LeaveGroupCommand{GroupID: g.GroupID, UserID: 3}); err != nil {
 		t.Fatalf("LeaveGroup(3): %v", err)
 	}
+	ob.checkChange(t, g.GroupID, event.ActionLeft, 4, 2, model.FanoutModeRead, model.FanoutModeRead)
 	gMid, _ := qry.GetGroup(ctx, g.GroupID)
 	if gMid.FanoutMode != model.FanoutModeRead {
 		t.Fatalf("at count=2 with hysteresis=2, expected still ReadFanout, got %v", gMid.FanoutMode)
@@ -248,6 +266,7 @@ func TestGroupCommandLifecycleAndScaleEvents(t *testing.T) {
 	if err := cmd.LeaveGroup(ctx, inbound.LeaveGroupCommand{GroupID: g.GroupID, UserID: 2}); err != nil {
 		t.Fatalf("LeaveGroup(2): %v", err)
 	}
+	ob.checkChange(t, g.GroupID, event.ActionLeft, 5, 1, model.FanoutModeRead, model.FanoutModeWrite)
 	gLow, _ := qry.GetGroup(ctx, g.GroupID)
 	if gLow.FanoutMode != model.FanoutModeWrite || gLow.MemberCount != 1 {
 		t.Fatalf("at count=1 (<2), expected WriteFanout, got count=%d mode=%v", gLow.MemberCount, gLow.FanoutMode)
@@ -261,12 +280,15 @@ func TestGroupCommandLifecycleAndScaleEvents(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("re-invite user 2: %v", err)
 	}
+	ob.checkChange(t, g.GroupID, event.ActionJoined, 6, 2, model.FanoutModeWrite, model.FanoutModeWrite)
 	if err := cmd.TransferOwner(ctx, inbound.TransferOwnerCommand{GroupID: g.GroupID, OwnerID: 1, NewOwnerID: 2}); err != nil {
 		t.Fatalf("TransferOwner: %v", err)
 	}
 	if err := cmd.LeaveGroup(ctx, inbound.LeaveGroupCommand{GroupID: g.GroupID, UserID: 1}); err != nil {
 		t.Fatalf("former owner should be able to leave after transfer: %v", err)
 	}
+	// Transferring ownership consumed version 7 without changing membership.
+	ob.checkChange(t, g.GroupID, event.ActionLeft, 8, 1, model.FanoutModeWrite, model.FanoutModeWrite)
 
 	// CheckCanSendGroup: user 1 (left) denied, user 2 (new owner) allowed even when mute_all=true.
 	if err := cmd.SetMuteAll(ctx, inbound.SetMuteAllCommand{GroupID: g.GroupID, OperatorID: 2, MuteAll: true}); err != nil {
@@ -277,5 +299,34 @@ func TestGroupCommandLifecycleAndScaleEvents(t *testing.T) {
 	}
 	if res, err := qry.CheckCanSendGroup(ctx, g.GroupID, 2); err != nil || !res.Allowed {
 		t.Fatalf("expected new owner 2 allowed during mute_all, got %+v, %v", res, err)
+	}
+}
+
+func TestGroupCreatedInReadFanoutAndScaledDownByKick(t *testing.T) {
+	ctx := context.Background()
+	groups := &memGroupRepo{byID: make(map[uint64]*model.Group)}
+	members := &memMemberRepo{byKey: make(map[memberKey]*model.GroupMember), groups: groups}
+	ob := &fakeOutbox{}
+	cmd := command.NewHandler(groups, members, nil, ob, nil, &seqIDGen{}, nil,
+		command.ScalingConfig{ReadFanoutThreshold: 3, WriteFanoutHysteresis: 2}, nil, nil)
+	g, err := cmd.CreateGroup(ctx, inbound.CreateGroupCommand{OwnerID: 1, Name: "Large", MemberIDs: []uint64{2, 3, 4}})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	ob.checkChange(t, g.GroupID, event.ActionCreated, 1, 4, model.FanoutModeWrite, model.FanoutModeRead)
+	for _, step := range []struct {
+		uid     uint64
+		version int64
+		count   uint32
+		mode    model.FanoutMode
+	}{
+		{4, 2, 3, model.FanoutModeRead},
+		{3, 3, 2, model.FanoutModeRead},
+		{2, 4, 1, model.FanoutModeWrite},
+	} {
+		if err := cmd.KickMember(ctx, inbound.KickMemberCommand{GroupID: g.GroupID, OperatorID: 1, TargetUserID: step.uid}); err != nil {
+			t.Fatalf("KickMember(%d): %v", step.uid, err)
+		}
+		ob.checkChange(t, g.GroupID, event.ActionKicked, step.version, step.count, model.FanoutModeRead, step.mode)
 	}
 }

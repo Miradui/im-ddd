@@ -14,14 +14,17 @@ import (
 
 func TestEncodeGroupEvents(t *testing.T) {
 	ts := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	const version int64 = 1<<32 + 7
 
 	memberEv := event.NewGroupMemberChangedDomainEvent(
 		"22222222-2222-2222-2222-222222222222",
 		9001,
-		event.ActionCreated,
+		event.ActionJoined,
 		1001,
-		[]uint64{1001, 1002},
-		2,
+		[]uint64{1002, 1003},
+		501,
+		version,
+		int16(model.FanoutModeRead),
 		ts,
 	)
 	rec, err := encodeDomainEvent(memberEv, "trace-grp-1")
@@ -39,7 +42,15 @@ func TestEncodeGroupEvents(t *testing.T) {
 	if err := proto.Unmarshal(env.GetPayload(), &memberPayload); err != nil {
 		t.Fatalf("unmarshal GroupMemberChangedEvent: %v", err)
 	}
-	if memberPayload.GetGroupId() != 9001 || memberPayload.GetAction() != "CREATED" || len(memberPayload.GetMemberIds()) != 2 {
+	if !proto.Equal(&memberPayload, &eventsv1.GroupMemberChangedEvent{
+		GroupId:      9001,
+		Action:       "JOINED",
+		OperatorId:   1001,
+		MemberIds:    []uint64{1002, 1003},
+		MemberCount:  501,
+		GroupVersion: version,
+		FanoutMode:   commonv1.FanoutMode_FANOUT_MODE_READ,
+	}) {
 		t.Fatalf("unexpected member payload: %+v", &memberPayload)
 	}
 
@@ -49,13 +60,14 @@ func TestEncodeGroupEvents(t *testing.T) {
 		int16(model.FanoutModeWrite),
 		int16(model.FanoutModeRead),
 		501,
+		version,
 		ts,
 	)
 	rec2, err := encodeDomainEvent(scaleEv, "trace-grp-2")
 	if err != nil {
 		t.Fatalf("encode GroupScaleModeChanged: %v", err)
 	}
-	if rec2.Topic != event.GroupEventsTopic || rec2.EventType != event.GroupScaleModeChangedType {
+	if rec2.Topic != event.GroupEventsTopic || rec2.PartitionKey != "9001" || rec2.EventType != event.GroupScaleModeChangedType {
 		t.Fatalf("unexpected scale record header: %+v", rec2)
 	}
 	var env2 eventsv1.EventEnvelope
@@ -66,7 +78,13 @@ func TestEncodeGroupEvents(t *testing.T) {
 	if err := proto.Unmarshal(env2.GetPayload(), &scalePayload); err != nil {
 		t.Fatalf("unmarshal GroupScaleModeChangedEvent: %v", err)
 	}
-	if scalePayload.GetOldMode() != commonv1.FanoutMode_FANOUT_MODE_WRITE || scalePayload.GetNewMode() != commonv1.FanoutMode_FANOUT_MODE_READ || scalePayload.GetMemberCount() != 501 {
+	if !proto.Equal(&scalePayload, &eventsv1.GroupScaleModeChangedEvent{
+		GroupId:      9001,
+		OldMode:      commonv1.FanoutMode_FANOUT_MODE_WRITE,
+		NewMode:      commonv1.FanoutMode_FANOUT_MODE_READ,
+		MemberCount:  501,
+		GroupVersion: version,
+	}) {
 		t.Fatalf("unexpected scale payload: %+v", &scalePayload)
 	}
 }

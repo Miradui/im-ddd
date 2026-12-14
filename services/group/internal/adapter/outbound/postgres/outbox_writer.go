@@ -51,20 +51,23 @@ func encodeDomainEvent(ev ddd.DomainEvent, traceID string) (outbox.Record, error
 	switch e := ev.(type) {
 	case event.GroupMemberChangedDomainEvent:
 		inner := &eventsv1.GroupMemberChangedEvent{
-			GroupId:     e.GroupID,
-			Action:      e.Action,
-			OperatorId:  e.OperatorID,
-			MemberIds:   e.MemberIDs,
-			MemberCount: e.MemberCount,
+			GroupId:      e.GroupID,
+			Action:       e.Action,
+			OperatorId:   e.OperatorID,
+			MemberIds:    e.MemberIDs,
+			MemberCount:  e.MemberCount,
+			GroupVersion: e.GroupVersion,
+			FanoutMode:   commonv1.FanoutMode(e.FanoutMode),
 		}
 		return wrapEnvelope(e.BaseEvent, event.GroupMemberChangedType, strconv.FormatUint(e.GroupID, 10), traceID, inner)
 
 	case event.GroupScaleModeChangedDomainEvent:
 		inner := &eventsv1.GroupScaleModeChangedEvent{
-			GroupId:     e.GroupID,
-			OldMode:     commonv1.FanoutMode(e.OldMode),
-			NewMode:     commonv1.FanoutMode(e.NewMode),
-			MemberCount: e.MemberCount,
+			GroupId:      e.GroupID,
+			OldMode:      commonv1.FanoutMode(e.OldMode),
+			NewMode:      commonv1.FanoutMode(e.NewMode),
+			MemberCount:  e.MemberCount,
+			GroupVersion: e.GroupVersion,
 		}
 		return wrapEnvelope(e.BaseEvent, event.GroupScaleModeChangedType, strconv.FormatUint(e.GroupID, 10), traceID, inner)
 
