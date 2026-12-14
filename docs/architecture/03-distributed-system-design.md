@@ -141,9 +141,25 @@ IM 不需要跨全系统的绝对物理时间排序，只需要**单个会话内
 ### 5.2 消息撤回（Recall）全链路
 1. 客户端发起 `RecallMessage(msg_id)` → `message-svc` 校验聚合不变量（身份/群角色/2 分钟时间窗）→ 更新 `status = RECALLED` 并写入 Outbox 事件 `message.recalled`。
 2. 异步三端联动：
-   - `delivery-svc` 实时向会话在线参与方推送 `RecallNotify(conv_id, msg_id, seq, operator_id)`，客户端即时替换本地气泡文案。
-   - `conversation-svc` 检查该会话 `last_msg_id == msg_id`，若是则刷新最后摘要为“撤回了一条消息”。
-   - `search-svc` 从 OpenSearch 删除对应文档，防止已撤回消息被重新搜出。
+   - `delivery-svc` 向在线参与方推送 `RecallNotify`。[Web 客户端](09-web-recovery.md)按会话和序号保存标记。原消息未到时，标记本身不推进连续水位。
+   - [会话服务](../../services/conversation/internal/usecase/command/conversation_handler.go)按 `(conversation_id, msg_id)` 保存撤回标记。撤回先到时，原消息仍按原规则推进序号和已读进度，摘要只写 `[消息已撤回]`。原消息先到时，仅更新仍指向它的个人或群摘要。首次撤回推进同步版本，即便原文与提示相同。重放同一撤回不再推进版本。
+   - [搜索服务](../../services/search/internal/adapter/outbound/opensearch/index_store.go)用原子脚本把文档替换为仅含 `recalled: true` 的标记。无论哪个事件先创建文档，后续接受事件都不能覆盖已有标记。搜索结果在索引刷新后收敛。内存后端只在进程存活期间保留索引和标记。
+
+接受和撤回分别来自两个 Kafka 主题。会话服务在同一 PostgreSQL 事务内记录消费结果、获取消息级事务锁、读写标记并更新摘要。默认 `READ COMMITTED` 下，取锁和查标记分两条语句执行，等待者能看到刚提交的结果。群聊先锁共享时间线，再锁个人行。个人设置、已读和清空使用共享锁，撤回最新消息取得排他行锁后才分配同步版本。大群无需为每个成员复制撤回记录，代价是群内个人更新会与时间线写入互相等待。
+
+`SyncMessagesByRange` 和 `GetMessagesByIDs` 返回撤回状态、原消息 ID、序号及撤回元数据，载荷为空。MongoDB 仍保留权威消息，撤回不负责物理删除媒体、备份或已下发副本。
+
+**升级与回放**。先应用 [002_message_recalls.sql](../../deployments/migrations/postgres/im_conversation/002_message_recalls.sql)，再切换消费者。建表不会回填旧标记。重建索引或重放旧接受事件前，先用保留的撤回事件恢复标记。旧版本已记录的 `event_id` 也能补写缺失标记。旧消费者可能直接写回原文，应避免混用。现阶段没有自动清理标记，保留期需要覆盖可重放历史。
+
+在专用测试集群中，启用 Compose 的 `search` 配置并等待 OpenSearch 就绪。以下用例自行创建和清理临时 PostgreSQL schema 和搜索索引。未设置测试地址时，相应用例会跳过。
+
+```bash
+M5_POSTGRES_DSN='postgres://im_user:im_pass@127.0.0.1:5432/im_conversation?sslmode=disable' \
+M5_OPENSEARCH_URL='http://127.0.0.1:9200' \
+go test -tags=integration -race -count=1 -v -run '^TestRecall' \
+  ./services/conversation/internal/adapter/outbound/postgres \
+  ./services/search/internal/adapter/outbound/opensearch
+```
 
 ---
 

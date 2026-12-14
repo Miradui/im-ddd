@@ -253,6 +253,8 @@ CREATE TABLE consumed_events (
 
 ### 4.3 PostgreSQL：`im_conversation` 库（核心域：用户会话与同步状态）
 
+除下列会话和时间线表外，[迁移 002](../../deployments/migrations/postgres/im_conversation/002_message_recalls.sql) 新增 `message_recalls`，以 `(conversation_id, msg_id)` 为联合主键。撤回可以先于会话行到达，因此不依赖个人会话外键。该表不保存正文。
+
 ```sql
 CREATE TABLE user_conversations (
   user_id          BIGINT       NOT NULL,
@@ -339,4 +341,5 @@ CREATE TABLE group_timeline_meta (
 - **OpenSearch 索引（`im_messages_v1`）**：
   - 文档主键：`msg_id`。
   - 字段：`conversation_id`（keyword）、`sender_id`（long）、`seq`（long）、`msg_type`（byte）、`content`（text，支持中文分词如 `ik_max_word` / `ngram`）、`created_at`（date）。
-  - 权限过滤铁律：查询 `SearchMessages` 前必须先从 `conversation-svc` 核验用户有权访问的目标 `conversation_id` 列表及每个会话对应的 `min_visible_seq`，在 ES/OpenSearch Bool Filter 中严格限定 `seq > min_visible_seq`；消费 `im.message.recalled` 时立即 `DELETE` 文档。
+  - 权限过滤铁律：查询 `SearchMessages` 前必须先从 `conversation-svc` 核验用户有权访问的目标 `conversation_id` 列表及每个会话对应的 `min_visible_seq`，在 ES/OpenSearch Bool Filter 中严格限定 `seq > min_visible_seq`。
+  - 撤回使用同一 `msg_id` 的持久化墓碑。`im.message.recalled` 先到时写入 `{ "recalled": true }`，接受事件后到或重放只能执行 no-op。查询显式排除墓碑，避免 OpenSearch 删除后迟到的接受事件重新建立正文。

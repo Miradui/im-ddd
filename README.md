@@ -31,7 +31,7 @@
 - **混合扩散群聊（Hybrid Fanout + 迟滞防抖）**：所有会话统一**单份消息落库**；普通群（≤ 500 人）写扩散 + 按网关合并 `BatchPush`，超大群（> 500 人，回切阈值 < 400 防抖）自动切读扩散，仅写单行 `group_timeline_meta` 并推送轻量 `SyncNotify`，未读数读时动态计算。
 - **全功能 IM 业务闭环**：
   - 多端同时在线自同步、同端互踢（`KickNotify`）、已读回执与多端红点实时清零；
-  - 消息撤回三端联动（2 分钟窗口/群主管理员权限 → 气泡即时替换 + 会话摘要刷新 + 搜索索引同步删除）；
+  - [消息撤回一致性](docs/architecture/03-distributed-system-design.md#52-消息撤回recall全链路)覆盖撤回先到、重复投递和刷新恢复。历史查询隐藏正文，会话与搜索服务保存撤回标记；
   - MinIO 预签名直传 + **SHA256 秒传命中复用** + 发送前 `VerifyMediaReady` ACL 校验；
   - CQRS 权限全文检索（支持 OpenSearch 与零依赖内置倒排引擎自动降级，查询前强制校验会话可见性与 `min_visible_seq`，零越权）；
   - 离线推送路由（全端离线且未免打扰触发 `im.push.offline`）与 Gateway 单连接令牌桶限流（429）+ 256 帧有界下行背压保护。
@@ -151,6 +151,8 @@ cd web && npm install && npm run dev
 ```
 
 常用运维命令：`make m1-status`（查看 13 进程状态）、`make m1-down`（优雅停止）、`make verify`（全仓静态检查+单测+构建）。
+
+已有开发集群升级到 M5.5 时，先执行 `make migrate` 创建 `im_conversation.message_recalls`，再用 `make m1-down` 和 `make m1-up` 重启服务。只执行 `make m1-up` 会跳过仍在运行的旧进程。旧事件回放和索引重建的注意事项见[撤回设计](docs/architecture/03-distributed-system-design.md#52-消息撤回recall全链路)。
 
 ### 方式二：全容器化一键部署（Docker Compose）
 
