@@ -15,7 +15,7 @@ im-ddd/
 ├── web/                # React 19 + TypeScript + Vite + Tailwind + Zustand + IndexedDB SPA
 ├── deployments/        # Dockerfiles, Compose stacks, DB migrations, Prometheus & Grafana
 ├── scripts/            # Migration runner & local 13-process orchestrator
-└── tests/e2e/          # M1–M4 distributed end-to-end & SIGKILL failover tests
+└── tests/e2e/          # M1–M5 distributed end-to-end & SIGKILL failover tests
 ```
 
 ## Architecture Rules (Clean + Hexagonal DDD)
@@ -95,7 +95,13 @@ npm run test:e2e
 For cross-service flows, gateway routing, fanout, or recovery changes, also run the distributed suites from the repository root on a disposable cluster. The Go E2E suite kills a gateway process. The [Reliability workflow](.github/workflows/reliability.yml) provisions its own cluster on pushes to `main` and manual runs.
 
 ```bash
-# End-to-end M1–M4 suite (requires running infra + migrated DBs + local cluster)
+# Start fresh service processes after migrating the disposable cluster.
+# Three members must retain the previous mode in both directions.
+SEQ_ALLOCATOR_MODE=segment SEQ_SEGMENT_STEP=20 \
+GROUP_READ_FANOUT_THRESHOLD=3 GROUP_WRITE_FANOUT_HYSTERESIS=3 \
+GATEWAY_CHAOS_ENABLED=true make m1-up
+
+# End-to-end M1–M5 suite, including two group fanout round trips
 make e2e
 
 # 4-scenario distributed chaos drill (cross-gw, idempotency, drop-seq recovery, reconnect)

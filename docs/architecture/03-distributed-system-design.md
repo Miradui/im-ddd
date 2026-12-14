@@ -120,12 +120,18 @@ IM 不需要跨全系统的绝对物理时间排序，只需要**单个会话内
 | 会话类型 | 阈值与模式 | 消息正文存储 | 会话视图与未读更新 | 实时推送策略 |
 | --- | --- | --- | --- | --- |
 | **单聊（C2C）** | 固定 `WriteFanout` | `messages` 表存 1 份 | 异步更新收发双方 2 行 `user_conversations` | 定向推送给对方全部在线设备 + 发送者其他在线设备 |
-| **普通群** | 成员 ≤ 500 人<br>`WriteFanout` | `messages` 表存 1 份（**绝不复制 N 份消息体**） | 异步分批（每批 100 人）更新群成员的 `user_conversations`（`max_seq` / `unread_count` / 摘要） | 查 Redis 群成员集合 → 批量查 Presence → 按 `gateway_id` 合并为 `BatchPush` 下发完整消息体 |
-| **超大群 / 频道** | 成员 > 500 人<br>`ReadFanout` | `messages` 表存 1 份 | **不写个人表**！仅更新 1 行群级元数据 `group_timeline_meta(max_seq, last_preview)`；未读数读时动态计算 `group_max_seq - user.read_seq` | ① `delivery-svc` 仅推送轻量通知帧 `SyncNotify(conv_id, max_seq)`（或仅推给当前处于活跃群聊页的在线订阅者）；<br>② 客户端做 200~500ms 合并节流后主动 `SyncMessages` 批量拉取，避免瞬时惊群 |
+| **普通群** | 创建时 ≤ 500 人或回落至 < 400 人<br>`WriteFanout` | `messages` 表存 1 份 | 更新群时间线，按每批 100 人更新成员的 `user_conversations` | 按 `gateway_id` 合并为 `BatchPush`，下发完整消息 `PushMsg` |
+| **大群** | 超过 500 人后，直到低于 400 人<br>`ReadFanout` | `messages` 表存 1 份 | 推进群时间线和发送者已读进度，其他成员查询时动态计算未读数 | `delivery-svc` 推送轻量 `SyncNotify`，客户端补拉消息 |
 
 ### 扩散模式动态切换与迟滞防抖
 - 阈值采用**迟滞区间（Hysteresis）**：成员数 `> 500` 触发 `GroupScaleModeChanged(WriteFanout -> ReadFanout)`；只有当成员数降至 `< 400` 才切回 `WriteFanout`，防止在 500 人边界频繁加退群导致模式抖动。
-- 模式升级时，`conversation-svc` 将当前群最新 `max_seq` 写入 `group_timeline_meta`，后续拉取会话列表无缝切入动态未读计算，历史 `read_seq` 完整保留。
+- `group-svc` 在同一次变更的成员事件和切换事件上写入相同的 `group_version`，成员事件也携带变更后的模式。群版本可跳号。会话服务分别跟踪群模式和每个成员的版本，同版本的两类事件可按任意顺序处理。迟到的其他成员事件仍可生效。
+- `delivery-svc` 按发送时的模式选推送帧。`conversation-svc` 仅在首次建立时间线时用消息中的模式初始化。后续消息在事务内先锁群时间线，再按当前模式更新会话。写扩散核对成员目录，入群时从共享时间线补齐摘要和已记录的自发已读进度。读扩散保留个人已读、清空水位和设置，切回写扩散时补齐最新序号、摘要和未读数。
+- 切换本身会推进同步版本。新消息推进群摘要或撤回最新消息时，共享时间线的 `revision` 递增。读扩散下，个人同步版本加上该成员上次更新以来的时间线变更次数，再与共享时间戳的微秒值取较大者。个人更新从这个版本继续递增，并记录当前 `revision`。这样即使节点时钟有偏差，个人置顶也不会抬高其他成员的同步游标。
+
+**旧库升级**。先执行 [003_group_fanout.sql](../../deployments/migrations/postgres/im_conversation/003_group_fanout.sql)，再启动新消费者。旧群的 `fanout_mode` 初始为空。首次处理群成员、模式或消息接受事件时，消费者通过 `GetGroup` 和 `ListGroupMembers` 核对模式和成员，清除已离群的旧行，补齐缺失的在群成员。两次查询共用超时，群 ID、模式、人数或成员 ID 异常会使事务回滚。这两次 RPC 不提供跨服务原子快照，期间发生的成员变更仍由事件收敛。版本为 0 的历史事件缺少排序信息，升级前宜先处理积压，避免新旧消费者混跑。
+
+**复验**。[双网关测试](../../tests/e2e/m5_fanout_test.go)将上下阈值都设为 3，按 `3 → 4 → 3 → 2` 连跑两轮。人数为 3 时分别保留写、读模式。在下一条消息到来之前先检查切换的增量同步，再校验推送帧、消息历史、摘要、已读、未读、置顶和清空水位。此测试验证边界行为，实际大群容量另行压测。
 
 ---
 
@@ -156,7 +162,7 @@ IM 不需要跨全系统的绝对物理时间排序，只需要**单个会话内
 ```bash
 M5_POSTGRES_DSN='postgres://im_user:im_pass@127.0.0.1:5432/im_conversation?sslmode=disable' \
 M5_OPENSEARCH_URL='http://127.0.0.1:9200' \
-go test -tags=integration -race -count=1 -v -run '^TestRecall' \
+go test -tags=integration -race -count=1 -v -run '^Test(Recall|Fanout)' \
   ./services/conversation/internal/adapter/outbound/postgres \
   ./services/search/internal/adapter/outbound/opensearch
 ```

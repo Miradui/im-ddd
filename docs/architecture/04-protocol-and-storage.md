@@ -255,6 +255,8 @@ CREATE TABLE consumed_events (
 
 除下列会话和时间线表外，[迁移 002](../../deployments/migrations/postgres/im_conversation/002_message_recalls.sql) 新增 `message_recalls`，以 `(conversation_id, msg_id)` 为联合主键。撤回可以先于会话行到达，因此不依赖个人会话外键。该表不保存正文。
 
+[迁移 003](../../deployments/migrations/postgres/im_conversation/003_group_fanout.sql) 增加群成员查询索引和时间线变更计数。`group_member_versions` 按 `(conversation_id, user_id)` 记录成员版本、是否在群及 `self_read_seq`。离群后保留该记录，用于识别迟到的成员事件，并处理自发消息早于入群事件的情况。
+
 ```sql
 CREATE TABLE user_conversations (
   user_id          BIGINT       NOT NULL,
@@ -273,15 +275,19 @@ CREATE TABLE user_conversations (
   last_msg_preview VARCHAR(512) NOT NULL DEFAULT '',
   last_msg_at      TIMESTAMPTZ  NULL,
   sync_version     BIGINT       NOT NULL, -- 用户级增量版本号，支撑 SyncConversations
+  group_revision   BIGINT       NOT NULL DEFAULT 0, -- 上次个人更新时的群时间线变更计数
   updated_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
   PRIMARY KEY (user_id, conversation_id)
 );
 CREATE INDEX idx_user_conv_sync ON user_conversations (user_id, sync_version);
 CREATE INDEX idx_user_conv_sort ON user_conversations (user_id, is_pinned DESC, last_msg_at DESC);
 
--- 大群读扩散共享元数据（全群仅 1 行，彻底避免大群写放大）
+-- 两种群扩散模式共用时间线，每群一行
 CREATE TABLE group_timeline_meta (
   conversation_id  VARCHAR(64)  PRIMARY KEY,
+  fanout_mode      SMALLINT     CHECK (fanout_mode IN (1, 2)), -- NULL 表示旧群待校准
+  fanout_version   BIGINT       NOT NULL DEFAULT 0,
+  revision         BIGINT       NOT NULL DEFAULT 0, -- 共享消息摘要变更次数
   max_seq          BIGINT       NOT NULL DEFAULT 0,
   last_msg_id      BIGINT       NOT NULL DEFAULT 0,
   last_msg_preview VARCHAR(512) NOT NULL DEFAULT '',

@@ -119,7 +119,7 @@ classDiagram
     - `ClearHistory(currentMaxSeq Seq)`：推进 `MinVisibleSeq = max(MinVisibleSeq, currentMaxSeq)`，单向隐藏历史而不影响对方。
     - `Pin(bool)` / `Mute(bool)` / `UpdateDraft(string)`。
 - **独立读模型与大群未读计算**：
-  - 对于 `FanoutMode == ReadFanout` 的大群，`conversation-svc` 维护一份群级轻状态表/缓存 `GroupTimelineMeta(conversation_id -> max_seq, last_msg_preview)`；查询用户的会话列表时，将用户 `UserConversation.read_seq` 与 `GroupTimelineMeta.max_seq` 合并动态计算未读数 `min(max_seq - read_seq, 999+)`，**完全避免大群每条消息更新数万行 `user_conversations` 表**。
+  - 两种群扩散模式都维护 `GroupTimelineMeta`。读扩散时，`conversation-svc` 只推进共享摘要和发送者进度，查询时按有效 `max_seq` 与个人 `read_seq` 计算未读数，无需逐条更新全群会话。模式切换和成员事件的版本规则见[混合扩散设计](03-distributed-system-design.md#扩散模式动态切换与迟滞防抖)。
 
 ---
 
