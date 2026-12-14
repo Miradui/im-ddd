@@ -18,6 +18,7 @@ jobs:
         shell: bash
     env:
       COMPOSE_PROJECT_NAME: reliability-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_PROFILES: search
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +48,9 @@ jobs:
         run: |
           make infra-up
           make migrate
+          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused \
+            'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=60s' \
+            | jq -e '.status == "yellow" or .status == "green"'
 
       - name: Build and start the dual-gateway cluster
         id: cluster
@@ -56,7 +60,27 @@ jobs:
           SEQ_SEGMENT_STEP: '20'
           GROUP_READ_FANOUT_THRESHOLD: '3'
           GATEWAY_CHAOS_ENABLED: 'true'
-        run: make m1-up
+        run: |
+          make m1-up
+          grep -q '"backend":"opensearch"' .run/logs/search-svc.log
+
+      - name: PostgreSQL and OpenSearch recall integration (race)
+        timeout-minutes: 5
+        env:
+          M5_POSTGRES_DSN: 'postgres://im_user:im_pass@127.0.0.1:5432/im_conversation?sslmode=disable'
+          M5_OPENSEARCH_URL: 'http://127.0.0.1:9200'
+        run: |
+          log="$RUNNER_TEMP/recall.log"
+          go test -tags=integration -race -count=1 -v -run '^TestRecall' \
+            ./services/conversation/internal/adapter/outbound/postgres \
+            ./services/search/internal/adapter/outbound/opensearch | tee "$log"
+          if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
+          for scenario in ConcurrentProjection LateFirstInsertPreservesNewerMessage LegacyEventReplay ReadFanoutDelta RollbackAndRetry OpenSearchReplay; do
+            grep -q "^--- PASS: TestRecall${scenario} " "$log" || {
+              echo "::error::Missing recall integration pass for $scenario"
+              exit 1
+            }
+          done
 
       - name: MongoDB and Redis sequence integration (race)
         timeout-minutes: 10
@@ -109,7 +133,8 @@ jobs:
             (([
               "lost ACK survives reload and retries with one committed message",
               "repairs a missing push and reconnects to the other gateway",
-              "cold start drains twenty history pages and reuses the saved cursor"
+              "cold start drains twenty history pages and reuses the saved cursor",
+              "recall remains terminal across stale history, search, refresh and the conversation preview"
             ] - [.suites[].specs[] | select(.tests[] | .status == "expected" and .results[-1].status == "passed") | .title]) == [])
           ' "$PLAYWRIGHT_JSON_OUTPUT_FILE"
 

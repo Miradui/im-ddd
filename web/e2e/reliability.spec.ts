@@ -191,3 +191,127 @@ test('cold start drains twenty history pages and reuses the saved cursor', async
   await expect.poll(() => localState(page)).toEqual(expected);
   expect(starts).toHaveLength(20);
 });
+
+test('recall remains terminal across stale history, search, refresh and the conversation preview', async ({ page, browser, baseURL }) => {
+  const peer = await browser.newPage({ baseURL });
+  let replay: (() => void) | undefined;
+  let recallDelivered = false;
+  await peer.routeWebSocket(/\/ws-gw[12]$/, (socket) => {
+    const server = socket.connectToServer();
+    server.onMessage((data) => {
+      if (typeof data !== 'string') {
+        const { command } = fromBinary(FrameSchema, data);
+        if (command === Command.PUSH_MSG && !recallDelivered) {
+          replay = () => socket.send(data);
+          return;
+        }
+        if (command === Command.RECALL_NOTIFY) recallDelivered = true;
+      }
+      socket.send(data);
+    });
+  });
+  const alice = await register(page, 'gw-1');
+  const bob = await register(peer, 'gw-2');
+  await openChat(page, bob);
+  await openChat(peer, alice);
+
+  const token = `recall${randomUUID().replaceAll('-', '')}`;
+  await send(page, token);
+  await expect.poll(() => Boolean(replay)).toBe(true);
+  const conversationId = await page.evaluate(async () => {
+    const modulePath = '/src/core/runtime.ts';
+    const { getIMClient } = await import(modulePath);
+    return (await getIMClient().getDatabase()!.getAllConversations())[0]?.conversationId ?? '';
+  });
+  expect(conversationId).toMatch(/^c2c:/);
+  const bubble = page.locator('.group\\/msg').filter({ hasText: token });
+  await expect(bubble).toHaveCount(1);
+  const state = () => peer.evaluate(async () => {
+    const modulePath = '/src/core/runtime.ts';
+    const { getIMClient } = await import(modulePath);
+    const db = getIMClient().getDatabase();
+    const [markers, messages, conversations] = await Promise.all([
+      db.getAllRecalls(), db.messages.toArray(), db.getAllConversations(),
+    ]);
+    return { markers, messages, local: conversations[0]?.localSeq ?? 0, preview: conversations[0]?.lastMessagePreview };
+  });
+  const rawSearch = () => peer.evaluate(async (q) => {
+    const modulePath = '/src/core/runtime.ts';
+    const { getHttpClient } = await import(modulePath);
+    return (await getHttpClient().searchMessages({ q })).hits ?? [];
+  }, token);
+  // Wait for the actual search index to refresh before testing the live modal.
+  await expect.poll(rawSearch).toHaveLength(1);
+  const staleHistory = await peer.evaluate(async (id) => {
+    const modulePath = '/src/core/runtime.ts';
+    const { getHttpClient } = await import(modulePath);
+    return getHttpClient().syncMessages(id, 1, 1, 50);
+  }, conversationId);
+  expect(staleHistory.messages).toMatchObject([{ seq: 1, text: token }]);
+  const msgId = staleHistory.messages[0].msg_id;
+
+  const openSearch = async (target: Page) => {
+    await target.locator('button[title^="全局历史消息搜索"]').click();
+    return target.getByRole('dialog');
+  };
+  const search = await openSearch(peer);
+  const query = search.getByPlaceholder('搜索全部会话的历史消息、文件名...');
+  await query.fill(token);
+  await expect(search.getByRole('listitem')).toContainText(token);
+
+  await bubble.hover();
+  await bubble.getByRole('button', { name: '撤回' }).click();
+  await expect(page.locator('main').getByText('你撤回了一条消息')).toBeVisible();
+  await expect.poll(() => recallDelivered).toBe(true);
+  const markers = [{ conversationId, msgId, seq: 1 }];
+  await expect.poll(state).toMatchObject({ markers, messages: [], local: 0 });
+  await expect(search.getByRole('listitem')).toHaveCount(0);
+  await query.press('Escape');
+  replay!();
+  replay!();
+  const terminal = {
+    markers, messages: [{ msgId, seq: 1, status: 'recalled', payloadJson: '{}' }], local: 1, preview: '[消息已撤回]',
+  };
+  await expect.poll(state).toMatchObject(terminal);
+  await expect(peer.locator('main').getByText('对方撤回了一条消息')).toBeVisible();
+  await expect(page.locator('main').getByText(token, { exact: true })).toHaveCount(0);
+  await expect(peer.locator('main').getByText(token, { exact: true })).toHaveCount(0);
+
+  const history = await peer.evaluate(async (id) => {
+    const modulePath = '/src/core/runtime.ts';
+    const { getHttpClient } = await import(modulePath);
+    return getHttpClient().syncMessages(id, 1, 0, 50);
+  }, conversationId);
+  expect(history.messages).toHaveLength(1);
+  expect(history.messages[0]).toMatchObject({ msg_id: msgId, seq: 1, status: 2, recalled_by: expect.any(String) });
+  expect(JSON.stringify(history)).not.toContain(token);
+  await expect.poll(rawSearch).toHaveLength(0);
+  await expect.poll(() => peer.evaluate(async () => {
+    const modulePath = '/src/core/runtime.ts';
+    const { getHttpClient } = await import(modulePath);
+    return (await getHttpClient().syncConversations()).conversations;
+  })).toMatchObject([{ conversation_id: conversationId, max_seq: 1, last_msg_preview: '[消息已撤回]' }]);
+
+  for (const target of [page, peer]) {
+    const dialog = await openSearch(target);
+    await dialog.getByPlaceholder('搜索全部会话的历史消息、文件名...').fill(token);
+    await expect(dialog.getByText(`未找到包含「${token}」的消息`)).toBeVisible({ timeout: 20_000 });
+    await target.keyboard.press('Escape');
+  }
+
+  await peer.reload();
+  await connected(peer, 'gw-2');
+  await openChat(peer, alice);
+  await peer.route('**/api/v1/conversations/*/messages?*', (route) => route.fulfill({ json: staleHistory }));
+  const replayed = await peer.evaluate(async (id) => {
+    const modulePath = '/src/core/runtime.ts';
+    const { getIMClient } = await import(modulePath);
+    return getIMClient().pullMessageRange(id, 1, 1, 'manual');
+  }, conversationId);
+  expect(replayed).toMatchObject([{ msgId, seq: 1, status: 'recalled', text: '' }]);
+  await expect.poll(state).toMatchObject(terminal);
+  await expect(peer.locator('main').getByText('对方撤回了一条消息')).toBeVisible();
+  await expect(peer.locator('main').getByText(token, { exact: true })).toHaveCount(0);
+  await expect(peer.getByRole('listitem').getByText('[消息已撤回]', { exact: true })).toBeVisible();
+  await peer.close();
+});
