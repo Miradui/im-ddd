@@ -173,3 +173,92 @@ func TestServer_RPCsAndErrorMapping(t *testing.T) {
 		t.Fatalf("unexpected getResp: %+v", getResp)
 	}
 }
+
+func TestServer_MessageQueriesRedactRecalledPayloads(t *testing.T) {
+	ctx := context.Background()
+	textBytes, err := proto.Marshal(&commonv1.MessagePayload{
+		Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: "recalled text"}},
+		Ext:  map[string]string{"preview": "recalled preview"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	views := []inbound.MessageView{
+		{
+			MsgID: 501, ConversationID: "grp:77", ConvType: model.ConvTypeGroup, Seq: 13,
+			SenderID: 1001, ClientMsgID: "cli-1", MsgType: model.MsgTypeText, PayloadBytes: textBytes,
+			Status: model.MsgStatusRecalled, RecalledBy: 3001, RecalledAtMs: 1700000013000, CreatedAtMs: 1700000001000,
+		},
+		{
+			MsgID: 502, ConversationID: "grp:77", ConvType: model.ConvTypeGroup, Seq: 14,
+			SenderID: 2001, ClientMsgID: "cli-2", MsgType: model.MsgTypeImage,
+			Payload: model.MessagePayload{
+				Image: &model.ImageBody{MediaID: "media-id", Width: 640, Height: 480, MimeType: "image/png", SizeBytes: 4096},
+				Ext:   map[string]string{"thumbnail": "thumbnail-id"},
+			},
+			Status: model.MsgStatusRecalled, RecalledBy: 2001, RecalledAtMs: 1700000021000, CreatedAtMs: 1700000002000,
+		},
+		{
+			MsgID: 503, ConversationID: "grp:77", ConvType: model.ConvTypeGroup, Seq: 15,
+			SenderID: 1001, ClientMsgID: "cli-3", MsgType: model.MsgTypeText,
+			Payload: model.MessagePayload{Text: &model.TextBody{Content: "visible"}},
+			Status:  model.MsgStatusNormal, CreatedAtMs: 1700000003000,
+		},
+	}
+
+	srv := inboundgrpc.NewServer(
+		nil, nil,
+		&stubSyncUC{fn: func(context.Context, inbound.SyncMessagesByRangeQuery) (*inbound.SyncMessagesByRangeResult, error) {
+			return &inbound.SyncMessagesByRangeResult{Messages: views}, nil
+		}},
+		&stubGetByIDsUC{fn: func(context.Context, inbound.GetMessagesByIDsQuery) (*inbound.GetMessagesByIDsResult, error) {
+			return &inbound.GetMessagesByIDsResult{Messages: views}, nil
+		}},
+		nil,
+	)
+
+	assertMessages := func(t *testing.T, items []*commonv1.MessageItem) {
+		t.Helper()
+		if len(items) != len(views) {
+			t.Fatalf("got %d messages, want %d", len(items), len(views))
+		}
+		for i, v := range views {
+			want := &commonv1.MessageItem{
+				MsgId:          v.MsgID,
+				ConversationId: v.ConversationID,
+				ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_GROUP,
+				Seq:            v.Seq,
+				SenderId:       v.SenderID,
+				ClientMsgId:    v.ClientMsgID,
+				MsgType:        commonv1.MessageType(v.MsgType),
+				Payload:        &commonv1.MessagePayload{},
+				Status:         commonv1.MessageStatus(v.Status),
+				RecalledBy:     v.RecalledBy,
+				RecalledAtMs:   v.RecalledAtMs,
+				CreatedAtMs:    v.CreatedAtMs,
+			}
+			if v.Status == model.MsgStatusNormal {
+				want.Payload.Body = &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: "visible"}}
+			}
+			if !proto.Equal(items[i], want) {
+				t.Errorf("message %d: got %v, want %v", i, items[i], want)
+			}
+		}
+	}
+	t.Run("SyncMessagesByRange", func(t *testing.T) {
+		resp, err := srv.SyncMessagesByRange(ctx, &messagev1.SyncMessagesByRangeRequest{
+			UserId: 1001, ConversationId: "grp:77", FromSeq: 13,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertMessages(t, resp.Messages)
+	})
+	t.Run("GetMessagesByIDs", func(t *testing.T) {
+		resp, err := srv.GetMessagesByIDs(ctx, &messagev1.GetMessagesByIDsRequest{MsgIds: []uint64{501, 502, 503}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertMessages(t, resp.Messages)
+	})
+}

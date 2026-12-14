@@ -286,6 +286,9 @@ func toProtoMessageItems(views []inbound.MessageView) ([]*commonv1.MessageItem, 
 }
 
 func viewToProtoPayload(v inbound.MessageView) (*commonv1.MessagePayload, error) {
+	if v.Status == model.MsgStatusRecalled {
+		return &commonv1.MessagePayload{}, nil
+	}
 	if len(v.PayloadBytes) > 0 {
 		pb := &commonv1.MessagePayload{}
 		if err := proto.Unmarshal(v.PayloadBytes, pb); err != nil {
