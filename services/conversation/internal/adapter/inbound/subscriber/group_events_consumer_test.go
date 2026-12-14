@@ -37,11 +37,13 @@ func TestGroupEventsConsumer_DispatchAndPoisonTolerance(t *testing.T) {
 
 	// 1. GroupMemberChangedEvent (CREATED)
 	memberPayload, err := proto.Marshal(&eventsv1.GroupMemberChangedEvent{
-		GroupId:     90001,
-		Action:      "CREATED",
-		OperatorId:  1001,
-		MemberIds:   []uint64{1001, 1002, 1003},
-		MemberCount: 3,
+		GroupId:      90001,
+		Action:       "CREATED",
+		OperatorId:   1001,
+		MemberIds:    []uint64{1001, 1002, 1003},
+		MemberCount:  3,
+		GroupVersion: 9,
+		FanoutMode:   commonv1.FanoutMode_FANOUT_MODE_READ,
 	})
 	if err != nil {
 		t.Fatalf("marshal member event: %v", err)
@@ -60,16 +62,20 @@ func TestGroupEventsConsumer_DispatchAndPoisonTolerance(t *testing.T) {
 	if len(spy.memberCmds) != 1 || spy.memberCmds[0].GroupID != 90001 || spy.memberCmds[0].Action != "CREATED" || len(spy.memberCmds[0].MemberIDs) != 3 {
 		t.Fatalf("unexpected memberCmds: %+v", spy.memberCmds)
 	}
+	if spy.memberCmds[0].GroupVersion != 9 || spy.memberCmds[0].FanoutMode != model.FanoutModeRead {
+		t.Fatalf("missing group projection state: %+v", spy.memberCmds[0])
+	}
 	if spy.memberCmds[0].ConsumerGroup != subscriber.GroupEventsConsumerGroupName {
 		t.Fatalf("unexpected consumer group: %q", spy.memberCmds[0].ConsumerGroup)
 	}
 
 	// 2. GroupScaleModeChangedEvent (WRITE -> READ)
 	scalePayload, err := proto.Marshal(&eventsv1.GroupScaleModeChangedEvent{
-		GroupId:     90001,
-		OldMode:     commonv1.FanoutMode_FANOUT_MODE_WRITE,
-		NewMode:     commonv1.FanoutMode_FANOUT_MODE_READ,
-		MemberCount: 501,
+		GroupId:      90001,
+		OldMode:      commonv1.FanoutMode_FANOUT_MODE_WRITE,
+		NewMode:      commonv1.FanoutMode_FANOUT_MODE_READ,
+		MemberCount:  501,
+		GroupVersion: 11,
 	})
 	if err != nil {
 		t.Fatalf("marshal scale event: %v", err)
@@ -85,7 +91,7 @@ func TestGroupEventsConsumer_DispatchAndPoisonTolerance(t *testing.T) {
 	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.GroupEventsTopic, Value: env2}); err != nil {
 		t.Fatalf("HandleRecord scale_mode_changed failed: %v", err)
 	}
-	if len(spy.scaleCmds) != 1 || spy.scaleCmds[0].OldMode != model.FanoutModeWrite || spy.scaleCmds[0].NewMode != model.FanoutModeRead {
+	if len(spy.scaleCmds) != 1 || spy.scaleCmds[0].GroupVersion != 11 || spy.scaleCmds[0].OldMode != model.FanoutModeWrite || spy.scaleCmds[0].NewMode != model.FanoutModeRead {
 		t.Fatalf("unexpected scaleCmds: %+v", spy.scaleCmds)
 	}
 

@@ -11,6 +11,7 @@ import (
 	eventsv1 "github.com/hxf/im-ddd/api/gen/go/events/v1"
 	"github.com/hxf/im-ddd/pkg/mq/kafka"
 	"github.com/hxf/im-ddd/pkg/obs"
+	"github.com/hxf/im-ddd/services/conversation/internal/domain/model"
 	"github.com/hxf/im-ddd/services/conversation/internal/usecase/port/inbound"
 )
 
@@ -78,6 +79,8 @@ func (c *GroupEventsConsumer) HandleRecord(ctx context.Context, rec kafka.Record
 		copy(memberIDs, ev.GetMemberIds())
 
 		cmd := inbound.HandleGroupMemberChangedCommand{
+			GroupVersion:  ev.GetGroupVersion(),
+			FanoutMode:    model.FanoutMode(ev.GetFanoutMode()),
 			EventID:       eventUUID,
 			ConsumerGroup: GroupEventsConsumerGroupName,
 			GroupID:       ev.GetGroupId(),
@@ -109,11 +112,12 @@ func (c *GroupEventsConsumer) HandleRecord(ctx context.Context, rec kafka.Record
 		}
 
 		cmd := inbound.HandleGroupScaleModeChangedCommand{
+			GroupVersion:  ev.GetGroupVersion(),
 			EventID:       eventUUID,
 			ConsumerGroup: GroupEventsConsumerGroupName,
 			GroupID:       ev.GetGroupId(),
 			OldMode:       fromProtoFanoutMode(ev.GetOldMode()),
-			NewMode:       fromProtoFanoutMode(ev.GetNewMode()),
+			NewMode:       model.FanoutMode(ev.GetNewMode()),
 			MemberCount:   ev.GetMemberCount(),
 		}
 		if err := c.cmd.HandleGroupScaleModeChanged(ctx, cmd); err != nil {

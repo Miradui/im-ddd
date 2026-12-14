@@ -3,6 +3,7 @@ package acl_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,7 +17,61 @@ import (
 
 type mockGroupServiceClient struct {
 	groupv1.GroupServiceClient
-	listFn func(ctx context.Context, req *groupv1.ListMemberIDsRequest) (*groupv1.ListMemberIDsResponse, error)
+	listFn               func(ctx context.Context, req *groupv1.ListMemberIDsRequest) (*groupv1.ListMemberIDsResponse, error)
+	group                *groupv1.GroupInfo
+	members              []*groupv1.GroupMemberInfo
+	groupErr, membersErr error
+}
+
+func (m *mockGroupServiceClient) GetGroup(ctx context.Context, req *groupv1.GetGroupRequest, _ ...grpc.CallOption) (*groupv1.GetGroupResponse, error) {
+	if _, ok := ctx.Deadline(); !ok || req.GetGroupId() != 9 {
+		return nil, errors.New("unexpected group request")
+	}
+	return &groupv1.GetGroupResponse{Group: m.group}, m.groupErr
+}
+
+func (m *mockGroupServiceClient) ListGroupMembers(ctx context.Context, req *groupv1.ListGroupMembersRequest, _ ...grpc.CallOption) (*groupv1.ListGroupMembersResponse, error) {
+	if _, ok := ctx.Deadline(); !ok || req.GetGroupId() != 9 {
+		return nil, errors.New("unexpected member request")
+	}
+	return &groupv1.ListGroupMembersResponse{Members: m.members}, m.membersErr
+}
+
+func TestCurrentGroupSnapshot(t *testing.T) {
+	upstream := errors.New("unavailable")
+	for _, tc := range []struct {
+		name   string
+		change func(*mockGroupServiceClient)
+		cause  error
+	}{
+		{"valid", nil, nil},
+		{"group error", func(m *mockGroupServiceClient) { m.groupErr = upstream }, upstream},
+		{"member error", func(m *mockGroupServiceClient) { m.membersErr = upstream }, upstream},
+		{"wrong group", func(m *mockGroupServiceClient) { m.group.GroupId++ }, nil},
+		{"unknown mode", func(m *mockGroupServiceClient) { m.group.FanoutMode = 0 }, nil},
+		{"count changed", func(m *mockGroupServiceClient) { m.group.MemberCount++ }, nil},
+		{"empty", func(m *mockGroupServiceClient) { m.group.MemberCount = 0; m.members = nil }, nil},
+		{"zero user", func(m *mockGroupServiceClient) { m.members[1].UserId = 0 }, nil},
+		{"duplicate user", func(m *mockGroupServiceClient) { m.members[1].UserId = 1 }, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockGroupServiceClient{
+				group:   &groupv1.GroupInfo{GroupId: 9, FanoutMode: commonv1.FanoutMode_FANOUT_MODE_READ, MemberCount: 2},
+				members: []*groupv1.GroupMemberInfo{{UserId: 1}, {UserId: 2}},
+			}
+			if tc.change != nil {
+				tc.change(client)
+			}
+			ids, mode, err := acl.NewGroupDirectoryClient(client, 0).CurrentGroupSnapshot(t.Context(), 9)
+			if tc.change == nil {
+				if err != nil || mode != model.FanoutModeRead || !slices.Equal(ids, []uint64{1, 2}) {
+					t.Fatalf("unexpected snapshot: ids=%v mode=%v err=%v", ids, mode, err)
+				}
+			} else if err == nil || ids != nil || mode != model.FanoutModeUnspecified || tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Fatalf("expected snapshot failure: ids=%v mode=%v err=%v", ids, mode, err)
+			}
+		})
+	}
 }
 
 func (m *mockGroupServiceClient) ListMemberIDs(

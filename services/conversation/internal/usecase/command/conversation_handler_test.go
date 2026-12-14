@@ -32,6 +32,10 @@ type groupMetaRecord struct {
 }
 
 type memConvRepo struct {
+	fanout             map[string]outbound.GroupFanoutState
+	memberVersions     map[string]int64
+	departed           map[string]bool
+	pendingReads       map[string]uint64
 	data               map[string]*model.UserConversation
 	groupMeta          map[string]*groupMetaRecord
 	recalled           map[string]bool
@@ -42,9 +46,13 @@ type memConvRepo struct {
 
 func newMemConvRepo() *memConvRepo {
 	return &memConvRepo{
-		data:      make(map[string]*model.UserConversation),
-		groupMeta: make(map[string]*groupMetaRecord),
-		recalled:  make(map[string]bool),
+		fanout:         make(map[string]outbound.GroupFanoutState),
+		memberVersions: make(map[string]int64),
+		departed:       make(map[string]bool),
+		pendingReads:   make(map[string]uint64),
+		data:           make(map[string]*model.UserConversation),
+		groupMeta:      make(map[string]*groupMetaRecord),
+		recalled:       make(map[string]bool),
 	}
 }
 
@@ -112,6 +120,9 @@ func (r *memConvRepo) BatchUpsertGroupMembersOnMessage(_ context.Context, batch 
 
 	for _, uid := range batch.MemberIDs {
 		k := keyOf(uid, batch.ConversationID)
+		if r.departed[k] {
+			continue
+		}
 		uc, exists := r.data[k]
 		if !exists {
 			var err error
@@ -149,6 +160,7 @@ func (r *memConvRepo) InitGroupMemberConversations(
 		if err != nil {
 			return err
 		}
+		uc.ReadSeq = r.pendingReads[k]
 		uc.SyncVersion = syncVersion
 		r.data[k] = uc
 	}
@@ -162,7 +174,50 @@ func (r *memConvRepo) DeleteGroupMemberConversations(_ context.Context, memberID
 	return nil
 }
 
-func (r *memConvRepo) UpdateGroupFanoutMode(_ context.Context, conversationID string, newMode model.FanoutMode, syncVersion uint64, now time.Time) error {
+func (r *memConvRepo) LockGroupTimeline(_ context.Context, id string, initial model.FanoutMode) (outbound.GroupFanoutState, error) {
+	if _, ok := r.fanout[id]; !ok {
+		r.fanout[id] = outbound.GroupFanoutState{Mode: initial}
+		return outbound.GroupFanoutState{Mode: initial, Created: true}, nil
+	}
+	return r.fanout[id], nil
+}
+
+func (r *memConvRepo) AdvanceGroupMembers(_ context.Context, id string, ids []uint64, version int64, active bool) ([]uint64, error) {
+	var changed []uint64
+	for _, uid := range ids {
+		key := keyOf(uid, id)
+		if prev := r.memberVersions[key]; prev > 0 && prev >= version {
+			continue
+		}
+		r.memberVersions[key], r.departed[key] = version, !active
+		changed = append(changed, uid)
+	}
+	return changed, nil
+}
+
+func (r *memConvRepo) RecordGroupSelfRead(_ context.Context, id string, uid, seq uint64) error {
+	k := keyOf(uid, id)
+	r.pendingReads[k] = max(seq, r.pendingReads[k])
+	return nil
+}
+
+func (r *memConvRepo) ProjectedGroupMembers(_ context.Context, id string) ([]uint64, error) {
+	var members []uint64
+	for _, uc := range r.data {
+		if uc.ConversationID == id {
+			members = append(members, uc.UserID)
+		}
+	}
+	return members, nil
+}
+
+func (r *memConvRepo) UpdateGroupFanoutMode(_ context.Context, conversationID string, state outbound.GroupFanoutState, syncVersion uint64, now time.Time) error {
+	previous := r.fanout[conversationID]
+	r.fanout[conversationID] = state
+	newMode := state.Mode
+	if previous.Mode == newMode {
+		return nil
+	}
 	if newMode == model.FanoutModeRead {
 		var maxSeq uint64
 		for _, uc := range r.data {
@@ -243,6 +298,10 @@ type fakeGroupDirectory struct {
 	mode    model.FanoutMode
 	calls   int
 	err     error
+}
+
+func (d *fakeGroupDirectory) CurrentGroupSnapshot(context.Context, uint64) ([]uint64, model.FanoutMode, error) {
+	return d.members, d.mode, d.err
 }
 
 func (d *fakeGroupDirectory) ListGroupMemberIDs(_ context.Context, _ uint64) ([]uint64, model.FanoutMode, error) {

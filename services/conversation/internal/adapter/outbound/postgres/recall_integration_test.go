@@ -28,6 +28,10 @@ import (
 
 type recallMembers struct{}
 
+func (recallMembers) CurrentGroupSnapshot(context.Context, uint64) ([]uint64, model.FanoutMode, error) {
+	return []uint64{1, 2}, model.FanoutModeWrite, nil
+}
+
 func (recallMembers) ListGroupMemberIDs(context.Context, uint64) ([]uint64, model.FanoutMode, error) {
 	return []uint64{1, 2}, model.FanoutModeWrite, nil
 }
@@ -68,7 +72,7 @@ func recallPool(t *testing.T, dsn string) *pgxpool.Pool {
 		}
 	})
 	const migrations = "../../../../../../deployments/migrations/postgres/im_conversation"
-	for _, file := range []string{"001_init.sql", "002_message_recalls.sql", "002_message_recalls.sql"} {
+	for _, file := range []string{"001_init.sql", "002_message_recalls.sql", "002_message_recalls.sql", "003_group_fanout.sql", "003_group_fanout.sql"} {
 		sql, err := os.ReadFile(filepath.Join(migrations, file))
 		if err != nil {
 			t.Fatal(err)

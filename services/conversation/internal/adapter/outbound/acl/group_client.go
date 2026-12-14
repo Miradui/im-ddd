@@ -58,6 +58,48 @@ func (c *GroupDirectoryClient) ListGroupMemberIDs(ctx context.Context, groupID u
 	return memberIDs, fromProtoFanoutMode(resp.GetFanoutMode()), nil
 }
 
+// CurrentGroupSnapshot bypasses the member cache for the one-time legacy reconciliation.
+func (c *GroupDirectoryClient) CurrentGroupSnapshot(ctx context.Context, groupID uint64) ([]uint64, model.FanoutMode, error) {
+	if groupID == 0 {
+		return nil, 0, model.ErrInvalidConversationID
+	}
+	if c.client == nil {
+		return nil, 0, fmt.Errorf("acl/group: missing client for group %d", groupID)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	resp, err := c.client.GetGroup(callCtx, &groupv1.GetGroupRequest{GroupId: groupID})
+	if err != nil {
+		return nil, 0, fmt.Errorf("acl/group GetGroup group_id=%d: %w", groupID, err)
+	}
+	group := resp.GetGroup()
+	if group.GetGroupId() != groupID {
+		return nil, 0, fmt.Errorf("acl/group: mismatched snapshot for group %d", groupID)
+	}
+	mode := group.GetFanoutMode()
+	if mode != commonv1.FanoutMode_FANOUT_MODE_READ && mode != commonv1.FanoutMode_FANOUT_MODE_WRITE {
+		return nil, 0, fmt.Errorf("acl/group: invalid mode for group %d", groupID)
+	}
+	members, err := c.client.ListGroupMembers(callCtx, &groupv1.ListGroupMembersRequest{GroupId: groupID})
+	if err != nil {
+		return nil, 0, fmt.Errorf("acl/group ListGroupMembers group_id=%d: %w", groupID, err)
+	}
+	if len(members.GetMembers()) == 0 || len(members.GetMembers()) != int(group.GetMemberCount()) {
+		return nil, 0, fmt.Errorf("acl/group: inconsistent member snapshot for group %d", groupID)
+	}
+	ids := make([]uint64, 0, len(members.GetMembers()))
+	seen := make(map[uint64]struct{}, cap(ids))
+	for _, member := range members.GetMembers() {
+		uid := member.GetUserId()
+		if _, duplicate := seen[uid]; uid == 0 || duplicate {
+			return nil, 0, fmt.Errorf("acl/group: invalid member snapshot for group %d", groupID)
+		}
+		seen[uid] = struct{}{}
+		ids = append(ids, uid)
+	}
+	return ids, fromProtoFanoutMode(mode), nil
+}
+
 func fromProtoFanoutMode(m commonv1.FanoutMode) model.FanoutMode {
 	switch m {
 	case commonv1.FanoutMode_FANOUT_MODE_READ:

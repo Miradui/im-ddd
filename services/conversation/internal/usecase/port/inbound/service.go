@@ -86,6 +86,8 @@ type ClearHistoryCommand struct {
 
 // HandleGroupMemberChangedCommand represents a group membership lifecycle event from im.group.events.
 type HandleGroupMemberChangedCommand struct {
+	GroupVersion  int64
+	FanoutMode    model.FanoutMode
 	EventID       string
 	ConsumerGroup string
 	GroupID       uint64
@@ -97,6 +99,7 @@ type HandleGroupMemberChangedCommand struct {
 
 // HandleGroupScaleModeChangedCommand represents a WriteFanout <-> ReadFanout mode switch from im.group.events.
 type HandleGroupScaleModeChangedCommand struct {
+	GroupVersion  int64
 	EventID       string
 	ConsumerGroup string
 	GroupID       uint64

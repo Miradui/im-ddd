@@ -30,9 +30,15 @@ func NewConversationRepository(pool *pgxpool.Pool) *ConversationRepository {
 	return &ConversationRepository{pool: pool}
 }
 
+// Each shared change advances the member's previous cursor even on a slower
+// node. A personal change absorbs that delta and records its new baseline.
+const effectiveSyncVersion = `CASE WHEN uc.fanout_mode = 2 AND gtm.max_seq > 0 THEN
+	GREATEST(uc.sync_version + (gtm.revision - uc.group_revision),
+		(EXTRACT(EPOCH FROM gtm.updated_at) * 1000000)::BIGINT)
+	ELSE uc.sync_version END`
+
 func (r *ConversationRepository) FindForUpdate(ctx context.Context, userID uint64, conversationID string) (*model.UserConversation, error) {
 	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
-	// Read-fanout sync uses the greater of the timeline and participant versions.
 	// Share the timeline lock before locking a participant so a later settings or
 	// read cursor cannot commit ahead of an in-flight recall. Members can run concurrently.
 	if strings.HasPrefix(conversationID, "grp:") {
@@ -42,14 +48,15 @@ func (r *ConversationRepository) FindForUpdate(ctx context.Context, userID uint6
 	}
 	const query = `
 		SELECT
-			user_id, conversation_id, conv_type, fanout_mode, peer_id,
-			read_seq, max_seq, min_visible_seq, unread_count,
-			is_pinned, is_muted, draft,
-			last_msg_id, last_msg_preview, last_msg_at,
-			sync_version, updated_at
-		FROM user_conversations
-		WHERE user_id = $1 AND conversation_id = $2
-		FOR UPDATE
+			uc.user_id, uc.conversation_id, uc.conv_type, uc.fanout_mode, uc.peer_id,
+			uc.read_seq, uc.max_seq, uc.min_visible_seq, uc.unread_count,
+			uc.is_pinned, uc.is_muted, uc.draft,
+			uc.last_msg_id, uc.last_msg_preview, uc.last_msg_at,
+			` + effectiveSyncVersion + `, uc.updated_at
+		FROM user_conversations uc
+		LEFT JOIN group_timeline_meta gtm ON uc.fanout_mode = 2 AND gtm.conversation_id = uc.conversation_id
+		WHERE uc.user_id = $1 AND uc.conversation_id = $2
+		FOR UPDATE OF uc
 	`
 	return scanUserConversation(exec.QueryRow(ctx, query, int64(userID), conversationID))
 }
@@ -81,13 +88,14 @@ func (r *ConversationRepository) Save(ctx context.Context, uc *model.UserConvers
 			read_seq, max_seq, min_visible_seq, unread_count,
 			is_pinned, is_muted, draft,
 			last_msg_id, last_msg_preview, last_msg_at,
-			sync_version, updated_at
+			sync_version, updated_at, group_revision
 		) VALUES (
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9,
 			$10, $11, $12,
 			$13, $14, $15,
-			$16, $17
+			$16, $17, COALESCE((SELECT revision FROM group_timeline_meta
+				WHERE $4::SMALLINT = 2 AND conversation_id = $2::VARCHAR(64)), 0)
 		)
 		ON CONFLICT (user_id, conversation_id) DO UPDATE SET
 			conv_type        = EXCLUDED.conv_type,
@@ -104,6 +112,7 @@ func (r *ConversationRepository) Save(ctx context.Context, uc *model.UserConvers
 			last_msg_preview = EXCLUDED.last_msg_preview,
 			last_msg_at      = EXCLUDED.last_msg_at,
 			sync_version     = EXCLUDED.sync_version,
+			group_revision   = EXCLUDED.group_revision,
 			updated_at       = EXCLUDED.updated_at
 	`
 	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
@@ -143,13 +152,14 @@ func (r *ConversationRepository) UpsertGroupTimelineMeta(
 ) error {
 	const query = `
 		INSERT INTO group_timeline_meta (
-			conversation_id, max_seq, last_msg_id, last_msg_preview, last_msg_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6)
+			conversation_id, max_seq, last_msg_id, last_msg_preview, last_msg_at, updated_at, revision
+		) VALUES ($1, $2, $3, $4, $5, $6, 1)
 		ON CONFLICT (conversation_id) DO UPDATE SET
 			max_seq          = EXCLUDED.max_seq,
 			last_msg_id      = EXCLUDED.last_msg_id,
 			last_msg_preview = EXCLUDED.last_msg_preview,
 			last_msg_at      = EXCLUDED.last_msg_at,
+			revision         = group_timeline_meta.revision + 1,
 			updated_at       = GREATEST(group_timeline_meta.updated_at + INTERVAL '1 microsecond', EXCLUDED.updated_at)
 		WHERE EXCLUDED.max_seq > group_timeline_meta.max_seq
 	`
@@ -205,7 +215,7 @@ func (r *ConversationRepository) BatchUpsertGroupMembersOnMessage(ctx context.Co
 		)
 		SELECT
 			uid,
-			$2,
+			$2::VARCHAR(64),
 			$3,
 			$4,
 			$5,
@@ -222,6 +232,10 @@ func (r *ConversationRepository) BatchUpsertGroupMembersOnMessage(ctx context.Co
 			$11,
 			$12
 		FROM UNNEST($1::BIGINT[]) AS uid
+		WHERE NOT EXISTS (
+			SELECT 1 FROM group_member_versions
+			WHERE conversation_id = $2::VARCHAR(64) AND user_id = uid AND NOT active
+		)
 		ORDER BY uid ASC
 		ON CONFLICT (user_id, conversation_id) DO UPDATE SET
 			conv_type        = EXCLUDED.conv_type,
@@ -285,28 +299,45 @@ func (r *ConversationRepository) InitGroupMemberConversations(
 		ids[i] = int64(uid)
 	}
 
+	// JOINED can overtake LEFT while the previous row still exists. Catch up
+	// from the locked timeline without replacing newer reads or user settings.
 	const query = `
-		INSERT INTO user_conversations (
+		INSERT INTO user_conversations AS uc (
 			user_id, conversation_id, conv_type, fanout_mode, peer_id,
 			read_seq, max_seq, min_visible_seq, unread_count,
 			is_pinned, is_muted, draft,
 			last_msg_id, last_msg_preview, last_msg_at,
-			sync_version, updated_at
+			sync_version, updated_at, group_revision
 		)
 		SELECT
 			uid,
 			$2::VARCHAR(64),
 			$3::SMALLINT,
-			COALESCE((SELECT fanout_mode FROM user_conversations WHERE conversation_id = $2::VARCHAR(64) LIMIT 1), $4::SMALLINT),
+			$4::SMALLINT,
 			$5::BIGINT,
-			0, 0, 0, 0,
+			COALESCE(m.self_read_seq, 0), COALESCE(gtm.max_seq, 0), 0,
+			LEAST(GREATEST(0, gtm.max_seq - COALESCE(m.self_read_seq, 0)), 2147483647)::INT,
 			FALSE, FALSE, '',
-			0, '', NULL,
-			$6::BIGINT,
-			$7::TIMESTAMPTZ
+			COALESCE(gtm.last_msg_id, 0), COALESCE(gtm.last_msg_preview, ''), gtm.last_msg_at,
+			GREATEST($6::BIGINT, (EXTRACT(EPOCH FROM gtm.updated_at) * 1000000)::BIGINT + 1),
+			$7::TIMESTAMPTZ, COALESCE(gtm.revision, 0)
 		FROM UNNEST($1::BIGINT[]) AS uid
+		LEFT JOIN group_timeline_meta gtm ON gtm.conversation_id = $2
+		LEFT JOIN group_member_versions m ON m.conversation_id = $2 AND m.user_id = uid
 		ORDER BY uid ASC
-		ON CONFLICT (user_id, conversation_id) DO NOTHING
+		ON CONFLICT (user_id, conversation_id) DO UPDATE SET
+			read_seq = GREATEST(uc.read_seq, EXCLUDED.read_seq),
+			max_seq = GREATEST(uc.max_seq, EXCLUDED.max_seq),
+			unread_count = LEAST(GREATEST(0, GREATEST(uc.max_seq, EXCLUDED.max_seq)
+				- GREATEST(uc.read_seq, EXCLUDED.read_seq)), 2147483647)::INT,
+			last_msg_id = CASE WHEN EXCLUDED.max_seq > uc.max_seq THEN EXCLUDED.last_msg_id ELSE uc.last_msg_id END,
+			last_msg_preview = CASE WHEN EXCLUDED.max_seq > uc.max_seq THEN EXCLUDED.last_msg_preview ELSE uc.last_msg_preview END,
+			last_msg_at = CASE WHEN EXCLUDED.max_seq > uc.max_seq THEN EXCLUDED.last_msg_at ELSE uc.last_msg_at END,
+			sync_version = GREATEST(uc.sync_version + 1 + CASE WHEN uc.fanout_mode = 2
+				THEN EXCLUDED.group_revision - uc.group_revision ELSE 0 END, EXCLUDED.sync_version),
+			group_revision = EXCLUDED.group_revision,
+			updated_at = EXCLUDED.updated_at
+		WHERE EXCLUDED.max_seq > uc.max_seq OR EXCLUDED.read_seq > uc.read_seq
 	`
 	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
 	_, err := exec.Exec(ctx, query,
@@ -350,16 +381,98 @@ func (r *ConversationRepository) DeleteGroupMemberConversations(
 	return nil
 }
 
+// LockGroupTimeline serializes mode, membership and message changes before any
+// participant row is touched. After an insert race, read the winner in a fresh snapshot.
+func (r *ConversationRepository) LockGroupTimeline(ctx context.Context, id string, initial model.FanoutMode) (outbound.GroupFanoutState, error) {
+	var state outbound.GroupFanoutState
+	tx, ok := pgstorage.TxFromContext(ctx)
+	if !ok {
+		return state, errors.New("conversation/postgres: timeline lock requires transaction")
+	}
+	const query = `SELECT COALESCE(fanout_mode, 0), fanout_version
+		FROM group_timeline_meta WHERE conversation_id = $1 FOR UPDATE`
+	load := func() error {
+		return tx.QueryRow(ctx, query, id).Scan(&state.Mode, &state.Version)
+	}
+	err := load()
+	if errors.Is(err, pgx.ErrNoRows) {
+		const seed = `INSERT INTO group_timeline_meta (conversation_id, fanout_mode, updated_at)
+			VALUES ($1, $2, 'epoch') ON CONFLICT DO NOTHING`
+		tag, insertErr := tx.Exec(ctx, seed, id, int16(initial))
+		if insertErr != nil {
+			return state, fmt.Errorf("conversation/postgres: initialize group timeline: %w", insertErr)
+		}
+		state.Created = tag.RowsAffected() == 1
+		err = load()
+	}
+	if err != nil {
+		return state, fmt.Errorf("conversation/postgres: lock group timeline: %w", err)
+	}
+	return state, nil
+}
+
+func (r *ConversationRepository) AdvanceGroupMembers(ctx context.Context, id string, ids []uint64, version int64, active bool) ([]uint64, error) {
+	const query = `INSERT INTO group_member_versions AS previous (conversation_id, user_id, group_version, active)
+		SELECT $1, uid, $3, $4 FROM unnest($2::BIGINT[]) AS uid ORDER BY uid
+		ON CONFLICT (conversation_id, user_id) DO UPDATE SET
+			group_version = EXCLUDED.group_version, active = EXCLUDED.active
+		WHERE previous.group_version < EXCLUDED.group_version
+		   OR (previous.group_version = 0 AND EXCLUDED.group_version = 0)
+		RETURNING user_id`
+	values := make([]int64, len(ids))
+	for i, uid := range ids {
+		values[i] = int64(uid)
+	}
+	rows, err := pgstorage.ExecutorFromContext(ctx, r.pool).Query(ctx, query, id, values, version, active)
+	if err != nil {
+		return nil, fmt.Errorf("conversation/postgres: update membership versions: %w", err)
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uint64])
+}
+
+func (r *ConversationRepository) RecordGroupSelfRead(ctx context.Context, id string, uid, seq uint64) error {
+	const query = `INSERT INTO group_member_versions AS m
+		(conversation_id, user_id, group_version, active, self_read_seq)
+		VALUES ($1::VARCHAR(64), $2, 0, EXISTS (SELECT 1 FROM user_conversations
+			WHERE conversation_id = $1::VARCHAR(64) AND user_id = $2), $3)
+		ON CONFLICT (conversation_id, user_id) DO UPDATE SET
+		self_read_seq = EXCLUDED.self_read_seq WHERE m.self_read_seq < EXCLUDED.self_read_seq`
+	_, err := pgstorage.ExecutorFromContext(ctx, r.pool).Exec(ctx, query, id, int64(uid), int64(seq))
+	return err
+}
+
+func (r *ConversationRepository) ProjectedGroupMembers(ctx context.Context, id string) ([]uint64, error) {
+	const query = `SELECT user_id FROM user_conversations WHERE conversation_id = $1 AND conv_type = 2 ORDER BY user_id`
+	rows, err := pgstorage.ExecutorFromContext(ctx, r.pool).Query(ctx, query, id)
+	if err != nil {
+		return nil, fmt.Errorf("conversation/postgres: list group participants: %w", err)
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uint64])
+}
+
 func (r *ConversationRepository) UpdateGroupFanoutMode(
 	ctx context.Context,
 	conversationID string,
-	newMode model.FanoutMode,
+	state outbound.GroupFanoutState,
 	syncVersion uint64,
 	now time.Time,
 ) error {
 	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
-	normalizedMode := newMode.Normalize()
+	normalizedMode := state.Mode
 	nowUTC := now.UTC()
+	const advance = `WITH previous AS MATERIALIZED (
+		SELECT conversation_id, fanout_mode FROM group_timeline_meta WHERE conversation_id = $1
+	)
+	UPDATE group_timeline_meta g SET fanout_mode=$2, fanout_version=$3
+	FROM previous p WHERE g.conversation_id=p.conversation_id
+	RETURNING p.fanout_mode IS DISTINCT FROM $2::SMALLINT`
+	var changed bool
+	if err := exec.QueryRow(ctx, advance, conversationID, int16(normalizedMode), state.Version).Scan(&changed); err != nil {
+		return fmt.Errorf("conversation/postgres: advance fanout version: %w", err)
+	}
+	if !changed {
+		return nil
+	}
 
 	if normalizedMode == model.FanoutModeRead {
 		const seedMetaQuery = `
@@ -418,11 +531,12 @@ func (r *ConversationRepository) UpdateGroupFanoutMode(
 				WHEN $2::SMALLINT = 1 AND gtm.max_seq IS NOT NULL AND gtm.max_seq > uc.max_seq THEN gtm.last_msg_at
 				ELSE uc.last_msg_at
 			END,
-			sync_version     = GREATEST(uc.sync_version + 1, $3::BIGINT),
+			group_revision   = gtm.revision,
+			sync_version     = GREATEST((` + effectiveSyncVersion + `) + 1, $3::BIGINT,
+				(EXTRACT(EPOCH FROM gtm.updated_at) * 1000000)::BIGINT + 1),
 			updated_at       = $4::TIMESTAMPTZ
-		FROM (SELECT 1) AS dummy
-		LEFT JOIN group_timeline_meta gtm ON gtm.conversation_id = $1::VARCHAR(64)
-		WHERE uc.conversation_id = $1::VARCHAR(64)
+		FROM group_timeline_meta gtm
+		WHERE uc.conversation_id = $1 AND uc.conv_type = 2 AND gtm.conversation_id = uc.conversation_id
 	`
 	if _, err := exec.Exec(ctx, updateRowsQuery,
 		conversationID,
@@ -448,10 +562,17 @@ func (r *ConversationRepository) RefreshLastMsgPreviewOnRecall(
 
 	// The first recall advances the cursor even if the text was the literal recall
 	// preview. Lock the timeline before participant rows, as for acceptance.
+	if strings.HasPrefix(conversationID, "grp:") {
+		// Keep the lock order even when the recalled message is no longer latest.
+		if _, err := exec.Exec(ctx, `SELECT 1 FROM group_timeline_meta WHERE conversation_id = $1 FOR UPDATE`, conversationID); err != nil {
+			return fmt.Errorf("conversation/postgres: lock timeline for recall: %w", err)
+		}
+	}
 	const updateGroupMetaQuery = `
 		UPDATE group_timeline_meta
 		SET
 			last_msg_preview = $3::VARCHAR(512),
+			revision         = revision + 1,
 			updated_at       = GREATEST(updated_at + INTERVAL '1 microsecond', $4::TIMESTAMPTZ)
 		WHERE conversation_id = $1
 		  AND last_msg_id = $2::BIGINT
@@ -467,14 +588,18 @@ func (r *ConversationRepository) RefreshLastMsgPreviewOnRecall(
 
 	const updateUserConvsQuery = `
 		WITH targets AS (
-			SELECT user_id, conversation_id FROM user_conversations
-			WHERE conversation_id = $1 AND last_msg_id = $2::BIGINT
-			ORDER BY user_id FOR UPDATE
+			SELECT uc.user_id, uc.conversation_id, COALESCE(gtm.revision, 0) AS revision,
+				` + effectiveSyncVersion + ` AS version
+			FROM user_conversations uc
+			LEFT JOIN group_timeline_meta gtm ON uc.fanout_mode = 2 AND gtm.conversation_id = uc.conversation_id
+			WHERE uc.conversation_id = $1 AND uc.last_msg_id = $2::BIGINT
+			ORDER BY uc.user_id FOR UPDATE OF uc
 		)
 		UPDATE user_conversations AS uc
 		SET
 			last_msg_preview = $3::VARCHAR(512),
-			sync_version     = GREATEST(uc.sync_version + 1, $4::BIGINT),
+			group_revision   = targets.revision,
+			sync_version     = GREATEST(targets.version + 1, $4::BIGINT),
 			updated_at       = $5::TIMESTAMPTZ
 		FROM targets
 		WHERE uc.user_id = targets.user_id AND uc.conversation_id = targets.conversation_id
@@ -592,11 +717,7 @@ func (r *ConversationRepository) SyncByUser(
 					THEN gtm.last_msg_at
 					ELSE uc.last_msg_at
 				END AS eff_last_msg_at,
-				CASE
-					WHEN uc.fanout_mode = 2 AND gtm.max_seq IS NOT NULL AND gtm.max_seq > 0
-					THEN GREATEST(uc.sync_version, (EXTRACT(EPOCH FROM gtm.updated_at) * 1000000)::BIGINT)
-					ELSE uc.sync_version
-				END AS eff_sync_version,
+				` + effectiveSyncVersion + ` AS eff_sync_version,
 				CASE
 					WHEN uc.fanout_mode = 2 AND gtm.max_seq IS NOT NULL AND gtm.max_seq > 0 AND gtm.updated_at > uc.updated_at
 					THEN gtm.updated_at

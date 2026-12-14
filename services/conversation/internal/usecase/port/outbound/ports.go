@@ -32,6 +32,13 @@ type GroupMessageFanoutBatch struct {
 // GroupDirectory is the outbound ACL port querying group membership and fanout mode from group-svc.
 type GroupDirectory interface {
 	ListGroupMemberIDs(ctx context.Context, groupID uint64) ([]uint64, model.FanoutMode, error)
+	CurrentGroupSnapshot(ctx context.Context, groupID uint64) ([]uint64, model.FanoutMode, error)
+}
+
+type GroupFanoutState struct {
+	Mode    model.FanoutMode
+	Version int64
+	Created bool
 }
 
 // UserConversationRepository manages transactional persistence of UserConversation aggregates.
@@ -44,7 +51,11 @@ type UserConversationRepository interface {
 	BatchUpsertGroupMembersOnMessage(ctx context.Context, batch GroupMessageFanoutBatch) error
 	InitGroupMemberConversations(ctx context.Context, memberIDs []uint64, conversationID string, groupID uint64, defaultMode model.FanoutMode, syncVersion uint64, now time.Time) error
 	DeleteGroupMemberConversations(ctx context.Context, memberIDs []uint64, conversationID string) error
-	UpdateGroupFanoutMode(ctx context.Context, conversationID string, newMode model.FanoutMode, syncVersion uint64, now time.Time) error
+	LockGroupTimeline(ctx context.Context, conversationID string, initial model.FanoutMode) (GroupFanoutState, error)
+	UpdateGroupFanoutMode(ctx context.Context, conversationID string, state GroupFanoutState, syncVersion uint64, now time.Time) error
+	AdvanceGroupMembers(ctx context.Context, conversationID string, ids []uint64, version int64, active bool) ([]uint64, error)
+	RecordGroupSelfRead(ctx context.Context, conversationID string, userID, seq uint64) error
+	ProjectedGroupMembers(ctx context.Context, conversationID string) ([]uint64, error)
 	// Both operations serialize on the same message until the current transaction ends.
 	IsMessageRecalledForUpdate(ctx context.Context, conversationID string, msgID uint64) (bool, error)
 	TryMarkMessageRecalled(ctx context.Context, conversationID string, msgID uint64) (inserted bool, err error)

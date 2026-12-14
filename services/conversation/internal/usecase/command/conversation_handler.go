@@ -101,29 +101,11 @@ func (h *Handler) HandleMessageAccepted(ctx context.Context, cmd inbound.HandleM
 		msgAt = now
 	}
 
-	var (
-		groupID      uint64
-		fanoutMode   = cmd.FanoutMode.Normalize()
-		writeMembers []uint64
-	)
+	var groupID uint64
 	if cmd.ConvType == model.ConversationTypeGroup {
 		groupID = resolveGroupID(cmd.TargetID, convID)
 		if groupID == 0 {
 			return model.ErrInvalidConversationID
-		}
-		if fanoutMode == model.FanoutModeWrite {
-			var fetched []uint64
-			if h.groupDir != nil {
-				var err error
-				fetched, _, err = h.groupDir.ListGroupMemberIDs(ctx, groupID)
-				if err != nil {
-					return fmt.Errorf("conversation/message_accepted: list group members group_id=%d: %w", groupID, err)
-				}
-			}
-			writeMembers = normalizeMemberIDs(fetched)
-			if len(writeMembers) == 0 {
-				writeMembers = []uint64{cmd.SenderID}
-			}
 		}
 	}
 
@@ -154,44 +136,72 @@ func (h *Handler) HandleMessageAccepted(ctx context.Context, cmd inbound.HandleM
 		case model.ConversationTypeSingle:
 			return h.applySingleMessage(txCtx, convID, cmd, msgAt, now)
 		case model.ConversationTypeGroup:
+			// A delayed message carries the delivery mode at send time. Use it only
+			// to bootstrap a timeline that hasn't seen a group event yet.
+			state, err := h.lockGroupTimeline(txCtx, convID, cmd.FanoutMode.Normalize())
+			if err != nil {
+				return err
+			}
 			preview := model.TruncatePreview(cmd.Preview)
-			// Always maintain shared group timeline metadata (latest max_seq & preview).
-			if err := h.repo.UpsertGroupTimelineMeta(txCtx, convID, cmd.Seq, cmd.MsgID, preview, msgAt, now); err != nil {
+			version := h.verGen.Next()
+			if err := h.repo.UpsertGroupTimelineMeta(txCtx, convID, cmd.Seq, cmd.MsgID, preview, msgAt, time.UnixMicro(int64(version))); err != nil {
 				return fmt.Errorf("conversation/message_accepted: upsert group timeline meta: %w", err)
 			}
-
-			if fanoutMode == model.FanoutModeRead {
-				// Large-group ReadFanout: NEVER batch-write members' user_conversations.
-				// Only advance the sender's own read_seq so they do not see their own message as unread.
-				return h.advanceSenderReadSeqForReadFanout(txCtx, cmd.SenderID, convID, groupID, cmd.Seq, now)
+			if state.Mode == model.FanoutModeRead {
+				err = h.advanceSenderReadSeqForReadFanout(txCtx, cmd.SenderID, convID, groupID, cmd.Seq, now, state.Created)
+			} else {
+				err = h.applyWriteFanout(txCtx, convID, groupID, state.Created, cmd, preview, msgAt, now)
 			}
-
-			// Normal-group WriteFanout: upsert all members in ascending user_id batches of 100.
-			for start := 0; start < len(writeMembers); start += groupMemberBatchSize {
-				end := start + groupMemberBatchSize
-				if end > len(writeMembers) {
-					end = len(writeMembers)
-				}
-				if err := h.repo.BatchUpsertGroupMembersOnMessage(txCtx, outbound.GroupMessageFanoutBatch{
-					MemberIDs:      writeMembers[start:end],
-					ConversationID: convID,
-					GroupID:        groupID,
-					SenderID:       cmd.SenderID,
-					Seq:            cmd.Seq,
-					MsgID:          cmd.MsgID,
-					Preview:        preview,
-					MsgAt:          msgAt,
-					SyncVersion:    h.verGen.Next(),
-					Now:            now,
-				}); err != nil {
-					return fmt.Errorf("conversation/message_accepted: batch upsert group members: %w", err)
-				}
+			if err != nil {
+				return err
 			}
-			return nil
+			// A send after rejoining can precede both LEFT and JOINED. Resolve
+			// visible membership first so the initial send cannot mark itself absent.
+			return h.repo.RecordGroupSelfRead(txCtx, convID, cmd.SenderID, cmd.Seq)
 		default:
 			return model.ErrInvalidConversationType
 		}
 	})
+}
+
+func (h *Handler) applyWriteFanout(txCtx context.Context, convID string, groupID uint64, bootstrap bool, cmd inbound.HandleMessageAcceptedCommand, preview string, msgAt, now time.Time) error {
+	writeMembers, err := h.repo.ProjectedGroupMembers(txCtx, convID)
+	if err != nil {
+		return err
+	}
+	// LEFT may still be in flight. Only update current members; JOINED
+	// seeds any missing conversation from the locked timeline.
+	if h.groupDir != nil {
+		active, _, listErr := h.groupDir.ListGroupMemberIDs(txCtx, groupID)
+		if listErr != nil {
+			return fmt.Errorf("conversation/message_accepted: list group members group_id=%d: %w", groupID, listErr)
+		}
+		if bootstrap && len(writeMembers) == 0 {
+			writeMembers = active
+		} else {
+			writeMembers = filterMembers(writeMembers, active, true)
+		}
+	}
+	if bootstrap && len(writeMembers) == 0 {
+		writeMembers = []uint64{cmd.SenderID}
+	}
+	for batch := range slices.Chunk(normalizeMemberIDs(writeMembers), groupMemberBatchSize) {
+		if err := h.repo.BatchUpsertGroupMembersOnMessage(txCtx, outbound.GroupMessageFanoutBatch{
+			MemberIDs:      batch,
+			ConversationID: convID,
+			GroupID:        groupID,
+			SenderID:       cmd.SenderID,
+			Seq:            cmd.Seq,
+			MsgID:          cmd.MsgID,
+			Preview:        preview,
+			MsgAt:          msgAt,
+			SyncVersion:    h.verGen.Next(),
+			Now:            now,
+		}); err != nil {
+			return fmt.Errorf("conversation/message_accepted: batch upsert group members: %w", err)
+		}
+	}
+	return nil
 }
 
 // HandleMessageRecalled records a terminal recall even if the original message has not
@@ -251,12 +261,16 @@ func (h *Handler) advanceSenderReadSeqForReadFanout(
 	groupID uint64,
 	seq uint64,
 	now time.Time,
+	bootstrap bool,
 ) error {
 	uc, err := h.repo.FindForUpdate(txCtx, senderID, convID)
 	isNew := false
 	if err != nil {
 		if !errors.Is(err, model.ErrConversationNotFound) {
 			return fmt.Errorf("conversation/message_accepted: find sender user_id=%d conv=%s: %w", senderID, convID, err)
+		}
+		if !bootstrap {
+			return nil
 		}
 		uc, err = model.NewUserConversation(senderID, convID, model.ConversationTypeGroup, model.FanoutModeRead, groupID, now)
 		if err != nil {
@@ -297,67 +311,12 @@ func (h *Handler) HandleGroupMemberChanged(ctx context.Context, cmd inbound.Hand
 			}
 		}
 
+		ids := cmd.MemberIDs
+		active := action == "CREATED" || action == "JOINED"
 		switch action {
 		case "CREATED":
-			raw := make([]uint64, 0, len(cmd.MemberIDs)+1)
-			raw = append(raw, cmd.MemberIDs...)
-			if cmd.OperatorID > 0 {
-				raw = append(raw, cmd.OperatorID)
-			}
-			members := normalizeMemberIDs(raw)
-			for start := 0; start < len(members); start += groupMemberBatchSize {
-				end := start + groupMemberBatchSize
-				if end > len(members) {
-					end = len(members)
-				}
-				if err := h.repo.InitGroupMemberConversations(
-					txCtx,
-					members[start:end],
-					convID,
-					cmd.GroupID,
-					model.FanoutModeWrite,
-					h.verGen.Next(),
-					now,
-				); err != nil {
-					return fmt.Errorf("conversation/group_member_changed: init created members: %w", err)
-				}
-			}
-			return nil
-
-		case "JOINED":
-			members := normalizeMemberIDs(cmd.MemberIDs)
-			for start := 0; start < len(members); start += groupMemberBatchSize {
-				end := start + groupMemberBatchSize
-				if end > len(members) {
-					end = len(members)
-				}
-				if err := h.repo.InitGroupMemberConversations(
-					txCtx,
-					members[start:end],
-					convID,
-					cmd.GroupID,
-					model.FanoutModeWrite,
-					h.verGen.Next(),
-					now,
-				); err != nil {
-					return fmt.Errorf("conversation/group_member_changed: init joined members: %w", err)
-				}
-			}
-			return nil
-
-		case "LEFT", "KICKED", "DISMISSED":
-			members := normalizeMemberIDs(cmd.MemberIDs)
-			for start := 0; start < len(members); start += groupMemberBatchSize {
-				end := start + groupMemberBatchSize
-				if end > len(members) {
-					end = len(members)
-				}
-				if err := h.repo.DeleteGroupMemberConversations(txCtx, members[start:end], convID); err != nil {
-					return fmt.Errorf("conversation/group_member_changed: delete members: %w", err)
-				}
-			}
-			return nil
-
+			ids = append(slices.Clone(ids), cmd.OperatorID)
+		case "JOINED", "LEFT", "KICKED", "DISMISSED":
 		default:
 			h.logger.Warn("ignore unknown group member changed action",
 				slog.Uint64("group_id", cmd.GroupID),
@@ -365,6 +324,26 @@ func (h *Handler) HandleGroupMemberChanged(ctx context.Context, cmd inbound.Hand
 			)
 			return nil
 		}
+		mode, err := h.projectGroupMode(txCtx, convID, cmd.FanoutMode, cmd.GroupVersion, now)
+		if err != nil {
+			return err
+		}
+		// A newer event for another member must not suppress this member's change.
+		for batch := range slices.Chunk(normalizeMemberIDs(ids), groupMemberBatchSize) {
+			members, err := h.repo.AdvanceGroupMembers(txCtx, convID, batch, cmd.GroupVersion, active)
+			if err != nil {
+				return err
+			}
+			if active {
+				err = h.repo.InitGroupMemberConversations(txCtx, members, convID, cmd.GroupID, mode, h.verGen.Next(), now)
+			} else {
+				err = h.repo.DeleteGroupMemberConversations(txCtx, members, convID)
+			}
+			if err != nil {
+				return fmt.Errorf("conversation/group_member_changed: %s members: %w", action, err)
+			}
+		}
+		return nil
 	})
 }
 
@@ -388,11 +367,75 @@ func (h *Handler) HandleGroupScaleModeChanged(ctx context.Context, cmd inbound.H
 			}
 		}
 
-		if err := h.repo.UpdateGroupFanoutMode(txCtx, convID, cmd.NewMode.Normalize(), h.verGen.Next(), now); err != nil {
-			return fmt.Errorf("conversation/group_scale_mode_changed: update fanout mode: %w", err)
-		}
-		return nil
+		_, err := h.projectGroupMode(txCtx, convID, cmd.NewMode, cmd.GroupVersion, now)
+		return err
 	})
+}
+
+func (h *Handler) lockGroupTimeline(ctx context.Context, id string, initial model.FanoutMode) (outbound.GroupFanoutState, error) {
+	state, err := h.repo.LockGroupTimeline(ctx, id, initial)
+	if err != nil || state.Mode != model.FanoutModeUnspecified {
+		return state, err
+	}
+	if h.groupDir == nil {
+		return state, fmt.Errorf("conversation/group: cannot reconcile legacy mode for %s without group directory", id)
+	}
+	groupID := resolveGroupID(0, id)
+	active, mode, err := h.groupDir.CurrentGroupSnapshot(ctx, groupID)
+	if err != nil {
+		return state, err
+	}
+	projected, err := h.repo.ProjectedGroupMembers(ctx, id)
+	if err != nil {
+		return state, err
+	}
+	missing := filterMembers(slices.Clone(active), projected, false)
+	if stale := filterMembers(projected, active, false); len(stale) > 0 {
+		if err := h.repo.DeleteGroupMemberConversations(ctx, stale, id); err != nil {
+			return state, err
+		}
+	}
+	state.Mode = mode
+	now := h.clock.Now()
+	if err := h.repo.UpdateGroupFanoutMode(ctx, id, state, h.verGen.Next(), now); err != nil {
+		return state, err
+	}
+	// Legacy members may have no row and no outstanding JOINED event.
+	for batch := range slices.Chunk(missing, groupMemberBatchSize) {
+		if err := h.repo.InitGroupMemberConversations(ctx, batch, id, groupID, mode, h.verGen.Next(), now); err != nil {
+			return state, err
+		}
+	}
+	return state, nil
+}
+
+func filterMembers(projected, active []uint64, keepActive bool) []uint64 {
+	current := make(map[uint64]struct{}, len(active))
+	for _, uid := range active {
+		current[uid] = struct{}{}
+	}
+	return slices.DeleteFunc(projected, func(uid uint64) bool {
+		_, member := current[uid]
+		return member != keepActive
+	})
+}
+
+func (h *Handler) projectGroupMode(ctx context.Context, id string, mode model.FanoutMode, version int64, now time.Time) (model.FanoutMode, error) {
+	current, err := h.lockGroupTimeline(ctx, id, model.FanoutModeWrite)
+	if err != nil {
+		return 0, err
+	}
+	// Legacy member events have no mode. An unversioned switch is usable only
+	// until the first versioned snapshot arrives.
+	if mode == model.FanoutModeUnspecified || version < current.Version ||
+		(version == current.Version && (version > 0 || current.Mode == mode)) {
+		return current.Mode, nil
+	}
+	state := outbound.GroupFanoutState{Mode: mode, Version: version}
+	if err := h.repo.UpdateGroupFanoutMode(ctx, id, state, h.verGen.Next(), now); err != nil {
+		return 0, fmt.Errorf("conversation/group: update fanout mode: %w", err)
+	}
+	return mode, nil
 }
 
 func (h *Handler) applySingleMessage(
