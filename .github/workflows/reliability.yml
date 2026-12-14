@@ -1,0 +1,124 @@
+name: Reliability
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  reliability:
+    name: Distributed and Chromium regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMPOSE_PROJECT_NAME: reliability-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Web dependencies and Chromium
+        working-directory: web
+        timeout-minutes: 10
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Start disposable infrastructure and migrate
+        id: infra
+        timeout-minutes: 8
+        run: |
+          make infra-up
+          make migrate
+
+      - name: Build and start the dual-gateway cluster
+        id: cluster
+        timeout-minutes: 12
+        env:
+          SEQ_ALLOCATOR_MODE: segment
+          SEQ_SEGMENT_STEP: '20'
+          GROUP_READ_FANOUT_THRESHOLD: '3'
+          GATEWAY_CHAOS_ENABLED: 'true'
+        run: make m1-up
+
+      - name: MongoDB and Redis sequence integration (race)
+        timeout-minutes: 10
+        env:
+          M5_MONGO_URI: 'mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true'
+          M5_REDIS_ADDR: '127.0.0.1:6379'
+        run: |
+          log="$RUNNER_TEMP/sequence.log"
+          go test -tags=integration -race -count=1 -v ./services/message/internal/adapter/outbound/mongo | tee "$log"
+          if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
+          for scenario in Restart ConcurrentHandlers Duplicate OutboxRollback ConcurrentDuplicate RedisReservation; do
+            grep -q "^--- PASS: TestSequenceIntegration_${scenario} " "$log" || {
+              echo "::error::Missing sequence integration pass for $scenario"
+              exit 1
+            }
+          done
+
+      - name: Distributed E2E including dropped push and gateway SIGKILL
+        timeout-minutes: 6
+        run: |
+          log="$RUNNER_TEMP/e2e.log"
+          make e2e | tee "$log"
+          if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
+          for test in TestM1_DistributedSingleChatEndToEnd \
+                      TestM2_RelationBlockingAndHybridGroupFanout \
+                      TestM3_MediaInstantUploadRecallSearchAndOfflinePush \
+                      TestM4_ChaosDroppedPushGapDetectionAndPullSelfHealing \
+                      TestM4_GatewaySIGKILLFailoverAndEtcdLeaseEviction; do
+            grep -q "^--- PASS: $test " "$log" || {
+              echo "::error::Missing distributed E2E pass for $test"
+              exit 1
+            }
+          done
+
+      - name: Distributed chaos drills
+        timeout-minutes: 4
+        run: |
+          make chaos | tee "$RUNNER_TEMP/chaos.log"
+          grep -Fx 'Summary: 4/4 scenarios PASSED' "$RUNNER_TEMP/chaos.log"
+
+      - name: Chromium E2E
+        working-directory: web
+        timeout-minutes: 10
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/playwright.json
+        run: |
+          npm run test:e2e -- --forbid-only --reporter=list,json
+          jq -e '
+            (.stats | .skipped == 0 and .unexpected == 0 and .flaky == 0) and
+            (([
+              "lost ACK survives reload and retries with one committed message",
+              "repairs a missing push and reconnects to the other gateway",
+              "cold start drains twenty history pages and reuses the saved cursor"
+            ] - [.suites[].specs[] | select(.tests[] | .status == "expected" and .results[-1].status == "passed") | .title]) == [])
+          ' "$PLAYWRIGHT_JSON_OUTPUT_FILE"
+
+      - name: Stop local services
+        if: always() && steps.cluster.outcome != 'skipped'
+        timeout-minutes: 1
+        run: make m1-down
+
+      - name: Remove disposable infrastructure and volumes
+        if: always() && steps.infra.outcome != 'skipped'
+        timeout-minutes: 2
+        run: docker compose -f deployments/compose/docker-compose.infra.yml down --volumes --remove-orphans
