@@ -46,22 +46,19 @@ func (c *GroupCache) GetMembers(ctx context.Context, groupID uint64) ([]uint64, 
 		return nil, false, nil
 	}
 	key := membersKey(groupID)
-	exists, err := c.client.Exists(ctx, key).Result()
-	if err != nil {
-		return nil, false, fmt.Errorf("group/redis: exists %s: %w", key, err)
-	}
-	if exists == 0 {
-		return nil, false, nil
-	}
 	raw, err := c.client.SMembers(ctx, key).Result()
 	if err != nil {
 		return nil, false, fmt.Errorf("group/redis: smembers %s: %w", key, err)
 	}
+	// Redis has no empty sets. A concurrent invalidation is a cache miss.
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
 	ids := make([]uint64, 0, len(raw))
 	for _, s := range raw {
 		uid, parseErr := strconv.ParseUint(s, 10, 64)
-		if parseErr != nil {
-			continue
+		if parseErr != nil || uid == 0 {
+			return nil, false, nil
 		}
 		ids = append(ids, uid)
 	}
