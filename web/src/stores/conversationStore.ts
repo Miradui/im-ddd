@@ -29,6 +29,7 @@ export interface ConversationView {
   isMuted: boolean;
   draft: string;
   lastMessagePreview: string;
+  previewSeq?: number;
   lastMessageAtMs: number;
   syncVersion: number;
 }
@@ -326,6 +327,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           [conversationId]: {
             ...existing,
             serverMaxSeq: nextServerMax,
+            unreadCount: Math.max(0, nextServerMax - existing.readSeq),
             fanoutMode: nextFanout,
           },
         },
@@ -385,7 +387,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           isPinned: item.isPinned,
           isMuted: item.isMuted,
           draft: item.draft ?? existing?.draft ?? '',
-          lastMessagePreview: item.lastMessagePreview || existing?.lastMessagePreview || '',
+          lastMessagePreview: item.lastMessagePreview,
+          previewSeq: item.previewSeq,
           lastMessageAtMs: Math.max(existing?.lastMessageAtMs ?? 0, item.lastMessageAtMs),
           syncVersion: existing?.syncVersion ?? 0,
         };
@@ -419,7 +422,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
                 ''));
         const profile = !isGroup && peerId ? nextProfiles[peerId] : undefined;
         const maxSeq = Number(dto.max_seq ?? 0);
-        const readSeq = Math.max(existing?.readSeq ?? 0, Number(dto.read_seq ?? 0));
+        const minVisibleSeq = Math.max(existing?.minVisibleSeq ?? 0, Number(dto.min_visible_seq ?? 0));
+        const serverMaxSeq = Math.max(existing?.serverMaxSeq ?? 0, maxSeq);
+        const readSeq = Math.max(existing?.readSeq ?? 0, Number(dto.read_seq ?? 0), minVisibleSeq);
+        const previewSeq = Math.max(existing?.previewSeq ?? 0, maxSeq);
         const fanoutMode: FanoutModeValue =
           dto.fanout_mode === 2
             ? 'read'
@@ -440,16 +446,18 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
                 (peerId ? `用户 ${peerId}` : dto.conversation_id)),
           username: isGroup ? '' : (profile?.username || existing?.username || ''),
           avatar: (isGroup ? '' : profile?.avatar) || existing?.avatar || '',
-          localSeq: existing?.localSeq ?? 0,
-          serverMaxSeq: Math.max(existing?.serverMaxSeq ?? 0, maxSeq),
-          minVisibleSeq: Math.max(existing?.minVisibleSeq ?? 0, Number(dto.min_visible_seq ?? 0)),
+          localSeq: Math.max(existing?.localSeq ?? 0, minVisibleSeq),
+          serverMaxSeq,
+          minVisibleSeq,
           readSeq,
           peerReadSeq: existing?.peerReadSeq ?? 0,
-          unreadCount: Number(dto.unread_count ?? 0),
+          unreadCount: Math.max(0, serverMaxSeq - readSeq),
           isPinned: Boolean(dto.is_pinned),
           isMuted: Boolean(dto.is_muted),
           draft: dto.draft ?? existing?.draft ?? '',
-          lastMessagePreview: dto.last_msg_preview || existing?.lastMessagePreview || '',
+          previewSeq,
+          lastMessagePreview: previewSeq <= minVisibleSeq ? '' : previewSeq > maxSeq
+            ? existing?.lastMessagePreview ?? '' : dto.last_msg_preview ?? '',
           lastMessageAtMs: Math.max(existing?.lastMessageAtMs ?? 0, Number(dto.last_msg_at_ms ?? 0)),
           syncVersion: Math.max(existing?.syncVersion ?? 0, Number(dto.sync_version ?? 0)),
         };
@@ -475,13 +483,11 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             parseSingleConversationPeerId(convId, selfUserId) ||
             (message.senderId !== selfUserId ? message.senderId : ''));
       const profile = !isGroup && peerId ? state.userProfiles[peerId] : undefined;
-      const isActive = state.activeConversationId === convId;
       const isFromPeer = message.senderId !== selfUserId && !isSelfSync;
-      const isNewSeq = message.seq > (existing?.serverMaxSeq ?? 0);
-
-      const nextUnread = isFromPeer && !isActive && isNewSeq
-        ? (existing?.unreadCount ?? 0) + 1
-        : (existing?.unreadCount ?? 0);
+      const serverMaxSeq = Math.max(existing?.serverMaxSeq ?? 0, message.seq);
+      const readSeq = Math.max(existing?.readSeq ?? 0, isFromPeer ? 0 : message.seq);
+      // Unconfirmed bubbles are rendered separately and never replace the committed preview.
+      const keepPreview = !message.seq || message.seq < (existing?.previewSeq ?? 0);
 
       const nextConv: ConversationView = {
         conversationId: convId,
@@ -497,21 +503,19 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         username: isGroup ? '' : (profile?.username || existing?.username || ''),
         avatar: (isGroup ? '' : profile?.avatar) || existing?.avatar || '',
         localSeq: Math.max(existing?.localSeq ?? 0, localSeq ?? 0),
-        serverMaxSeq: Math.max(existing?.serverMaxSeq ?? 0, message.seq),
+        serverMaxSeq,
         minVisibleSeq: existing?.minVisibleSeq ?? 0,
-        readSeq:
-          isFromPeer
-            ? (existing?.readSeq ?? 0)
-            : Math.max(existing?.readSeq ?? 0, message.seq),
+        readSeq,
         peerReadSeq: existing?.peerReadSeq ?? 0,
-        unreadCount: nextUnread,
+        unreadCount: Math.max(0, serverMaxSeq - readSeq),
         isPinned: existing?.isPinned ?? false,
         isMuted: existing?.isMuted ?? false,
         draft: existing?.draft ?? '',
-        lastMessagePreview:
+        previewSeq: keepPreview ? existing?.previewSeq : message.seq,
+        lastMessagePreview: keepPreview ? existing?.lastMessagePreview ?? '' :
           message.status === 'recalled'
             ? '[消息已撤回]'
-            : message.text || existing?.lastMessagePreview || '',
+            : message.text,
         lastMessageAtMs: Math.max(existing?.lastMessageAtMs ?? 0, message.createdAtMs),
         syncVersion: existing?.syncVersion ?? 0,
       };
@@ -555,14 +559,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   applyLocalMarkRead: (conversationId, readSeq, unreadCount) => {
     set((state) => {
       const conv = state.conversations[conversationId];
-      if (!conv) return state;
+      if (!conv || readSeq < conv.readSeq) return state;
       return {
         conversations: {
           ...state.conversations,
           [conversationId]: {
             ...conv,
             readSeq: Math.max(conv.readSeq, readSeq),
-            unreadCount: Math.max(0, unreadCount),
+            unreadCount: Math.max(0, unreadCount, conv.serverMaxSeq - readSeq),
           },
         },
       };
@@ -575,13 +579,14 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       if (!conv) return state;
 
       if (event.isSelfSync || event.readerUserId === selfUserId) {
+        if (event.readSeq <= conv.readSeq) return state;
         return {
           conversations: {
             ...state.conversations,
             [event.conversationId]: {
               ...conv,
               readSeq: Math.max(conv.readSeq, event.readSeq),
-              unreadCount: 0,
+              unreadCount: Math.max(0, conv.serverMaxSeq - event.readSeq),
             },
           },
         };
@@ -614,6 +619,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
           [event.conversationId]: {
             ...conv,
             lastMessagePreview: '[消息已撤回]',
+            previewSeq: event.seq,
           },
         },
       };
@@ -646,6 +652,7 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       const conv = state.conversations[conversationId];
       if (!conv) return state;
       const nextMinVisible = Math.max(conv.minVisibleSeq, minVisibleSeq);
+      const readSeq = Math.max(conv.readSeq, nextMinVisible);
       return {
         conversations: {
           ...state.conversations,
@@ -653,9 +660,10 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
             ...conv,
             minVisibleSeq: nextMinVisible,
             localSeq: Math.max(conv.localSeq, nextMinVisible),
-            readSeq: Math.max(conv.readSeq, nextMinVisible),
-            unreadCount: 0,
-            lastMessagePreview: '',
+            serverMaxSeq: Math.max(conv.serverMaxSeq, nextMinVisible),
+            readSeq,
+            unreadCount: Math.max(0, conv.serverMaxSeq - readSeq),
+            lastMessagePreview: (conv.previewSeq ?? 0) > nextMinVisible ? conv.lastMessagePreview : '',
           },
         },
       };

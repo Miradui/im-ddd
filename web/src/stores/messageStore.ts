@@ -89,7 +89,8 @@ export interface MessageState {
   markMessageAck: (ack: MessageAckEvent) => void;
   markMessageFailed: (conversationId: string, clientMsgId: string, reason: string) => void;
   markMessageRecalled: (event: MessageRecalledEvent) => void;
-  clearConversation: (conversationId: string, minVisibleSeq?: number) => void;
+  clearConversation: (conversationId: string, minVisibleSeq: number, pendingIds: ReadonlySet<string>) => void;
+  hideHistoryThrough: (conversationId: string, floor: number) => void;
   setHighlightedMsgId: (msgId: string | null) => void;
   setLoading: (conversationId: string, loading: boolean) => void;
   reset: () => void;
@@ -132,6 +133,9 @@ export const useMessageStore = create<MessageState>((set) => ({
       const idx = current.findIndex((m) => m.clientMsgId === ack.clientMsgId && m.seq === 0);
       if (idx === -1 || current[idx].seq > 0) {
         return state;
+      }
+      if (ack.hidden) {
+        return { byConversation: { ...state.byConversation, [ack.conversationId]: current.filter((_, i) => i !== idx) } };
       }
       const updated: ChatMessage = {
         ...current[idx],
@@ -208,13 +212,21 @@ export const useMessageStore = create<MessageState>((set) => ({
       };
     }),
 
-  clearConversation: (conversationId, minVisibleSeq) =>
+  hideHistoryThrough: (conversationId, floor) => set((state) => {
+    const current = state.byConversation[conversationId];
+    if (!current?.some((msg) => msg.seq > 0 && msg.seq <= floor)) return state;
+    return {
+      byConversation: {
+        ...state.byConversation,
+        [conversationId]: current.filter((msg) => !msg.seq || msg.seq > floor),
+      },
+    };
+  }),
+
+  clearConversation: (conversationId, minVisibleSeq, pendingIds) =>
     set((state) => {
       const current = state.byConversation[conversationId] ?? [];
-      const remaining =
-        minVisibleSeq && minVisibleSeq > 0
-          ? current.filter((m) => m.seq > minVisibleSeq)
-          : [];
+      const remaining = current.filter((m) => m.seq > 0 ? m.seq > minVisibleSeq : !pendingIds.has(m.clientMsgId));
       return {
         byConversation: {
           ...state.byConversation,

@@ -172,6 +172,7 @@ export interface MessageAckEvent {
   readonly msgId: string;
   readonly seq: number;
   readonly serverTsMs: number;
+  readonly hidden?: boolean;
 }
 
 export interface MessageFailedEvent {
@@ -239,6 +240,7 @@ export interface IMClientEventMap {
   messageRecalled: MessageRecalledEvent;
   messagesSynced: MessagesSyncedEvent;
   conversationsSynced: ConversationsSyncedEvent;
+  historyCleared: { conversationId: string; floor: number; pendingIds: ReadonlySet<string> };
   readReceipt: ReadReceiptEvent;
   syncNotify: SyncNotifyEvent;
   systemNotify: SystemNotifyEvent;
@@ -672,7 +674,8 @@ export class IMClient {
   private readonly unsubscribers: Array<() => void> = [];
   private sendQueue: SendQueue;
   private readonly pendingSyncNotifies = new Map<string, PendingSyncNotifyEntry>();
-  private readonly inflightGapPulls = new Set<string>();
+  private readonly inflightGapPulls = new Map<string, Promise<ChatMessage[]>>();
+  private readonly visibilityFloors = new Map<string, number>();
   private readonly knownProfiles = new Map<string, UserProfileDTO>();
   private readonly ackTimeoutMs: number;
   private readonly syncNotifyDebounceMs: number;
@@ -688,6 +691,7 @@ export class IMClient {
   private dropNextPush = false;
   private authRefreshAttempted = false;
   private syncInFlight: Promise<void> | null = null;
+  private queuedSync: 'manual' | 'reconnect' | null = null;
   private logSeq = 0;
   private reqSeq = 0;
 
@@ -764,9 +768,13 @@ export class IMClient {
     const db = createIMDatabase(identity.userId, identity.deviceId);
     let conversations: StoredConversation[];
     let outbox: PendingOutboxItem[];
+    const buffered = new Map<string, number[]>();
     try {
       await db.open();
       conversations = signal?.aborted ? [] : await db.getAllConversations();
+      await Promise.all(conversations.filter((conv) => conv.serverMaxSeq > conv.localSeq).map(async (conv) => {
+        buffered.set(conv.conversationId, await db.getBufferedSeqs(conv));
+      }));
       outbox = signal?.aborted ? [] : await db.restoreOutgoing();
     } catch (error) {
       db.close();
@@ -786,10 +794,17 @@ export class IMClient {
     for (const item of outbox) void this.sendQueue.add(item);
     this.sendQueue.setOnline(this.getStatus() === 'connected');
     this.gapTracker.clear();
+    this.visibilityFloors.clear();
+    this.inflightGapPulls.clear();
+    this.syncInFlight = null;
+    this.queuedSync = null;
     this.lastSyncVersion = 0;
     this.clearPendingSyncNotifies();
     for (const conv of conversations) {
-      this.gapTracker.hydrateLocalSeq(conv.conversationId, conv.localSeq);
+      this.visibilityFloors.set(conv.conversationId, conv.minVisibleSeq ?? 0);
+      this.gapTracker.hydrateLocalSeq(conv.conversationId, Math.max(conv.localSeq, conv.minVisibleSeq ?? 0));
+      const seqs = buffered.get(conv.conversationId);
+      if (seqs?.length) this.gapTracker.applySyncedSeqs(conv.conversationId, seqs);
     }
 
     this.log('info', 'storage', `已初始化隔离本地库 ${db.name}`, {
@@ -1129,19 +1144,28 @@ export class IMClient {
    * 清空会话远端/本地可见历史记录（POST /api/v1/conversations/{conv_id}/clear）。
    */
   async clearConversationHistory(conversationId: string): Promise<number> {
+    const queue = this.sendQueue;
+    const session = this.session;
+    const assertCurrent = () => {
+      if (queue !== this.sendQueue || this.session !== session) throw new DOMException('会话已切换', 'AbortError');
+    };
+    const pendingIds = await queue.unconfirmedIds(conversationId);
+    assertCurrent();
     const resp = await this.httpClient.clearConversationHistory(conversationId);
-    const minVisibleSeq = Number(resp.min_visible_seq ?? 0);
-    await this.sendQueue.clearConversation(conversationId, minVisibleSeq);
-    const currentLocalSeq = this.gapTracker.getLocalSeq(conversationId);
-    if (minVisibleSeq > currentLocalSeq) {
-      this.gapTracker.hydrateLocalSeq(conversationId, minVisibleSeq);
-    }
+    assertCurrent();
+    const minVisibleSeq = Math.max(this.visibilityFloors.get(conversationId) ?? 0, Number(resp.min_visible_seq ?? 0));
+    await queue.clearConversation(conversationId, minVisibleSeq, pendingIds);
+    assertCurrent();
+    const floor = Math.max(this.visibilityFloors.get(conversationId) ?? 0, minVisibleSeq);
+    this.visibilityFloors.set(conversationId, floor);
+    this.gapTracker.hydrateLocalSeq(conversationId, floor);
+    this.emit('historyCleared', { conversationId, floor, pendingIds });
     this.log(
       'info',
       'client',
-      `已清空会话历史记录 conv=${conversationId} minVisibleSeq=${minVisibleSeq}`,
+      `已清空会话历史记录 conv=${conversationId} minVisibleSeq=${floor}`,
     );
-    return minVisibleSeq;
+    return floor;
   }
 
   private createSendQueue(db?: IMDatabase): SendQueue {
@@ -1296,8 +1320,8 @@ export class IMClient {
       cached = stored.map(storedMessageToChatMessage);
     }
 
-    const localSeq = this.gapTracker.getLocalSeq(conversationId);
-    const startFrom = Math.max(localSeq + 1, minVisibleSeq + 1);
+    const localSeq = this.gapTracker.hydrateLocalSeq(conversationId, minVisibleSeq);
+    const startFrom = localSeq + 1;
     if (serverMaxSeq >= startFrom) {
       await this.pullMessageRange(conversationId, startFrom, serverMaxSeq, 'open');
       if (this.db) {
@@ -1306,7 +1330,8 @@ export class IMClient {
       }
     }
 
-    return cached;
+    const floor = Math.max(minVisibleSeq, this.visibilityFloors.get(conversationId) ?? 0);
+    return cached.filter((msg) => !msg.seq || msg.seq > floor);
   }
 
   /**
@@ -1319,12 +1344,24 @@ export class IMClient {
       return;
     }
     if (this.syncInFlight) {
+      if (this.queuedSync !== 'manual') this.queuedSync = reason;
       return this.syncInFlight;
     }
 
-    this.syncInFlight = this.runTwoPhaseSync(reason).finally(() => {
-      this.syncInFlight = null;
-    });
+    const session = this.session;
+    const drain = async () => {
+      let next: 'manual' | 'reconnect' | null = reason;
+      try {
+        while (next && this.session === session) {
+          this.queuedSync = null;
+          await this.runTwoPhaseSync(next);
+          next = this.queuedSync;
+        }
+      } finally {
+        if (this.session === session) this.syncInFlight = null;
+      }
+    };
+    this.syncInFlight = drain();
     return this.syncInFlight;
   }
 
@@ -1341,11 +1378,22 @@ export class IMClient {
       return [];
     }
     const pullKey = `${conversationId}:${fromSeq}:${toSeq}`;
-    if (this.inflightGapPulls.has(pullKey)) {
-      return [];
-    }
+    const inflight = this.inflightGapPulls.get(pullKey);
+    if (inflight) return inflight;
+    const task = this.pullPages(conversationId, fromSeq, toSeq, reason).finally(() => {
+      if (this.inflightGapPulls.get(pullKey) === task) this.inflightGapPulls.delete(pullKey);
+    });
+    this.inflightGapPulls.set(pullKey, task);
+    return task;
+  }
 
-    this.inflightGapPulls.add(pullKey);
+  private async pullPages(
+    conversationId: string, fromSeq: number, toSeq: number, reason: MessagesSyncedEvent['reason'],
+  ): Promise<ChatMessage[]> {
+    const session = this.session;
+    const db = this.db;
+    const isCurrent = () => this.session === session && this.db === db;
+    const floor = () => this.visibilityFloors.get(conversationId) ?? 0;
     const collected: ChatMessage[] = [];
 
     try {
@@ -1357,61 +1405,45 @@ export class IMClient {
           : `开始 HTTP 区间补拉 (${reason}) conv=${conversationId} range=[${fromSeq}..${toSeq || 'latest'}]`,
       );
 
-      let cursor = fromSeq;
-      let pages = 0;
-      const maxPages = 10;
-
-      while (pages < maxPages) {
-        pages += 1;
+      let cursor = Math.max(fromSeq, floor() + 1);
+      while (isCurrent() && (!toSeq || cursor <= toSeq)) {
         const resp = await this.httpClient.syncMessages(conversationId, cursor, toSeq, 50);
-        const batch = (resp.messages ?? []).map(dtoToChatMessage);
-        if (batch.length === 0) {
-          break;
+        if (!isCurrent()) return [];
+        const batch = (resp.messages ?? []).map(dtoToChatMessage)
+          .filter((msg) => msg.conversationId === conversationId && Number.isSafeInteger(msg.seq) &&
+            msg.seq >= cursor && msg.seq > floor() && (!toSeq || msg.seq <= toSeq))
+          .sort((a, b) => a.seq - b.seq);
+        if (!batch.length) {
+          // A clear can cover the complete in-flight page without covering the next one.
+          if (floor() < cursor) break;
+          cursor = floor() + 1;
+          continue;
         }
-        collected.push(...batch);
-        const maxInBatch = batch.reduce((acc, m) => Math.max(acc, m.seq), 0);
-        if (!resp.has_more || (toSeq > 0 && maxInBatch >= toSeq) || maxInBatch < cursor) {
-          break;
-        }
-        cursor = maxInBatch + 1;
-      }
-
-      if (collected.length > 0) {
-        collected.sort((a, b) => a.seq - b.seq);
-        if (this.db) {
-          await this.db.upsertMessages(collected.map(chatMessageToStoredMessage));
-        }
-        for (const msg of collected) {
+        cursor = batch[batch.length - 1].seq + 1;
+        if (db) await db.upsertMessages(batch.map(chatMessageToStoredMessage));
+        if (!isCurrent()) return [];
+        const visible = batch.filter((msg) => msg.seq > floor());
+        for (const msg of visible) {
           if (msg.senderId === this.session?.userId && msg.seq > 0) {
             this.sendQueue.remove(msg.clientMsgId, msg.conversationId);
           }
         }
 
-        const seqs = collected.map((m) => m.seq).filter((s) => s >= 1);
+        const seqs = visible.map((m) => m.seq);
         const syncRes = this.gapTracker.applySyncedSeqs(conversationId, seqs);
-
-        if (this.db && syncRes.localSeq > 0) {
-          await this.db.advanceConversationLocalSeq(conversationId, syncRes.localSeq);
-        }
 
         if (syncRes.localSeq > syncRes.previousLocalSeq) {
           this.sendClientAck(conversationId, syncRes.localSeq);
         }
 
-        this.log(
-          'info',
-          'sync',
-          reason === 'sync_notify'
-            ? `[READ-FANOUT SyncNotify -> Pull] 拉取完成 conv=${conversationId}，写入 ${collected.length} 条，localSeq: ${syncRes.previousLocalSeq} -> ${syncRes.localSeq}`
-            : `区间补拉完成 (${reason}) conv=${conversationId}，补齐 ${collected.length} 条，localSeq: ${syncRes.previousLocalSeq} -> ${syncRes.localSeq}`,
-        );
-
+        collected.push(...visible);
         this.emit('messagesSynced', {
           conversationId,
-          messages: collected,
+          messages: visible.filter((msg) => msg.seq > floor()),
           localSeq: syncRes.localSeq,
           reason,
         });
+        if (!resp.has_more) break;
       }
     } catch (err) {
       this.log(
@@ -1419,11 +1451,8 @@ export class IMClient {
         'sync',
         `区间补拉失败 conv=${conversationId} [${fromSeq}..${toSeq}]: ${err instanceof Error ? err.message : String(err)}`,
       );
-    } finally {
-      this.inflightGapPulls.delete(pullKey);
     }
-
-    return collected;
+    return collected.filter((msg) => msg.seq > floor());
   }
 
   /**
@@ -1433,9 +1462,6 @@ export class IMClient {
     const result = this.gapTracker.receive(conversationId, incomingSeq);
 
     if (result.evaluation.kind === 'CONTIGUOUS') {
-      if (this.db) {
-        void this.db.advanceConversationLocalSeq(conversationId, result.localSeq);
-      }
       this.log(
         'debug',
         'sync',
@@ -1496,23 +1522,19 @@ export class IMClient {
     try {
       const allConversations: ConversationDTO[] = [];
       let currentVer = sinceVer;
-      let latestVersion = this.lastSyncVersion;
-      let pages = 0;
-
-      while (pages < 10) {
-        pages += 1;
+      let latestVersion = sinceVer;
+      while (true) {
         const resp = await this.httpClient.syncConversations(currentVer, 50);
         if (this.session !== session) return;
         const list = resp.conversations ?? [];
         allConversations.push(...list);
-        latestVersion = Math.max(latestVersion, Number(resp.latest_version ?? 0));
-        if (!resp.has_more || list.length === 0) {
-          break;
+        latestVersion = Number(resp.latest_version ?? 0);
+        if (!resp.has_more) break;
+        if (!list.length || !Number.isSafeInteger(latestVersion) || latestVersion <= currentVer) {
+          throw new Error('会话分页游标未推进');
         }
         currentVer = latestVersion;
       }
-
-      this.lastSyncVersion = latestVersion;
 
       // 收集需要批量查询资料的单聊对端用户 ID（群聊的 peer_id 为 group_id，不走用户资料查询）
       const missingPeerIds: string[] = [];
@@ -1586,6 +1608,12 @@ export class IMClient {
         if (this.session !== session) return;
       }
 
+      for (const conv of allConversations) {
+        const id = conv.conversation_id;
+        const floor = Math.max(this.visibilityFloors.get(id) ?? 0, conv.min_visible_seq ?? 0);
+        this.visibilityFloors.set(id, floor);
+        this.gapTracker.hydrateLocalSeq(id, floor);
+      }
       this.emit('conversationsSynced', {
         conversations: allConversations,
         latestVersion,
@@ -1599,6 +1627,7 @@ export class IMClient {
       );
 
       // Phase 2: 对比 localSeq 与 server max_seq，自动补拉缺失消息（跳过已清空的 min_visible_seq 之前消息）
+      let complete = true;
       for (const conv of allConversations) {
         const localSeq = this.gapTracker.getLocalSeq(conv.conversation_id);
         const minVisibleSeq = Number(conv.min_visible_seq ?? 0);
@@ -1607,8 +1636,11 @@ export class IMClient {
         if (maxSeq >= fromSeq) {
           await this.pullMessageRange(conv.conversation_id, fromSeq, maxSeq, reason);
           if (this.session !== session) return;
+          if (this.gapTracker.getLocalSeq(conv.conversation_id) < maxSeq) complete = false;
         }
       }
+      // A failed message page must still be discoverable by the next incremental sync.
+      if (complete) this.lastSyncVersion = Math.max(this.lastSyncVersion, latestVersion);
     } catch (err) {
       this.log(
         'error',
@@ -1727,7 +1759,7 @@ export class IMClient {
         void this.handleSendMsgAck(frame).catch((err) => this.log('error', 'storage', `确认消息失败: ${String(err)}`));
         break;
       case Command.PUSH_MSG:
-        void this.handlePushMsg(frame);
+        void this.handlePushMsg(frame).catch((err) => this.log('error', 'storage', `保存推送失败: ${String(err)}`));
         break;
       case Command.SYNC_NOTIFY:
         this.handleSyncNotify(frame);
@@ -1825,9 +1857,13 @@ export class IMClient {
     );
 
     const db = this.db;
-    if (db && !(await db.acknowledgeOutgoing(clientMsgId, conversationId, msgId, seq, serverTsMs))) return;
-    if (this.db !== db) return;
+    const result = db ? await db.acknowledgeOutgoing(clientMsgId, conversationId, msgId, seq, serverTsMs) : 'accepted';
+    if (this.db !== db || result === 'ignored') return;
     this.sendQueue.remove(clientMsgId, conversationId);
+    if (result === 'hidden' || seq <= (this.visibilityFloors.get(conversationId) ?? 0)) {
+      this.emit('messageAck', { clientMsgId, conversationId, msgId, seq, serverTsMs, hidden: true });
+      return;
+    }
     const seqRes = this.handleIncomingSeq(conversationId, seq);
 
     this.emit('messageAck', {
@@ -1871,10 +1907,16 @@ export class IMClient {
       `<- PUSH_MSG conv=${msg.conversationId} seq=${msg.seq} sender=${msg.senderId}${push.isSelfSync ? ' (self-sync)' : ''}`,
     );
 
-    if (msg.seq < 1) {
+    if (!Number.isSafeInteger(msg.seq) || msg.seq <= this.gapTracker.getLocalSeq(msg.conversationId)) {
       return;
     }
 
+    // Publish only after the message and its contiguous watermark have committed.
+    const db = this.db;
+    if (db) {
+      await db.upsertMessage(chatMessageToStoredMessage(msg));
+      if (this.db !== db) return;
+    }
     const result = this.handleIncomingSeq(msg.conversationId, msg.seq);
 
     if (result.evaluation.kind === 'DUPLICATE') {
@@ -1886,9 +1928,6 @@ export class IMClient {
       return;
     }
 
-    if (this.db) {
-      await this.db.upsertMessage(chatMessageToStoredMessage(msg));
-    }
     if (msg.senderId === this.session?.userId) this.sendQueue.remove(msg.clientMsgId, msg.conversationId);
 
     this.emit('messageUpserted', {

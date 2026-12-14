@@ -1,4 +1,5 @@
 import Dexie, { type EntityTable } from 'dexie';
+import { parseGroupConversationId, parseSingleConversationPeerId } from '@/core/api/http-client';
 
 export type ConversationTypeValue = 'single' | 'group';
 export type FanoutModeValue = 'write' | 'read';
@@ -48,6 +49,8 @@ export interface StoredConversation {
   isMuted: boolean;
   draft?: string;
   lastMessagePreview: string;
+  /** The preview can lag serverMaxSeq while the latest body is in flight. */
+  previewSeq?: number;
   lastMessageAtMs: number;
   updatedAtMs: number;
 }
@@ -119,6 +122,13 @@ export class IMDatabase extends Dexie {
     return conv?.localSeq ?? 0;
   }
 
+  async getBufferedSeqs(conv: StoredConversation): Promise<number[]> {
+    const start = Math.max(conv.localSeq, conv.minVisibleSeq ?? 0) + 1;
+    const keys: unknown[] = await this.messages.where('[conversationId+seq]')
+      .between([conv.conversationId, start], [conv.conversationId, Dexie.maxKey], true).keys();
+    return keys.flatMap((key) => Array.isArray(key) && Number.isSafeInteger(key[1]) ? [key[1]] : []);
+  }
+
   async loadAllLocalSeqs(): Promise<Map<string, number>> {
     const all = await this.conversations.toArray();
     const map = new Map<string, number>();
@@ -126,42 +136,6 @@ export class IMDatabase extends Dexie {
       map.set(conv.conversationId, conv.localSeq);
     }
     return map;
-  }
-
-  async advanceConversationLocalSeq(conversationId: string, nextSeq: number): Promise<void> {
-    await this.transaction('rw', this.conversations, async () => {
-      const existing = await this.conversations.get(conversationId);
-      if (!existing) {
-        if (nextSeq > 0) {
-          const isGroup = conversationId.startsWith('grp:');
-          await this.conversations.put({
-            conversationId,
-            convType: isGroup ? 'group' : 'single',
-            targetId: '',
-            title: '',
-            fanoutMode: 'write',
-            localSeq: nextSeq,
-            serverMaxSeq: nextSeq,
-            readSeq: 0,
-            peerReadSeq: 0,
-            unreadCount: 0,
-            isPinned: false,
-            isMuted: false,
-            lastMessagePreview: '',
-            lastMessageAtMs: Date.now(),
-            updatedAtMs: Date.now(),
-          });
-        }
-        return;
-      }
-      if (nextSeq > existing.localSeq) {
-        await this.conversations.update(conversationId, {
-          localSeq: nextSeq,
-          serverMaxSeq: Math.max(existing.serverMaxSeq, nextSeq),
-          updatedAtMs: Date.now(),
-        });
-      }
-    });
   }
 
   async upsertMessage(message: StoredMessage): Promise<string> {
@@ -175,9 +149,19 @@ export class IMDatabase extends Dexie {
       return;
     }
     const normalized = messages.map((message) => normalizeStoredMessage(message, this.userId));
-    await this.transaction('rw', this.messages, this.pendingOutbox, async () => {
+    await this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, async () => {
+      const timelines = new Map<string, { max: number; self: number; floor: number }>();
       for (const msg of normalized) {
+        let timeline = timelines.get(msg.conversationId);
+        if (!timeline) {
+          const conv = await this.conversations.get(msg.conversationId);
+          timeline = { max: 0, self: 0, floor: conv?.minVisibleSeq ?? 0 };
+          timelines.set(msg.conversationId, timeline);
+        }
+        if (msg.seq > 0 && msg.seq <= timeline.floor) continue;
+        timeline.max = Math.max(timeline.max, msg.seq);
         if (msg.senderId === this.userId && msg.seq > 0) {
+          timeline.self = Math.max(timeline.self, msg.seq);
           await this.pendingOutbox.delete(msg.clientMsgId);
         }
         const existing = await this.messages
@@ -188,51 +172,95 @@ export class IMDatabase extends Dexie {
         if (existing && existing.localKey !== msg.localKey) await this.messages.delete(existing.localKey);
         await this.messages.put(msg);
       }
+      for (const [id, timeline] of timelines) {
+        await this.advanceTimeline(id, timeline.max, timeline.self);
+      }
     });
   }
 
-  async upsertConversation(conversation: StoredConversation): Promise<string> {
-    return this.transaction('rw', this.conversations, async () => {
-      const existing = await this.conversations.get(conversation.conversationId);
-      if (!existing) {
-        return this.conversations.put(conversation);
+  private async previewAt(id: string, seq: number): Promise<string> {
+    const msg = await this.messages.where('[conversationId+seq]').equals([id, seq]).first();
+    if (!msg) return '';
+    if (msg.status === 'recalled') return '[消息已撤回]';
+    try {
+      const payload = JSON.parse(msg.payloadJson);
+      return payload.text ?? payload.content ?? '';
+    } catch {
+      return msg.payloadJson;
+    }
+  }
+
+  private async advanceTimeline(id: string, max: number, self: number): Promise<void> {
+    if (!max && !self) return;
+    const conv = await this.conversations.get(id);
+    const serverMaxSeq = Math.max(conv?.serverMaxSeq ?? 0, max, self);
+    const readSeq = Math.max(conv?.readSeq ?? 0, self);
+    let localSeq = Math.max(conv?.localSeq ?? 0, conv?.minVisibleSeq ?? 0);
+    // Scan only index keys inside the body write transaction. A previously buffered
+    // push may become contiguous as soon as this page fills the gap before it.
+    while (localSeq < serverMaxSeq) {
+      const keys: unknown[] = await this.messages.where('[conversationId+seq]')
+        .between([id, localSeq + 1], [id, serverMaxSeq], true, true).limit(100).keys();
+      const before = localSeq;
+      for (const key of keys) {
+        if (!Array.isArray(key) || key[1] !== localSeq + 1) break;
+        localSeq++;
       }
-      const merged: StoredConversation = {
-        ...existing,
-        ...conversation,
-        localSeq: Math.max(existing.localSeq, conversation.localSeq),
-        serverMaxSeq: Math.max(existing.serverMaxSeq, conversation.serverMaxSeq),
-        minVisibleSeq: Math.max(existing.minVisibleSeq ?? 0, conversation.minVisibleSeq ?? 0),
-        readSeq: Math.max(existing.readSeq, conversation.readSeq),
-        peerReadSeq: Math.max(existing.peerReadSeq ?? 0, conversation.peerReadSeq ?? 0),
-        title: conversation.title || existing.title,
-        avatarUrl: conversation.avatarUrl || existing.avatarUrl,
-      };
-      return this.conversations.put(merged);
-    });
+      if (localSeq - before < 100) break;
+    }
+    const progress = {
+      localSeq, serverMaxSeq, readSeq, unreadCount: Math.max(0, serverMaxSeq - readSeq), updatedAtMs: Date.now(),
+      ...(max === serverMaxSeq && max > (conv?.minVisibleSeq ?? 0) &&
+          (max > (conv?.previewSeq ?? 0) || !conv?.lastMessagePreview)
+        ? { lastMessagePreview: await this.previewAt(id, max), previewSeq: max } : {}),
+    };
+    if (conv) {
+      await this.conversations.update(id, progress);
+    } else {
+      const group = parseGroupConversationId(id);
+      await this.conversations.put({
+        conversationId: id, convType: group ? 'group' : 'single',
+        targetId: group ?? parseSingleConversationPeerId(id, this.userId) ?? '',
+        title: '', fanoutMode: 'write', isPinned: false, isMuted: false,
+        lastMessagePreview: '', lastMessageAtMs: Date.now(), ...progress,
+      });
+    }
+  }
+
+  async upsertConversation(conversation: StoredConversation): Promise<string> {
+    await this.upsertConversations([conversation]);
+    return conversation.conversationId;
   }
 
   async upsertConversations(conversations: readonly StoredConversation[]): Promise<void> {
     if (conversations.length === 0) {
       return;
     }
-    await this.transaction('rw', this.conversations, async () => {
+    await this.transaction('rw', this.conversations, this.messages, async () => {
       for (const conv of conversations) {
         const existing = await this.conversations.get(conv.conversationId);
-        if (!existing) {
-          await this.conversations.put(conv);
-        } else {
-          await this.conversations.put({
-            ...existing,
-            ...conv,
-            localSeq: Math.max(existing.localSeq, conv.localSeq),
-            serverMaxSeq: Math.max(existing.serverMaxSeq, conv.serverMaxSeq),
-            minVisibleSeq: Math.max(existing.minVisibleSeq ?? 0, conv.minVisibleSeq ?? 0),
-            readSeq: Math.max(existing.readSeq, conv.readSeq),
-            peerReadSeq: Math.max(existing.peerReadSeq ?? 0, conv.peerReadSeq ?? 0),
-            title: conv.title || existing.title,
-            avatarUrl: conv.avatarUrl || existing.avatarUrl,
-          });
+        const floor = Math.max(existing?.minVisibleSeq ?? 0, conv.minVisibleSeq ?? 0);
+        if (floor > (existing?.minVisibleSeq ?? 0)) {
+          await this.messages.where('[conversationId+seq]')
+            .between([conv.conversationId, 1], [conv.conversationId, floor], true, true).delete();
+        }
+        const readSeq = Math.max(existing?.readSeq ?? 0, conv.readSeq, floor);
+        const serverMaxSeq = Math.max(existing?.serverMaxSeq ?? 0, conv.serverMaxSeq);
+        const preview = (existing?.previewSeq ?? 0) > conv.serverMaxSeq ? existing : conv;
+        const previewSeq = preview === conv ? conv.serverMaxSeq : existing?.previewSeq ?? 0;
+        await this.conversations.put({
+          ...existing, ...conv,
+          localSeq: Math.max(existing?.localSeq ?? 0, conv.localSeq, floor),
+          serverMaxSeq, minVisibleSeq: floor, readSeq,
+          unreadCount: Math.max(0, serverMaxSeq - readSeq),
+          previewSeq,
+          lastMessagePreview: previewSeq > floor ? preview?.lastMessagePreview ?? '' : '',
+          peerReadSeq: Math.max(existing?.peerReadSeq ?? 0, conv.peerReadSeq ?? 0),
+          title: conv.title || existing?.title || '',
+          avatarUrl: conv.avatarUrl || existing?.avatarUrl,
+        });
+        if (floor > (existing?.localSeq ?? 0)) {
+          await this.advanceTimeline(conv.conversationId, serverMaxSeq, readSeq);
         }
       }
     });
@@ -247,14 +275,18 @@ export class IMDatabase extends Dexie {
     readSeq: number,
     unreadCount: number,
   ): Promise<void> {
-    await this.transaction('rw', this.conversations, async () => {
+    await this.transaction('rw', this.conversations, this.messages, async () => {
       const existing = await this.conversations.get(conversationId);
       if (!existing) {
+        await this.advanceTimeline(conversationId, readSeq + unreadCount, readSeq);
+        return;
+      }
+      if (readSeq < existing.readSeq) {
         return;
       }
       await this.conversations.update(conversationId, {
-        readSeq: Math.max(existing.readSeq, readSeq),
-        unreadCount: Math.max(0, unreadCount),
+        readSeq,
+        unreadCount: Math.max(0, unreadCount, existing.serverMaxSeq - readSeq),
         updatedAtMs: Date.now(),
       });
     });
@@ -307,6 +339,7 @@ export class IMDatabase extends Dexie {
       if (conv && seq > 0 && seq >= Math.max(conv.serverMaxSeq, conv.localSeq)) {
         await this.conversations.update(conversationId, {
           lastMessagePreview: '[消息已撤回]',
+          previewSeq: seq,
           updatedAtMs: Date.now(),
         });
       }
@@ -340,28 +373,32 @@ export class IMDatabase extends Dexie {
     });
   }
 
-  async clearConversationMessages(conversationId: string, minVisibleSeq: number): Promise<void> {
-    await this.transaction('rw', this.messages, this.conversations, this.pendingOutbox, async () => {
-      await this.pendingOutbox.where('conversationId').equals(conversationId).delete();
-      const rows = await this.messages.where('conversationId').equals(conversationId).toArray();
-      const keysToDelete = rows
-        .filter((m) => (minVisibleSeq > 0 ? m.seq <= minVisibleSeq : true))
-        .map((m) => m.localKey);
-      if (keysToDelete.length > 0) {
-        await this.messages.bulkDelete(keysToDelete);
-      }
+  async unconfirmedIds(conversationId: string): Promise<Set<string>> {
+    const pending = await this.messages.where('[conversationId+seq]').equals([conversationId, 0]).toArray();
+    return new Set(pending.map((row) => row.clientMsgId));
+  }
 
+  async clearConversationMessages(
+    conversationId: string, minVisibleSeq: number, pendingIds: ReadonlySet<string>,
+  ): Promise<void> {
+    await this.transaction('rw', this.messages, this.conversations, this.pendingOutbox, async () => {
+      await this.pendingOutbox.bulkDelete([...pendingIds]);
       const existing = await this.conversations.get(conversationId);
-      if (existing) {
-        await this.conversations.update(conversationId, {
-          minVisibleSeq: Math.max(existing.minVisibleSeq ?? 0, minVisibleSeq),
-          localSeq: Math.max(existing.localSeq, minVisibleSeq),
-          readSeq: Math.max(existing.readSeq, minVisibleSeq),
-          unreadCount: 0,
-          lastMessagePreview: '',
-          updatedAtMs: Date.now(),
-        });
+      const floor = Math.max(existing?.minVisibleSeq ?? 0, minVisibleSeq);
+      // Pending sends created during the HTTP request belong to the new history.
+      await this.messages.where('[conversationId+seq]').equals([conversationId, 0])
+        .filter((row) => pendingIds.has(row.clientMsgId)).delete();
+      if (floor > 0) {
+        await this.messages.where('[conversationId+seq]')
+          .between([conversationId, 1], [conversationId, floor], true, true).delete();
       }
+      if (!existing && floor) await this.advanceTimeline(conversationId, floor, floor);
+      await this.conversations.update(conversationId, {
+        minVisibleSeq: floor,
+        lastMessagePreview: existing && (existing.previewSeq ?? 0) > floor ? existing.lastMessagePreview : '',
+        updatedAtMs: Date.now(),
+      });
+      if (existing) await this.advanceTimeline(conversationId, Math.max(existing.serverMaxSeq, floor), floor);
     });
   }
 
@@ -439,14 +476,20 @@ export class IMDatabase extends Dexie {
 
   async acknowledgeOutgoing(
     clientMsgId: string, conversationId: string, msgId: string, seq: number, createdAtMs: number,
-  ): Promise<boolean> {
-    return this.transaction('rw', this.messages, this.pendingOutbox, async () => {
+  ): Promise<'ignored' | 'hidden' | 'accepted'> {
+    return this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, async () => {
       const row = await this.messages.get(clientMsgId);
-      if (!row || row.conversationId !== conversationId || row.senderId !== this.userId) return false;
+      if (!row || row.conversationId !== conversationId || row.senderId !== this.userId) return 'ignored';
       await this.pendingOutbox.delete(clientMsgId);
-      if (row.seq > 0 || row.status === 'recalled') return false;
+      if (row.seq > 0 || row.status === 'recalled') return 'ignored';
+      const conv = await this.conversations.get(conversationId);
+      if (seq <= (conv?.minVisibleSeq ?? 0)) {
+        await this.messages.delete(clientMsgId);
+        return 'hidden';
+      }
       await this.messages.update(clientMsgId, { msgId, seq, status: 'sent', createdAtMs });
-      return true;
+      await this.advanceTimeline(conversationId, seq, seq);
+      return 'accepted';
     });
   }
 

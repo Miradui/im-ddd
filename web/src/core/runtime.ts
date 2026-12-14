@@ -58,7 +58,7 @@ let boundUnsubs: Array<() => void> = [];
 let activeSessionKey: string | null = null;
 let bootstrapPromise: Promise<void> | null = null;
 let activeBootstrap: AbortController | null = null;
-const lastMarkedReadSeq = new Map<string, number>();
+const readsInFlight = new Map<string, { queued: boolean }>();
 const fetchingUserProfiles = new Set<string>();
 const mediaUrlCache = new Map<string, { url: string; expiresAtMs: number }>();
 const inflightMediaUrlRequests = new Map<string, Promise<string>>();
@@ -111,21 +111,24 @@ export async function markConversationRead(
   if (!conversationId || targetSeq <= 0) {
     return;
   }
-  const prev = lastMarkedReadSeq.get(conversationId) ?? 0;
-  if (targetSeq <= prev) {
+  const current = readsInFlight.get(conversationId);
+  if (current) {
+    current.queued = true;
     return;
   }
-  lastMarkedReadSeq.set(conversationId, targetSeq);
-
-  const result = await imClient.markRead(conversationId, targetSeq);
-  if (owner !== imClient) return;
+  const request = { queued: false };
+  readsInFlight.set(conversationId, request);
+  const result = await owner.markRead(conversationId, targetSeq);
+  if (owner !== imClient || readsInFlight.get(conversationId) !== request) return;
+  readsInFlight.delete(conversationId);
   if (result) {
     useConversationStore
       .getState()
       .applyLocalMarkRead(conversationId, result.readSeq, result.unreadCount);
-  } else {
-    lastMarkedReadSeq.set(conversationId, prev);
   }
+  // Re-evaluate the active conversation and its latest continuous position, even
+  // if a reconnect arrived before the previous attempt reported a failure.
+  if (request.queued) reconcileProgress(conversationId);
 }
 
 // ==================== 社交与群组刷新函数 ====================
@@ -294,6 +297,17 @@ function handleSystemNotifyEvent(event: SystemNotifyEvent, selfUserId: string): 
   void refreshSocialData();
 }
 
+function reconcileProgress(conversationId: string): void {
+  const localSeq = imClient.getGapTracker().getLocalSeq(conversationId);
+  const store = useConversationStore.getState();
+  const conv = store.conversations[conversationId];
+  if (!conv) return;
+  store.updateLocalSeq(conversationId, localSeq);
+  if (store.activeConversationId === conversationId && localSeq > conv.readSeq) {
+    void markConversationRead(conversationId, localSeq);
+  }
+}
+
 function bindClientToStores(selfUserId: string): void {
   for (const unsub of boundUnsubs) {
     unsub();
@@ -302,12 +316,28 @@ function bindClientToStores(selfUserId: string): void {
 
   boundUnsubs.push(useConnectionStore.getState().bindClient(imClient));
 
+  // A self receipt may arrive before the first message or conversation snapshot.
+  const earlyReads = new Map<string, number>();
+  const reconcile = (id: string) => {
+    const store = useConversationStore.getState();
+    const readSeq = earlyReads.get(id);
+    if (readSeq !== undefined && store.conversations[id]) {
+      store.applyLocalMarkRead(id, readSeq, 0);
+      earlyReads.delete(id);
+    }
+    reconcileProgress(id);
+  };
+
   boundUnsubs.push(
     imClient.on('authenticated', () => {
       void refreshSocialData();
     }),
 
     imClient.on('conversationsSynced', ({ conversations, latestVersion, profiles }) => {
+      for (const conv of conversations) {
+        const floor = conv.min_visible_seq ?? 0;
+        if (floor > 0) useMessageStore.getState().hideHistoryThrough(conv.conversation_id, floor);
+      }
       useConversationStore
         .getState()
         .applySyncedConversations(conversations, latestVersion, profiles, selfUserId);
@@ -318,16 +348,15 @@ function bindClientToStores(selfUserId: string): void {
         useConversationStore.getState().syncGroupMetadata(cachedGroups);
       }
 
+      for (const conv of conversations) reconcile(conv.conversation_id);
       const activeId = useConversationStore.getState().activeConversationId;
-      if (activeId) {
-        const activeConv = useConversationStore.getState().conversations[activeId];
-        if (activeConv && (activeConv.unreadCount > 0 || activeConv.serverMaxSeq > activeConv.readSeq)) {
-          const seq = Math.max(activeConv.serverMaxSeq, activeConv.localSeq);
-          if (seq > 0) {
-            void markConversationRead(activeId, seq);
-          }
-        }
-      }
+      if (activeId && !conversations.some((conv) => conv.conversation_id === activeId)) reconcile(activeId);
+    }),
+
+    imClient.on('historyCleared', ({ conversationId, floor, pendingIds }) => {
+      useMessageStore.getState().clearConversation(conversationId, floor, pendingIds);
+      useConversationStore.getState().applyConversationCleared(conversationId, floor);
+      reconcile(conversationId);
     }),
 
     imClient.on('messageUpserted', ({ message, isSelfSync }) => {
@@ -357,27 +386,23 @@ function bindClientToStores(selfUserId: string): void {
         }
       }
 
-      // 如果正在查看当前会话且收到对方的新消息，自动标记已读
-      const activeId = useConversationStore.getState().activeConversationId;
-      if (
-        activeId === message.conversationId &&
-        message.seq > 0 &&
-        message.senderId !== selfUserId &&
-        !isSelfSync
-      ) {
-        void markConversationRead(message.conversationId, message.seq);
-      }
+      reconcile(message.conversationId);
     }),
 
     imClient.on('messageAck', (ack) => {
       useMessageStore.getState().markMessageAck(ack);
-      const localSeq = imClient.getGapTracker().getLocalSeq(ack.conversationId);
-      const nextSeq = Math.max(localSeq, ack.seq);
-      useConversationStore.getState().updateLocalSeq(ack.conversationId, nextSeq);
-      const conv = useConversationStore.getState().conversations[ack.conversationId];
-      if (conv && nextSeq > conv.readSeq) {
-        useConversationStore.getState().applyLocalMarkRead(ack.conversationId, nextSeq, conv.unreadCount);
+      if (ack.hidden) return;
+      const confirmed = useMessageStore.getState().byConversation[ack.conversationId]
+        ?.findLast((msg) => msg.seq === ack.seq && msg.senderId === selfUserId);
+      if (confirmed) {
+        useConversationStore.getState().onMessageActivity({ message: confirmed, selfUserId });
       }
+      useConversationStore.getState().updateServerMaxSeq(ack.conversationId, ack.seq);
+      const conv = useConversationStore.getState().conversations[ack.conversationId];
+      if (conv && ack.seq > conv.readSeq) {
+        useConversationStore.getState().applyLocalMarkRead(ack.conversationId, ack.seq, 0);
+      }
+      reconcile(ack.conversationId);
     }),
 
     imClient.on('messageFailed', ({ conversationId, clientMsgId, reason }) => {
@@ -394,7 +419,6 @@ function bindClientToStores(selfUserId: string): void {
 
     imClient.on('messagesSynced', ({ conversationId, messages, localSeq }) => {
       useMessageStore.getState().upsertMessages(conversationId, messages);
-      useConversationStore.getState().updateLocalSeq(conversationId, localSeq);
 
       // 群消息批量懒加载发送者昵称
       if (conversationId.startsWith('grp:')) {
@@ -413,15 +437,13 @@ function bindClientToStores(selfUserId: string): void {
           selfUserId,
           localSeq,
         });
-      }
-
-      const activeId = useConversationStore.getState().activeConversationId;
-      if (activeId === conversationId && localSeq > 0) {
-        const conv = useConversationStore.getState().conversations[conversationId];
-        if (conv && (conv.unreadCount > 0 || conv.readSeq < localSeq)) {
-          void markConversationRead(conversationId, localSeq);
+        const own = messages.findLast((msg) => msg.senderId === selfUserId);
+        if (own && own !== lastMsg) {
+          useConversationStore.getState().applyLocalMarkRead(conversationId, own.seq, 0);
         }
       }
+
+      reconcile(conversationId);
     }),
 
     imClient.on('syncNotify', ({ conversationId, maxSeq }) => {
@@ -439,9 +461,8 @@ function bindClientToStores(selfUserId: string): void {
     imClient.on('readReceipt', (event) => {
       useConversationStore.getState().applyReadReceipt(event, selfUserId);
       if (event.isSelfSync || event.readerUserId === selfUserId) {
-        const prev = lastMarkedReadSeq.get(event.conversationId) ?? 0;
-        if (event.readSeq > prev) {
-          lastMarkedReadSeq.set(event.conversationId, event.readSeq);
+        if (!useConversationStore.getState().conversations[event.conversationId]) {
+          earlyReads.set(event.conversationId, Math.max(earlyReads.get(event.conversationId) ?? 0, event.readSeq));
         }
       }
     }),
@@ -499,7 +520,7 @@ export async function bootstrapSession(
   activeBootstrap = bootstrap;
   const { signal } = bootstrap;
   activeSessionKey = sessionKey;
-  lastMarkedReadSeq.clear();
+  readsInFlight.clear();
 
   const run = async (): Promise<void> => {
     bindClientToStores(profile.user_id);
@@ -594,7 +615,7 @@ export async function teardownSession(expired = false): Promise<void> {
   bootstrapPromise = null;
   activeBootstrap?.abort();
   activeBootstrap = null;
-  lastMarkedReadSeq.clear();
+  readsInFlight.clear();
   fetchingUserProfiles.clear();
   mediaUrlCache.clear();
   inflightMediaUrlRequests.clear();
@@ -662,19 +683,7 @@ export async function selectConversation(conversationId: string): Promise<void> 
       );
     }
 
-    const latestConv = useConversationStore.getState().conversations[conversationId];
-    const localSeq = imClient.getGapTracker().getLocalSeq(conversationId);
-    if (localSeq > 0) {
-      useConversationStore.getState().updateLocalSeq(conversationId, localSeq);
-    }
-
-    const readTarget = Math.max(latestConv?.serverMaxSeq ?? 0, localSeq);
-    if (
-      readTarget > 0 &&
-      ((latestConv?.unreadCount ?? 0) > 0 || (latestConv?.readSeq ?? 0) < readTarget)
-    ) {
-      void markConversationRead(conversationId, readTarget);
-    }
+    reconcileProgress(conversationId);
   } finally {
     if (owner === imClient) msgStore.setLoading(conversationId, false);
   }
@@ -1048,9 +1057,9 @@ export async function updateConversationSettings(
 }
 
 export async function clearConversationHistory(conversationId: string): Promise<number> {
-  const minVisibleSeq = await imClient.clearConversationHistory(conversationId);
-  useMessageStore.getState().clearConversation(conversationId, minVisibleSeq);
-  useConversationStore.getState().applyConversationCleared(conversationId, minVisibleSeq);
+  const owner = imClient;
+  const minVisibleSeq = await owner.clearConversationHistory(conversationId);
+  assertCurrentSession(owner);
   return minVisibleSeq;
 }
 

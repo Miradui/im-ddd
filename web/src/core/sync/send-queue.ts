@@ -53,14 +53,21 @@ export class SendQueue {
     this.requests.clear();
   }
 
-  async clearConversation(conversationId: string, minVisibleSeq: number): Promise<void> {
-    const affected = [...this.entries.values()].filter((entry) => entry.item.conversationId === conversationId);
+  async unconfirmedIds(conversationId: string): Promise<Set<string>> {
+    if (this.db) return this.db.unconfirmedIds(conversationId);
+    return new Set([...this.entries.values()].filter((entry) => entry.item.conversationId === conversationId)
+      .map((entry) => entry.item.clientMsgId));
+  }
+
+  async clearConversation(conversationId: string, minVisibleSeq: number, pendingIds: ReadonlySet<string>): Promise<void> {
+    const affected = [...this.entries.values()].filter((entry) =>
+      entry.item.conversationId === conversationId && pendingIds.has(entry.item.clientMsgId));
     for (const entry of affected) {
       entry.clearing = true;
       clearTimeout(entry.timer);
     }
     try {
-      await this.db?.clearConversationMessages(conversationId, minVisibleSeq);
+      await this.db?.clearConversationMessages(conversationId, minVisibleSeq, pendingIds);
       for (const entry of affected) this.remove(entry.item.clientMsgId, conversationId);
     } catch (error) {
       for (const entry of affected) {

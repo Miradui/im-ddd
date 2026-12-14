@@ -36,9 +36,18 @@ import {
 } from '@/features/shared/ui-utils';
 import { useAuthStore } from '@/stores/authStore';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useMessageStore } from '@/stores/messageStore';
 import { useSocialStore } from '@/stores/socialStore';
 
 type SidebarTab = 'chats' | 'contacts' | 'groups';
+
+function ConversationPreview({ id, preview }: { id: string; preview: string }) {
+  const pendingText = useMessageStore((state) => {
+    const latest = state.byConversation[id]?.at(-1);
+    return latest?.seq === 0 ? latest.text : '';
+  });
+  return pendingText || preview || '点击开始发送消息...';
+}
 
 interface ConversationSidebarProps {
   darkMode: boolean;
@@ -458,7 +467,7 @@ export function ConversationSidebar({
 
                           <div className="mt-0.5 flex items-center justify-between gap-2">
                             <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                              {conv.lastMessagePreview || '点击开始发送消息...'}
+                              <ConversationPreview id={id} preview={conv.lastMessagePreview} />
                             </p>
                             {conv.unreadCount > 0 && (
                               <span
