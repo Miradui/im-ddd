@@ -59,25 +59,33 @@ jobs:
           SEQ_ALLOCATOR_MODE: segment
           SEQ_SEGMENT_STEP: '20'
           GROUP_READ_FANOUT_THRESHOLD: '3'
+          GROUP_WRITE_FANOUT_HYSTERESIS: '3'
           GATEWAY_CHAOS_ENABLED: 'true'
         run: |
           make m1-up
           grep -q '"backend":"opensearch"' .run/logs/search-svc.log
 
-      - name: PostgreSQL and OpenSearch recall integration (race)
+      - name: PostgreSQL and OpenSearch recall and fanout integration (race)
         timeout-minutes: 5
         env:
           M5_POSTGRES_DSN: 'postgres://im_user:im_pass@127.0.0.1:5432/im_conversation?sslmode=disable'
           M5_OPENSEARCH_URL: 'http://127.0.0.1:9200'
         run: |
-          log="$RUNNER_TEMP/recall.log"
-          go test -tags=integration -race -count=1 -v -run '^TestRecall' \
+          log="$RUNNER_TEMP/projections.log"
+          go test -tags=integration -race -count=1 -v -run '^Test(Recall|Fanout)' \
             ./services/conversation/internal/adapter/outbound/postgres \
             ./services/search/internal/adapter/outbound/opensearch | tee "$log"
           if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
           for scenario in ConcurrentProjection LateFirstInsertPreservesNewerMessage LegacyEventReplay ReadFanoutDelta RollbackAndRetry OpenSearchReplay; do
             grep -q "^--- PASS: TestRecall${scenario} " "$log" || {
               echo "::error::Missing recall integration pass for $scenario"
+              exit 1
+            }
+          done
+
+          for scenario in DelayedMessages LateJoin ConcurrentDowngrade VersionedReplay MissingSender ClockSkew MembershipLag Migration LegacyMode RollbackAndRetry; do
+            grep -q "^--- PASS: TestFanout${scenario} " "$log" || {
+              echo "::error::Missing fanout integration pass for $scenario"
               exit 1
             }
           done
@@ -108,7 +116,8 @@ jobs:
                       TestM2_RelationBlockingAndHybridGroupFanout \
                       TestM3_MediaInstantUploadRecallSearchAndOfflinePush \
                       TestM4_ChaosDroppedPushGapDetectionAndPullSelfHealing \
-                      TestM4_GatewaySIGKILLFailoverAndEtcdLeaseEviction; do
+                      TestM4_GatewaySIGKILLFailoverAndEtcdLeaseEviction \
+                      TestM5_GroupFanoutRoundTrip; do
             grep -q "^--- PASS: $test " "$log" || {
               echo "::error::Missing distributed E2E pass for $test"
               exit 1
