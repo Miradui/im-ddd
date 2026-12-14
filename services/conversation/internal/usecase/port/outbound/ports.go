@@ -37,6 +37,7 @@ type GroupDirectory interface {
 // UserConversationRepository manages transactional persistence of UserConversation aggregates.
 type UserConversationRepository interface {
 	FindForUpdate(ctx context.Context, userID uint64, conversationID string) (*model.UserConversation, error)
+	InitForUpdate(ctx context.Context, initial *model.UserConversation) (*model.UserConversation, error)
 	Save(ctx context.Context, uc *model.UserConversation) error
 	UpsertGroupTimelineMeta(ctx context.Context, conversationID string, seq uint64, msgID uint64, preview string, msgAt time.Time, now time.Time) error
 	GetGroupTimelineMaxSeq(ctx context.Context, conversationID string) (uint64, error)
@@ -44,6 +45,9 @@ type UserConversationRepository interface {
 	InitGroupMemberConversations(ctx context.Context, memberIDs []uint64, conversationID string, groupID uint64, defaultMode model.FanoutMode, syncVersion uint64, now time.Time) error
 	DeleteGroupMemberConversations(ctx context.Context, memberIDs []uint64, conversationID string) error
 	UpdateGroupFanoutMode(ctx context.Context, conversationID string, newMode model.FanoutMode, syncVersion uint64, now time.Time) error
+	// Both operations serialize on the same message until the current transaction ends.
+	IsMessageRecalledForUpdate(ctx context.Context, conversationID string, msgID uint64) (bool, error)
+	TryMarkMessageRecalled(ctx context.Context, conversationID string, msgID uint64) (inserted bool, err error)
 	RefreshLastMsgPreviewOnRecall(ctx context.Context, conversationID string, recalledMsgID uint64, recallPreview string, syncVersion uint64, now time.Time) error
 }
 

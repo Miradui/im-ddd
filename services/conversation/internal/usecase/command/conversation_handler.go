@@ -102,9 +102,9 @@ func (h *Handler) HandleMessageAccepted(ctx context.Context, cmd inbound.HandleM
 	}
 
 	var (
-		groupID       uint64
-		fanoutMode    = cmd.FanoutMode.Normalize()
-		writeMembers  []uint64
+		groupID      uint64
+		fanoutMode   = cmd.FanoutMode.Normalize()
+		writeMembers []uint64
 	)
 	if cmd.ConvType == model.ConversationTypeGroup {
 		groupID = resolveGroupID(cmd.TargetID, convID)
@@ -138,11 +138,20 @@ func (h *Handler) HandleMessageAccepted(ctx context.Context, cmd inbound.HandleM
 			}
 		}
 
+		if cmd.ConvType == model.ConversationTypeSingle && cmd.TargetID == 0 {
+			return model.ErrInvalidUserID
+		}
+		recalled, err := h.repo.IsMessageRecalledForUpdate(txCtx, convID, cmd.MsgID)
+		if err != nil {
+			return fmt.Errorf("conversation/message_accepted: check recall: %w", err)
+		}
+		if recalled {
+			// The original arrival still advances sequence and read state normally.
+			cmd.Preview = RecalledMessagePreview
+		}
+
 		switch cmd.ConvType {
 		case model.ConversationTypeSingle:
-			if cmd.TargetID == 0 {
-				return model.ErrInvalidUserID
-			}
 			return h.applySingleMessage(txCtx, convID, cmd, msgAt, now)
 		case model.ConversationTypeGroup:
 			preview := model.TruncatePreview(cmd.Preview)
@@ -185,9 +194,8 @@ func (h *Handler) HandleMessageAccepted(ctx context.Context, cmd inbound.HandleM
 	})
 }
 
-// HandleMessageRecalled deduplicates by (event_id, consumer_group) and atomically refreshes
-// last_msg_preview on user_conversations and group_timeline_meta when the recalled message is
-// the latest message in the conversation.
+// HandleMessageRecalled records a terminal recall even if the original message has not
+// arrived yet. Only projections still pointing at this message need a new preview.
 func (h *Handler) HandleMessageRecalled(ctx context.Context, cmd inbound.HandleMessageRecalledCommand) error {
 	convID := strings.TrimSpace(cmd.ConversationID)
 	if convID == "" {
@@ -202,26 +210,33 @@ func (h *Handler) HandleMessageRecalled(ctx context.Context, cmd inbound.HandleM
 	if consumerGroup == "" {
 		consumerGroup = defaultConversationUpdaterGroup
 	}
-	now := h.clock.Now()
 
 	return h.tx.WithinTx(ctx, func(txCtx context.Context) error {
 		if h.consumed != nil && eventID != "" {
-			inserted, err := h.consumed.TryMarkConsumed(txCtx, eventID, consumerGroup)
-			if err != nil {
+			// Older consumers recorded event IDs without retaining a recall marker.
+			// Allow same-ID replays to fill that gap, deduplicating by message below.
+			if _, err := h.consumed.TryMarkConsumed(txCtx, eventID, consumerGroup); err != nil {
 				return fmt.Errorf("conversation/message_recalled: dedup check: %w", err)
-			}
-			if !inserted {
-				return nil
 			}
 		}
 
+		inserted, err := h.repo.TryMarkMessageRecalled(txCtx, convID, cmd.MsgID)
+		if err != nil {
+			return fmt.Errorf("conversation/message_recalled: mark recall: %w", err)
+		}
+		if !inserted {
+			return nil
+		}
+		// Read fanout uses the shared timestamp as a microsecond sync cursor.
+		// Allocate it after the message lock, on the same clock as participant versions.
+		version := h.verGen.Next()
 		if err := h.repo.RefreshLastMsgPreviewOnRecall(
 			txCtx,
 			convID,
 			cmd.MsgID,
 			RecalledMessagePreview,
-			h.verGen.Next(),
-			now,
+			version,
+			time.UnixMicro(int64(version)).UTC(),
 		); err != nil {
 			return fmt.Errorf("conversation/message_recalled: refresh last_msg_preview: %w", err)
 		}
@@ -445,7 +460,6 @@ func (h *Handler) upsertParticipantConversation(
 	now time.Time,
 ) error {
 	uc, err := h.repo.FindForUpdate(txCtx, userID, convID)
-	isNew := false
 	if err != nil {
 		if !errors.Is(err, model.ErrConversationNotFound) {
 			return fmt.Errorf("conversation/message_accepted: find user_id=%d conv=%s: %w", userID, convID, err)
@@ -454,14 +468,17 @@ func (h *Handler) upsertParticipantConversation(
 		if err != nil {
 			return err
 		}
-		isNew = true
+		uc, err = h.repo.InitForUpdate(txCtx, uc)
+		if err != nil {
+			return fmt.Errorf("conversation/message_accepted: initialize user_id=%d conv=%s: %w", userID, convID, err)
+		}
 	}
 
 	changed, err := uc.OnMessageArrived(seq, msgID, preview, msgAt, isSelfSender, h.verGen.Next(), now)
 	if err != nil {
 		return err
 	}
-	if isNew || changed {
+	if changed {
 		if err := h.repo.Save(txCtx, uc); err != nil {
 			return fmt.Errorf("conversation/message_accepted: save user_id=%d conv=%s: %w", userID, convID, err)
 		}

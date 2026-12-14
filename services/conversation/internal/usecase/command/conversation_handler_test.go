@@ -2,7 +2,9 @@ package command_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -32,6 +34,7 @@ type groupMetaRecord struct {
 type memConvRepo struct {
 	data               map[string]*model.UserConversation
 	groupMeta          map[string]*groupMetaRecord
+	recalled           map[string]bool
 	recordedBatches    [][]uint64
 	batchUpsertCalls   int
 	refreshRecallCalls int
@@ -41,6 +44,7 @@ func newMemConvRepo() *memConvRepo {
 	return &memConvRepo{
 		data:      make(map[string]*model.UserConversation),
 		groupMeta: make(map[string]*groupMetaRecord),
+		recalled:  make(map[string]bool),
 	}
 }
 
@@ -55,6 +59,13 @@ func (r *memConvRepo) FindForUpdate(_ context.Context, userID uint64, convID str
 	}
 	cp := *uc
 	return &cp, nil
+}
+
+func (r *memConvRepo) InitForUpdate(ctx context.Context, initial *model.UserConversation) (*model.UserConversation, error) {
+	if r.data[keyOf(initial.UserID, initial.ConversationID)] != nil {
+		return r.FindForUpdate(ctx, initial.UserID, initial.ConversationID)
+	}
+	return initial, nil
 }
 
 func (r *memConvRepo) Save(_ context.Context, uc *model.UserConversation) error {
@@ -179,6 +190,19 @@ func (r *memConvRepo) UpdateGroupFanoutMode(_ context.Context, conversationID st
 		}
 	}
 	return nil
+}
+
+func (r *memConvRepo) IsMessageRecalledForUpdate(_ context.Context, convID string, msgID uint64) (bool, error) {
+	return r.recalled[keyOf(msgID, convID)], nil
+}
+
+func (r *memConvRepo) TryMarkMessageRecalled(_ context.Context, convID string, msgID uint64) (bool, error) {
+	key := keyOf(msgID, convID)
+	if r.recalled[key] {
+		return false, nil
+	}
+	r.recalled[key] = true
+	return true, nil
 }
 
 func (r *memConvRepo) RefreshLastMsgPreviewOnRecall(
@@ -760,6 +784,13 @@ func TestConversationCommandHandler_HandleMessageRecalledAndIdempotency(t *testi
 	if repo.data[keyOf(2002, "c2c:1001_2002")].SyncVersion != verAfterFirstRecall {
 		t.Fatalf("duplicate recall event must not bump sync_version again")
 	}
+	recallCmd.EventID = "eeeeeeee-4444-4444-4444-444444444444"
+	if err := h.HandleMessageRecalled(t.Context(), recallCmd); err != nil {
+		t.Fatal(err)
+	}
+	if repo.data[keyOf(2002, recallCmd.ConversationID)].SyncVersion != verAfterFirstRecall {
+		t.Error("replaying a recall with a new event ID advanced sync_version")
+	}
 
 	// 5. Group recall refreshes both user_conversations and group_timeline_meta (advancing updated_at even on same timestamp).
 	metaUpdatedBefore := repo.groupMeta["grp:88888"].UpdatedAt
@@ -781,5 +812,102 @@ func TestConversationCommandHandler_HandleMessageRecalledAndIdempotency(t *testi
 	}
 	if gm := repo.groupMeta["grp:88888"]; gm.LastMsgPreview != command.RecalledMessagePreview || !gm.UpdatedAt.After(metaUpdatedBefore) {
 		t.Fatalf("expected group_timeline_meta preview refreshed and updated_at advanced, got %+v (before=%v)", gm, metaUpdatedBefore)
+	}
+}
+
+func TestRecallBeforeMessageAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name, convID string
+		convType     model.ConversationType
+		mode         model.FanoutMode
+	}{
+		{"single", "c2c:1_2", model.ConversationTypeSingle, model.FanoutModeWrite},
+		{"write", "grp:2", model.ConversationTypeGroup, model.FanoutModeWrite},
+		{"read", "grp:2", model.ConversationTypeGroup, model.FanoutModeRead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			repo := newMemConvRepo()
+			dir := &fakeGroupDirectory{members: []uint64{1, 2}}
+			consumed := &memConsumedStore{seen: make(map[string]bool)}
+			h := command.NewHandler(repo, consumed, nil, nil, nil, dir, fakeTxManager{}, nil, nil, nil)
+			recall := inbound.HandleMessageRecalledCommand{
+				ConversationID: " " + tc.convID + " ", MsgID: math.MaxUint64, EventID: "recall",
+			}
+			if err := h.HandleMessageRecalled(ctx, recall); err != nil {
+				t.Fatal(err)
+			}
+			if len(repo.data) != 0 || len(repo.groupMeta) != 0 {
+				t.Fatal("recall alone created conversation state")
+			}
+			msg := inbound.HandleMessageAcceptedCommand{
+				ConversationID: tc.convID, ConvType: tc.convType, FanoutMode: tc.mode,
+				SenderID: 1, TargetID: 2, MsgID: recall.MsgID, Seq: 1, Preview: "original",
+				EventID: "accepted", ConsumerGroup: "cg-conversation-updater",
+			}
+			if err := h.HandleMessageAccepted(ctx, msg); err != nil {
+				t.Fatal(err)
+			}
+			sender := repo.data[keyOf(1, tc.convID)]
+			if sender == nil || sender.ReadSeq != 1 || sender.UnreadCount != 0 {
+				t.Fatalf("sender state: %+v", sender)
+			}
+			if tc.mode == model.FanoutModeWrite {
+				peer := repo.data[keyOf(2, tc.convID)]
+				if peer == nil || peer.ReadSeq != 0 || peer.UnreadCount != 1 || peer.MaxSeq != 1 ||
+					peer.LastMsgID != msg.MsgID || peer.LastMsgPreview != command.RecalledMessagePreview ||
+					sender.LastMsgPreview != command.RecalledMessagePreview {
+					t.Fatalf("late accepted event: sender=%+v peer=%+v", sender, peer)
+				}
+			} else if len(repo.data) != 1 || dir.calls != 0 || repo.batchUpsertCalls != 0 {
+				t.Fatal("read fanout modified other members")
+			}
+			if tc.convType == model.ConversationTypeGroup {
+				meta := repo.groupMeta[tc.convID]
+				if meta == nil || meta.MaxSeq != 1 || meta.LastMsgID != msg.MsgID || meta.LastMsgPreview != command.RecalledMessagePreview {
+					t.Fatalf("late accepted event: meta=%+v", meta)
+				}
+			}
+			if floor, err := h.ClearHistory(ctx, inbound.ClearHistoryCommand{UserID: 1, ConversationID: tc.convID}); err != nil || floor != 1 {
+				t.Fatalf("clear: floor=%d err=%v", floor, err)
+			}
+			version := repo.data[keyOf(1, tc.convID)].SyncVersion
+			for _, id := range []string{"accepted", "replay"} {
+				msg.EventID = id
+				if err := h.HandleMessageAccepted(ctx, msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := repo.data[keyOf(1, tc.convID)]; got.MinVisibleSeq != 1 || got.SyncVersion != version {
+				t.Fatalf("replay changed cleared conversation: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRecallIdentityAndValidation(t *testing.T) {
+	repo := newMemConvRepo()
+	h := command.NewHandler(repo, nil, nil, nil, nil, nil, fakeTxManager{}, nil, nil, nil)
+	ctx := t.Context()
+	if err := h.HandleMessageRecalled(ctx, inbound.HandleMessageRecalledCommand{ConversationID: " ", MsgID: 1}); !errors.Is(err, model.ErrInvalidConversationID) {
+		t.Fatalf("blank conversation ID: %v", err)
+	}
+	if err := h.HandleMessageRecalled(ctx, inbound.HandleMessageRecalledCommand{ConversationID: "c2c:1_2"}); !errors.Is(err, model.ErrInvalidMsgID) {
+		t.Fatalf("zero message ID: %v", err)
+	}
+	if err := h.HandleMessageRecalled(ctx, inbound.HandleMessageRecalledCommand{ConversationID: "c2c:1_2", MsgID: 7, Seq: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []inbound.HandleMessageAcceptedCommand{
+		{ConversationID: "c2c:1_3", TargetID: 3, MsgID: 7},
+		{ConversationID: "c2c:1_2", TargetID: 2, MsgID: 8},
+	} {
+		msg.SenderID, msg.ConvType, msg.Seq, msg.Preview = 1, model.ConversationTypeSingle, 1, "unrelated"
+		if err := h.HandleMessageAccepted(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+		if got := repo.data[keyOf(1, msg.ConversationID)]; got == nil || got.LastMsgPreview != msg.Preview {
+			t.Fatalf("recall leaked across message identities: %+v", got)
+		}
 	}
 }

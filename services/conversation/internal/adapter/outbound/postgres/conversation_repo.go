@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -30,6 +31,15 @@ func NewConversationRepository(pool *pgxpool.Pool) *ConversationRepository {
 }
 
 func (r *ConversationRepository) FindForUpdate(ctx context.Context, userID uint64, conversationID string) (*model.UserConversation, error) {
+	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
+	// Read-fanout sync uses the greater of the timeline and participant versions.
+	// Share the timeline lock before locking a participant so a later settings or
+	// read cursor cannot commit ahead of an in-flight recall. Members can run concurrently.
+	if strings.HasPrefix(conversationID, "grp:") {
+		if _, err := exec.Exec(ctx, `SELECT 1 FROM group_timeline_meta WHERE conversation_id = $1 FOR SHARE`, conversationID); err != nil {
+			return nil, fmt.Errorf("conversation/postgres: lock group timeline for participant: %w", err)
+		}
+	}
 	const query = `
 		SELECT
 			user_id, conversation_id, conv_type, fanout_mode, peer_id,
@@ -41,8 +51,27 @@ func (r *ConversationRepository) FindForUpdate(ctx context.Context, userID uint6
 		WHERE user_id = $1 AND conversation_id = $2
 		FOR UPDATE
 	`
-	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
 	return scanUserConversation(exec.QueryRow(ctx, query, int64(userID), conversationID))
+}
+
+// InitForUpdate reserves a missing participant row in the arrival transaction.
+// A concurrent first message may have created it after the initial FOR UPDATE.
+func (r *ConversationRepository) InitForUpdate(ctx context.Context, initial *model.UserConversation) (*model.UserConversation, error) {
+	const query = `
+		INSERT INTO user_conversations (user_id, conversation_id, conv_type, fanout_mode, peer_id, sync_version, updated_at)
+		VALUES ($1, $2, $3, $4, $5, 0, $6)
+		ON CONFLICT (user_id, conversation_id) DO NOTHING
+	`
+	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
+	tag, err := exec.Exec(ctx, query, int64(initial.UserID), initial.ConversationID,
+		int16(initial.ConvType), int16(initial.FanoutMode), int64(initial.PeerID), initial.UpdatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("conversation/postgres: initialize participant: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return r.FindForUpdate(ctx, initial.UserID, initial.ConversationID)
+	}
+	return initial, nil
 }
 
 func (r *ConversationRepository) Save(ctx context.Context, uc *model.UserConversation) error {
@@ -117,18 +146,12 @@ func (r *ConversationRepository) UpsertGroupTimelineMeta(
 			conversation_id, max_seq, last_msg_id, last_msg_preview, last_msg_at, updated_at
 		) VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (conversation_id) DO UPDATE SET
-			max_seq          = CASE WHEN EXCLUDED.max_seq > group_timeline_meta.max_seq THEN EXCLUDED.max_seq ELSE group_timeline_meta.max_seq END,
-			last_msg_id      = CASE WHEN EXCLUDED.max_seq > group_timeline_meta.max_seq THEN EXCLUDED.last_msg_id ELSE group_timeline_meta.last_msg_id END,
-			last_msg_preview = CASE WHEN EXCLUDED.max_seq > group_timeline_meta.max_seq THEN EXCLUDED.last_msg_preview ELSE group_timeline_meta.last_msg_preview END,
-			last_msg_at      = CASE WHEN EXCLUDED.max_seq > group_timeline_meta.max_seq THEN EXCLUDED.last_msg_at ELSE group_timeline_meta.last_msg_at END,
-			updated_at       = CASE
-				WHEN EXCLUDED.max_seq > group_timeline_meta.max_seq THEN
-					CASE
-						WHEN EXCLUDED.updated_at > group_timeline_meta.updated_at THEN EXCLUDED.updated_at
-						ELSE group_timeline_meta.updated_at + INTERVAL '1 microsecond'
-					END
-				ELSE group_timeline_meta.updated_at
-			END
+			max_seq          = EXCLUDED.max_seq,
+			last_msg_id      = EXCLUDED.last_msg_id,
+			last_msg_preview = EXCLUDED.last_msg_preview,
+			last_msg_at      = EXCLUDED.last_msg_at,
+			updated_at       = GREATEST(group_timeline_meta.updated_at + INTERVAL '1 microsecond', EXCLUDED.updated_at)
+		WHERE EXCLUDED.max_seq > group_timeline_meta.max_seq
 	`
 	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
 	_, err := exec.Exec(ctx, query,
@@ -186,10 +209,10 @@ func (r *ConversationRepository) BatchUpsertGroupMembersOnMessage(ctx context.Co
 			$3,
 			$4,
 			$5,
-			CASE WHEN uid = $6 THEN $7 ELSE 0 END,
-			$7,
+			CASE WHEN uid = $6 THEN $7::BIGINT ELSE 0 END,
+			$7::BIGINT,
 			0,
-			CASE WHEN uid = $6 THEN 0 ELSE LEAST($7, 2147483647)::INT END,
+			CASE WHEN uid = $6 THEN 0 ELSE LEAST($7::BIGINT, 2147483647)::INT END,
 			FALSE,
 			FALSE,
 			'',
@@ -220,6 +243,8 @@ func (r *ConversationRepository) BatchUpsertGroupMembersOnMessage(ctx context.Co
 			last_msg_at      = CASE WHEN EXCLUDED.max_seq > user_conversations.max_seq THEN EXCLUDED.last_msg_at ELSE user_conversations.last_msg_at END,
 			sync_version     = GREATEST(user_conversations.sync_version + 1, EXCLUDED.sync_version),
 			updated_at       = EXCLUDED.updated_at
+		WHERE EXCLUDED.max_seq > user_conversations.max_seq
+		   OR (user_conversations.user_id = $6 AND EXCLUDED.max_seq > user_conversations.read_seq)
 	`
 	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
 	_, err := exec.Exec(ctx, query,
@@ -421,31 +446,14 @@ func (r *ConversationRepository) RefreshLastMsgPreviewOnRecall(
 	exec := pgstorage.ExecutorFromContext(ctx, r.pool)
 	nowUTC := now.UTC()
 
-	const updateUserConvsQuery = `
-		UPDATE user_conversations
-		SET
-			last_msg_preview = $3::VARCHAR(512),
-			sync_version     = GREATEST(sync_version + 1, $4::BIGINT),
-			updated_at       = $5::TIMESTAMPTZ
-		WHERE conversation_id = $1::VARCHAR(64)
-		  AND last_msg_id = $2::BIGINT
-	`
-	if _, err := exec.Exec(ctx, updateUserConvsQuery,
-		conversationID,
-		int64(recalledMsgID),
-		recallPreview,
-		int64(syncVersion),
-		nowUTC,
-	); err != nil {
-		return fmt.Errorf("conversation/postgres: refresh user_conversations preview on recall: %w", err)
-	}
-
+	// The first recall advances the cursor even if the text was the literal recall
+	// preview. Lock the timeline before participant rows, as for acceptance.
 	const updateGroupMetaQuery = `
 		UPDATE group_timeline_meta
 		SET
 			last_msg_preview = $3::VARCHAR(512),
 			updated_at       = GREATEST(updated_at + INTERVAL '1 microsecond', $4::TIMESTAMPTZ)
-		WHERE conversation_id = $1::VARCHAR(64)
+		WHERE conversation_id = $1
 		  AND last_msg_id = $2::BIGINT
 	`
 	if _, err := exec.Exec(ctx, updateGroupMetaQuery,
@@ -456,7 +464,88 @@ func (r *ConversationRepository) RefreshLastMsgPreviewOnRecall(
 	); err != nil {
 		return fmt.Errorf("conversation/postgres: refresh group_timeline_meta preview on recall: %w", err)
 	}
+
+	const updateUserConvsQuery = `
+		WITH targets AS (
+			SELECT user_id, conversation_id FROM user_conversations
+			WHERE conversation_id = $1 AND last_msg_id = $2::BIGINT
+			ORDER BY user_id FOR UPDATE
+		)
+		UPDATE user_conversations AS uc
+		SET
+			last_msg_preview = $3::VARCHAR(512),
+			sync_version     = GREATEST(uc.sync_version + 1, $4::BIGINT),
+			updated_at       = $5::TIMESTAMPTZ
+		FROM targets
+		WHERE uc.user_id = targets.user_id AND uc.conversation_id = targets.conversation_id
+		  AND uc.last_msg_id = $2::BIGINT
+	`
+	if _, err := exec.Exec(ctx, updateUserConvsQuery,
+		conversationID,
+		int64(recalledMsgID),
+		recallPreview,
+		int64(syncVersion),
+		nowUTC,
+	); err != nil {
+		return fmt.Errorf("conversation/postgres: refresh user_conversations preview on recall: %w", err)
+	}
 	return nil
+}
+
+// Keep the lock separate from the marker statement so READ COMMITTED takes a fresh
+// snapshot after any wait. Hash collisions only serialize unrelated message keys.
+func lockMessageRecall(ctx context.Context, conversationID string, msgID uint64) (pgx.Tx, error) {
+	tx, ok := pgstorage.TxFromContext(ctx)
+	if !ok {
+		return nil, errors.New("conversation/postgres: message recall lock requires transaction")
+	}
+	const query = `SELECT pg_advisory_xact_lock(hashtextextended($1::TEXT || ':' || $2::BIGINT::TEXT, 0))`
+	if _, err := tx.Exec(ctx, query, conversationID, int64(msgID)); err != nil {
+		return nil, fmt.Errorf("conversation/postgres: lock message recall: %w", err)
+	}
+	return tx, nil
+}
+
+func (r *ConversationRepository) IsMessageRecalledForUpdate(ctx context.Context, conversationID string, msgID uint64) (bool, error) {
+	tx, err := lockMessageRecall(ctx, conversationID, msgID)
+	if err != nil {
+		return false, err
+	}
+	const query = `
+		SELECT EXISTS (
+			SELECT 1 FROM message_recalls
+			WHERE conversation_id = $1 AND msg_id = $2::BIGINT
+		)
+	`
+	var recalled bool
+	if err := tx.QueryRow(ctx, query, conversationID, int64(msgID)).Scan(&recalled); err != nil {
+		return false, fmt.Errorf("conversation/postgres: check message recall: %w", err)
+	}
+	return recalled, nil
+}
+
+func (r *ConversationRepository) TryMarkMessageRecalled(ctx context.Context, conversationID string, msgID uint64) (bool, error) {
+	tx, err := lockMessageRecall(ctx, conversationID, msgID)
+	if err != nil {
+		return false, err
+	}
+	const query = `
+		INSERT INTO message_recalls (conversation_id, msg_id)
+		VALUES ($1, $2::BIGINT)
+		ON CONFLICT (conversation_id, msg_id) DO NOTHING
+	`
+	tag, err := tx.Exec(ctx, query, conversationID, int64(msgID))
+	if err != nil {
+		return false, fmt.Errorf("conversation/postgres: insert message recall marker: %w", err)
+	}
+	if tag.RowsAffected() > 0 && strings.HasPrefix(conversationID, "grp:") {
+		// Wait for earlier participant changes before the handler allocates the recall version.
+		const lockTimeline = `SELECT 1 FROM group_timeline_meta WHERE conversation_id = $1 AND last_msg_id = $2 FOR UPDATE`
+		if _, err := tx.Exec(ctx, lockTimeline, conversationID, int64(msgID)); err != nil {
+			return false, fmt.Errorf("conversation/postgres: lock group timeline for recall: %w", err)
+		}
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func (r *ConversationRepository) SyncByUser(
@@ -699,7 +788,7 @@ func scanUserConversation(row rowScanner) (*model.UserConversation, error) {
 		isPinned,
 		isMuted,
 		draft,
-		uint64(maxInt64(0, lastMsgID)),
+		uint64(lastMsgID),
 		lastMsgPreview,
 		lastMsgAt,
 		uint64(maxInt64(0, syncVersion)),
