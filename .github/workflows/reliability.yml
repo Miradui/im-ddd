@@ -61,9 +61,16 @@ jobs:
           GROUP_READ_FANOUT_THRESHOLD: '3'
           GROUP_WRITE_FANOUT_HYSTERESIS: '3'
           GATEWAY_CHAOS_ENABLED: 'true'
+          DELIVERY_PARTITION_WORKERS: '4'
         run: |
           make m1-up
           grep -q '"backend":"opensearch"' .run/logs/search-svc.log
+          # The admin probe can respond before the consumer has started.
+          for attempt in {1..10}; do
+            if grep -q '"msg":"delivery-svc started"' .run/logs/delivery-svc.log; then break; fi
+            sleep 1
+          done
+          jq -e 'select(.msg == "delivery-svc started") | .partition_workers == 4' .run/logs/delivery-svc.log
 
       - name: Kafka restart, quarantine, replay and rebalance (race)
         timeout-minutes: 4
@@ -73,7 +80,7 @@ jobs:
           log="$RUNNER_TEMP/kafka.log"
           go test -tags=integration -race -count=1 -v -run '^TestKafka' ./pkg/mq/kafka | tee "$log"
           if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
-          for scenario in Recovery CancelInFlight LargeRecordAndRebalance; do
+          for scenario in Recovery CancelInFlight LargeRecordAndRebalance PartitionWorkers; do
             grep -q "^--- PASS: TestKafka${scenario} " "$log" || {
               echo "::error::Missing Kafka integration pass for $scenario"
               exit 1

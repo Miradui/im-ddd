@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/hxf/im-ddd/pkg/config"
 )
@@ -193,6 +194,91 @@ func TestKafkaRecovery(t *testing.T) {
 	}
 }
 
+func TestKafkaPartitionWorkers(t *testing.T) {
+	broker := testBroker(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	topic := "m62-" + uuid.NewString()
+	producer, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.AllowAutoTopicCreation(), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+	var records []*kgo.Record
+	for p := range int32(2) {
+		for range 3 {
+			records = append(records, &kgo.Record{Topic: topic, Partition: p, Value: []byte("event")})
+		}
+	}
+	if err := producer.ProduceSync(ctx, records...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewConsumerGroup(config.KafkaConfig{
+		Brokers: []string{broker}, ConsumerGroup: "cg-" + topic, Topics: []string{topic}, PartitionWorkers: 2,
+	}, nil, kgo.FetchMaxWait(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	defer c.client.AllowRebalance()
+	c.backoff = []time.Duration{100 * time.Millisecond}
+
+	// Keep the rebalance barrier across polls to force multiple fragments per
+	// partition in one batch, regardless of how the broker groups responses.
+	var batch kgo.Fetches
+	for batch.NumRecords() < len(records) {
+		fs := c.client.PollRecords(ctx, 1)
+		if err := fs.Err(); err != nil {
+			t.Fatal(err)
+		}
+		batch = append(batch, fs...)
+	}
+	entered := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+	c.processBatch(ctx, batch, time.Now(), func(ctx context.Context, r Record) error {
+		if r.Offset == 0 {
+			close(entered[r.Partition])
+			select {
+			case <-entered[1-r.Partition]:
+			case <-ctx.Done():
+				t.Error("partition handlers did not overlap")
+				return ctx.Err()
+			}
+		}
+		if r.Partition == 0 {
+			if r.Offset == 1 {
+				return errors.New("transient failure")
+			}
+			if r.Offset > 1 {
+				t.Error("handled unresolved suffix")
+			}
+		}
+		return nil
+	})
+	if got := c.client.CommittedOffsets()[topic]; got[0].Offset != 1 || got[1].Offset != 3 {
+		t.Fatal("wrong committed prefixes", got)
+	}
+	if got := c.client.PauseFetchPartitions(nil)[topic]; !slices.Equal(got, []int32{0}) {
+		t.Fatal("wrong paused partitions", got)
+	}
+	c.client.AllowRebalance()
+
+	var next atomic.Int64
+	if err := c.Run(ctx, func(_ context.Context, r Record) error {
+		if r.Partition != 0 || r.Offset != next.Add(1) || r.FinalAttempt != (r.Offset == 1) {
+			t.Errorf("unexpected retry: partition=%d offset=%d final=%t", r.Partition, r.Offset, r.FinalAttempt)
+		}
+		if r.Offset == 2 {
+			cancel()
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.client.CommittedOffsets()[topic]; next.Load() != 2 || got[0].Offset != 3 || got[1].Offset != 3 {
+		t.Fatalf("incomplete recovery: %v (%d calls)", got, next.Load())
+	}
+}
+
 // Cancel after the produce request was written, before the response is read.
 type cancelProduce struct {
 	cancel context.CancelFunc
@@ -236,34 +322,49 @@ func TestKafkaCancelInFlight(t *testing.T) {
 }
 
 func TestKafkaLargeRecordAndRebalance(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		workers int
+	}{{"serial", 1}, {"parallel", 2}} {
+		t.Run(tc.name, func(t *testing.T) { testLargeRecordAndRebalance(t, tc.workers) })
+	}
+}
+
+func testLargeRecordAndRebalance(t *testing.T, workers int) {
 	broker := testBroker(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	topic := "m57-" + uuid.NewString()
-	cfg := config.KafkaConfig{Brokers: []string{broker}, ConsumerGroup: "cg-" + topic, Topics: []string{topic}}
+	cfg := config.KafkaConfig{Brokers: []string{broker}, ConsumerGroup: "cg-" + topic, Topics: []string{topic}, PartitionWorkers: workers}
 	producer, err := kgo.NewClient(kgo.SeedBrokers(broker), kgo.AllowAutoTopicCreation(), kgo.RecordPartitioner(kgo.ManualPartitioner()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer producer.Close()
+	// Only two populated partitions: the second member cannot be assigned
+	// exclusively empty partitions even if the broker defaults to six.
+	create := kmsg.NewCreateTopicsRequest()
+	create.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: topic, NumPartitions: 2, ReplicationFactor: -1}}
+	created, err := create.RequestWith(ctx, producer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created.Topics) != 1 || created.Topics[0].ErrorCode != 0 {
+		t.Fatalf("create two-partition topic: %+v", created.Topics)
+	}
 	const size = 999900
 	const count = 12
-	for p := range int32(2) {
-		var records []*kgo.Record
-		for i := range count {
-			v := []byte("tail")
-			if i == 0 && p == 0 {
-				v = bytes.Repeat([]byte{0xff}, size)
-			}
-			records = append(records, &kgo.Record{Topic: topic, Partition: p, Value: v})
-		}
-		if err := producer.ProduceSync(ctx, records...).FirstErr(); err != nil {
-			t.Fatal(err)
-		}
+	if err := producer.ProduceSync(ctx,
+		&kgo.Record{Topic: topic, Partition: 0, Value: bytes.Repeat([]byte{0xff}, size)},
+		&kgo.Record{Topic: topic, Partition: 1, Value: []byte("prefix")},
+	).FirstErr(); err != nil {
+		t.Fatal(err)
 	}
 	entered, blocked, joined := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var ready, waitForBalance, assigned sync.Once
+	var moved int32
 	var next [2]atomic.Int64
+	var resumed [2]atomic.Bool
 	var bigAck atomic.Bool
 	consume := func(ctx context.Context, r Record) error {
 		if n := next[r.Partition].Add(1) - 1; n != r.Offset {
@@ -281,7 +382,10 @@ func TestKafkaLargeRecordAndRebalance(t *testing.T) {
 		} else {
 			opts = append(opts, kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, parts map[string][]int32) {
 				if len(parts[topic]) > 0 {
-					assigned.Do(func() { close(joined) })
+					assigned.Do(func() {
+						moved = parts[topic][0]
+						close(joined)
+					})
 				}
 			}))
 		}
@@ -303,7 +407,7 @@ func TestKafkaLargeRecordAndRebalance(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			done <- c.Run(ctx, func(ctx context.Context, r Record) error {
-				if first {
+				if first && r.Offset == 1 {
 					ready.Do(func() {
 						close(entered)
 						select {
@@ -311,6 +415,16 @@ func TestKafkaLargeRecordAndRebalance(t *testing.T) {
 						case <-ctx.Done():
 						}
 					})
+					// A cooperative rebalance can poll again before revocation.
+					// Keep the suffix pending until B actually owns a partition.
+					select {
+					case <-joined:
+					default:
+						return errors.New("hold suffix for handoff")
+					}
+				}
+				if !first && r.Offset == 1 {
+					resumed[r.Partition].Store(true)
 				}
 				return consume(ctx, r)
 			})
@@ -325,6 +439,28 @@ func TestKafkaLargeRecordAndRebalance(t *testing.T) {
 		return c
 	}
 	a := start(true)
+	// Establish a nonzero committed prefix on both partitions before the
+	// rebalance. All remaining records are already in Kafka when B joins.
+	for {
+		committed := a.client.CommittedOffsets()[topic]
+		if committed[0].Offset == 1 && committed[1].Offset == 1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("missing initial commits: %v", committed)
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	var tail []*kgo.Record
+	for p := range int32(2) {
+		for range count - 1 {
+			tail = append(tail, &kgo.Record{Topic: topic, Partition: p, Value: []byte("tail")})
+		}
+	}
+	if err := producer.ProduceSync(ctx, tail...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-entered:
 	case <-ctx.Done():
@@ -338,7 +474,7 @@ func TestKafkaLargeRecordAndRebalance(t *testing.T) {
 	}
 	for {
 		ac, bc := a.client.CommittedOffsets()[topic], b.client.CommittedOffsets()[topic]
-		if max(ac[0].Offset, bc[0].Offset) == count && max(ac[1].Offset, bc[1].Offset) == count {
+		if ac[1-moved].Offset == count && bc[moved].Offset == count {
 			break
 		}
 		select {
@@ -346,6 +482,9 @@ func TestKafkaLargeRecordAndRebalance(t *testing.T) {
 			t.Fatalf("incomplete suffix: %v %v", ac, bc)
 		case <-time.After(30 * time.Millisecond):
 		}
+	}
+	if !resumed[moved].Load() {
+		t.Fatalf("second member did not resume partition %d at offset 1", moved)
 	}
 	if !bigAck.Load() || next[0].Load() != count || next[1].Load() != count {
 		t.Fatal("large DLQ write or suffix lost")
