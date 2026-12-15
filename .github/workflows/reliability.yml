@@ -80,6 +80,22 @@ jobs:
             }
           done
 
+      - name: MongoDB outbox leases and Kafka batch acknowledgments (race)
+        timeout-minutes: 4
+        env:
+          M5_MONGO_URI: 'mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true'
+          M5_KAFKA_BROKER: '127.0.0.1:19092'
+        run: |
+          log="$RUNNER_TEMP/relay.log"
+          go test -tags=integration -race -count=1 -v -run '^TestMongoRelay' ./pkg/outbox | tee "$log"
+          if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
+          for scenario in Lease Kafka Cancel LeaseTimeout; do
+            grep -q "^--- PASS: TestMongoRelay${scenario} " "$log" || {
+              echo "::error::Missing MongoDB outbox integration pass for $scenario"
+              exit 1
+            }
+          done
+
       - name: PostgreSQL and OpenSearch recall and fanout integration (race)
         timeout-minutes: 5
         env:
