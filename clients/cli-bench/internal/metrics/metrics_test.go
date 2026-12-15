@@ -197,4 +197,30 @@ func TestBenchReport_RenderFormats(t *testing.T) {
 	if _, err := rep.Render("xml"); err == nil {
 		t.Fatalf("expected error for unsupported format")
 	}
+
+	// Default JSON omits by_position when empty.
+	if strings.Contains(jsonOut, `"by_position"`) {
+		t.Fatalf("expected by_position omitted when empty:\n%s", jsonOut)
+	}
+
+	// With ByPosition populated, table/markdown/json all include breakdown.
+	rep.ByPosition = []PositionLatencyStats{
+		{
+			Position:   1,
+			SendAckRTT: LatencyStats{Count: 10, P50Ms: 5.0, P99Ms: 9.5},
+			E2ELatency: LatencyStats{Count: 10, P50Ms: 12.0, P99Ms: 18.0},
+		},
+	}
+	posTable, err := rep.Render("table")
+	if err != nil || !strings.Contains(posTable, "POS") || !strings.Contains(posTable, "9.50") {
+		t.Fatalf("table with by_position failed: err=%v\n%s", err, posTable)
+	}
+	posMD, err := rep.Render("markdown")
+	if err != nil || !strings.Contains(posMD, "| Position | ACK Count |") || !strings.Contains(posMD, "| 1 | 10 | 5.00 | 9.50 | 10 | 12.00 | 18.00 |") {
+		t.Fatalf("markdown with by_position failed: err=%v\n%s", err, posMD)
+	}
+	posJSON, err := rep.Render("json")
+	if err != nil || !strings.Contains(posJSON, `"by_position"`) || !strings.Contains(posJSON, `"position": 1`) {
+		t.Fatalf("json with by_position failed: err=%v\n%s", err, posJSON)
+	}
 }

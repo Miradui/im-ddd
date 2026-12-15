@@ -21,6 +21,7 @@ type Config struct {
 	RatePerSender float64
 	Timeout       time.Duration
 	AuthWorkers   int
+	ByPos         bool
 }
 
 type userPair struct {
@@ -117,7 +118,7 @@ func Run(parentCtx context.Context, cfg Config) (*metrics.BenchReport, error) {
 		RateLimitedCount:  rateLimitedCount.Load(),
 		ErrorCount:        errorCount.Load(),
 	}
-	measure(ctx, pairs, report)
+	measure(ctx, pairs, report, cfg.ByPos)
 	return report, nil
 }
 

@@ -123,20 +123,28 @@ func round3(v float64) float64 {
 	return math.Round(v*1000) / 1000
 }
 
+// PositionLatencyStats summarizes ACK and delivery latency for one 1-based send position per pair.
+type PositionLatencyStats struct {
+	Position   int          `json:"position"`
+	SendAckRTT LatencyStats `json:"send_ack_rtt_ms"`
+	E2ELatency LatencyStats `json:"e2e_delivery_latency_ms"`
+}
+
 // BenchReport captures the full outcome of a distributed benchmark run.
 type BenchReport struct {
-	APIURL                   string       `json:"api_url"`
-	Gateways                 []string     `json:"gateways"`
-	Pairs                    int          `json:"pairs"`
-	ActiveConnections        int          `json:"active_connections"`
-	MsgsPerPair              int          `json:"msgs_per_pair"`
-	TotalTargetMsgs          int          `json:"total_target_msgs"`
-	RatePerSender            float64      `json:"rate_per_sender"`
-	DurationMs               float64      `json:"duration_ms"`
-	ConnectAuth              LatencyStats `json:"connect_auth_ms"`
-	SendAckRTT               LatencyStats `json:"send_ack_rtt_ms"`
-	E2ELatency               LatencyStats `json:"e2e_delivery_latency_ms"`
-	SentCount                int64        `json:"sent_count"`
+	APIURL                   string                 `json:"api_url"`
+	Gateways                 []string               `json:"gateways"`
+	Pairs                    int                    `json:"pairs"`
+	ActiveConnections        int                    `json:"active_connections"`
+	MsgsPerPair              int                    `json:"msgs_per_pair"`
+	TotalTargetMsgs          int                    `json:"total_target_msgs"`
+	RatePerSender            float64                `json:"rate_per_sender"`
+	DurationMs               float64                `json:"duration_ms"`
+	ConnectAuth              LatencyStats           `json:"connect_auth_ms"`
+	SendAckRTT               LatencyStats           `json:"send_ack_rtt_ms"`
+	E2ELatency               LatencyStats           `json:"e2e_delivery_latency_ms"`
+	ByPosition               []PositionLatencyStats `json:"by_position,omitempty"`
+	SentCount                int64                  `json:"sent_count"`
 	AckedCount               int64        `json:"acked_count"`
 	DeliveredCount           int64        `json:"delivered_count"`
 	DuplicateAckCount        int64        `json:"duplicate_ack_count"`
@@ -214,6 +222,21 @@ func (r *BenchReport) RenderTable() string {
 	fmt.Fprintf(tw2, "Verdict\t%s\n", status)
 	_ = tw2.Flush()
 
+	if len(r.ByPosition) > 0 {
+		fmt.Fprintln(&buf)
+		tw3 := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw3, "POS\tACK N\tACK P50\tACK P99\tDELIV N\tDELIV P50\tDELIV P99")
+		fmt.Fprintln(tw3, "---\t-----\t-------\t-------\t-------\t---------\t---------")
+		for _, pos := range r.ByPosition {
+			fmt.Fprintf(tw3, "%d\t%d\t%.2f\t%.2f\t%d\t%.2f\t%.2f\n",
+				pos.Position,
+				pos.SendAckRTT.Count, pos.SendAckRTT.P50Ms, pos.SendAckRTT.P99Ms,
+				pos.E2ELatency.Count, pos.E2ELatency.P50Ms, pos.E2ELatency.P99Ms,
+			)
+		}
+		_ = tw3.Flush()
+	}
+
 	return buf.String()
 }
 
@@ -258,6 +281,19 @@ func (r *BenchReport) RenderMarkdown() string {
 	fmt.Fprintf(&buf, "| Rate Limited (429) | %d |\n", r.RateLimitedCount)
 	fmt.Fprintf(&buf, "| Total Errors | %d |\n", r.ErrorCount)
 	fmt.Fprintf(&buf, "| Verdict | **%s** |\n", status)
+
+	if len(r.ByPosition) > 0 {
+		fmt.Fprintln(&buf)
+		fmt.Fprintln(&buf, "| Position | ACK Count | ACK P50 (ms) | ACK P99 (ms) | Delivery Count | Delivery P50 (ms) | Delivery P99 (ms) |")
+		fmt.Fprintln(&buf, "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+		for _, pos := range r.ByPosition {
+			fmt.Fprintf(&buf, "| %d | %d | %.2f | %.2f | %d | %.2f | %.2f |\n",
+				pos.Position,
+				pos.SendAckRTT.Count, pos.SendAckRTT.P50Ms, pos.SendAckRTT.P99Ms,
+				pos.E2ELatency.Count, pos.E2ELatency.P50Ms, pos.E2ELatency.P99Ms,
+			)
+		}
+	}
 
 	return buf.String()
 }

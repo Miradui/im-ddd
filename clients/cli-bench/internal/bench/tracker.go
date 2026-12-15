@@ -12,6 +12,7 @@ import (
 // registration. Closing written publishes the outcome to the pair observer.
 type sendAttempt struct {
 	id      string
+	pos     int
 	written chan struct{}
 	at      time.Time
 	ok      bool
@@ -26,6 +27,7 @@ type observation struct {
 
 type accepted struct {
 	observation
+	pos         int
 	sentAt      time.Time
 	deliveredAt time.Time
 }
@@ -133,7 +135,8 @@ func (t *pairTracker) accept(o observation) {
 		t.invalidAcks++
 		return
 	}
-	a := &accepted{observation: o, sentAt: t.attempts[o.clientID].at}
+	attempt := t.attempts[o.clientID]
+	a := &accepted{observation: o, pos: attempt.pos, sentAt: attempt.at}
 	t.acks[o.clientID], t.byMsgID[o.msgID], t.bySeq[o.seq] = a, a, a
 	for _, p := range t.pending[o.msgID] {
 		t.deliver(a, p)

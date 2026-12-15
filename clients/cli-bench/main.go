@@ -67,6 +67,7 @@ func runBench(ctx context.Context, args []string) int {
 	msgs := fs.Int("msgs", 20, "Number of messages sent per pair")
 	rate := fs.Float64("rate", 0, "Optional per-sender messages/sec cap (0 = unlimited)")
 	timeout := fs.Duration("timeout", 60*time.Second, "Overall benchmark timeout")
+	byPos := fs.Bool("by-pos", false, "Include per-send-position ACK and delivery latency breakdown")
 	output := fs.String("output", "table", "Output format: table | markdown | json")
 
 	if err := fs.Parse(args); err != nil {
@@ -80,6 +81,7 @@ func runBench(ctx context.Context, args []string) int {
 		MsgsPerPair:   *msgs,
 		RatePerSender: *rate,
 		Timeout:       *timeout,
+		ByPos:         *byPos,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bench failed: %v\n", err)

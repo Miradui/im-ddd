@@ -64,12 +64,16 @@ func push(t *testing.T, p *userPair, id string, msg, seq uint64) *gatewayv1.Fram
 }
 
 func startRound(n int, rate float64, pairs ...*userPair) <-chan *metrics.BenchReport {
+	return startRoundWithOptions(n, rate, false, pairs...)
+}
+
+func startRoundWithOptions(n int, rate float64, byPos bool, pairs ...*userPair) <-chan *metrics.BenchReport {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	result := make(chan *metrics.BenchReport, 1)
 	go func() {
 		defer cancel()
 		r := &metrics.BenchReport{MsgsPerPair: n, TotalTargetMsgs: len(pairs) * n, RatePerSender: rate}
-		measure(ctx, pairs, r)
+		measure(ctx, pairs, r, byPos)
 		result <- r
 	}()
 	return result
@@ -364,4 +368,36 @@ func TestCancelledSetupReturnsError(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled connection: %v", err)
 	}
+}
+
+func TestByPositionBreakdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, s, r := fakePair(0)
+		q, s2, r2 := fakePair(1)
+		done := startRoundWithOptions(2, 0, true, p, q)
+		p1, p2 := <-s.ids, <-s.ids
+		q1, q2 := <-s2.ids, <-s2.ids
+		time.Sleep(4 * time.Millisecond)
+		s.inbox <- ack(t, p, p1, 10, 1)
+		s2.inbox <- ack(t, q, q1, 20, 1)
+		time.Sleep(6 * time.Millisecond)
+		r.inbox <- push(t, p, p1, 10, 1)
+		r2.inbox <- push(t, q, q1, 20, 1)
+		time.Sleep(10 * time.Millisecond)
+		s.inbox <- ack(t, p, p2, 11, 2)
+		s2.inbox <- ack(t, q, q2, 21, 2)
+		time.Sleep(5 * time.Millisecond)
+		r.inbox <- push(t, p, p2, 11, 2)
+		r2.inbox <- push(t, q, q2, 21, 2)
+		got := <-done
+		if !got.Passed || len(got.ByPosition) != 2 {
+			t.Fatalf("unexpected by-position result: %+v", got)
+		}
+		if got.ByPosition[0].Position != 1 || got.ByPosition[0].SendAckRTT.Count != 2 || got.ByPosition[0].SendAckRTT.P50Ms != 4 || got.ByPosition[0].E2ELatency.P50Ms != 10 {
+			t.Fatalf("unexpected position 1 stats: %+v", got.ByPosition[0])
+		}
+		if got.ByPosition[1].Position != 2 || got.ByPosition[1].SendAckRTT.Count != 2 || got.ByPosition[1].SendAckRTT.P50Ms != 20 || got.ByPosition[1].E2ELatency.P50Ms != 25 {
+			t.Fatalf("unexpected position 2 stats: %+v", got.ByPosition[1])
+		}
+	})
 }

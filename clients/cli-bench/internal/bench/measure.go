@@ -27,7 +27,7 @@ type pairResult struct {
 	uplink, elapsed time.Duration
 }
 
-func measure(ctx context.Context, pairs []*userPair, report *metrics.BenchReport) {
+func measure(ctx context.Context, pairs []*userPair, report *metrics.BenchReport, byPos bool) {
 	results := make([]pairResult, len(pairs))
 	var completed, observers sync.WaitGroup
 	completed.Add(len(pairs))
@@ -41,7 +41,7 @@ func measure(ctx context.Context, pairs []*userPair, report *metrics.BenchReport
 	completed.Wait()
 	close(stop)
 	observers.Wait()
-	combine(results, report)
+	combine(results, report, byPos)
 }
 
 func measurePair(parent context.Context, p *userPair, n int, rate float64, start time.Time, complete func(), stop <-chan struct{}) pairResult {
@@ -157,7 +157,7 @@ func sendMessages(ctx context.Context, p *userPair, n int, rate float64, writes 
 			}
 		}
 		id := fmt.Sprintf("bench-p%d-m%d-%s", p.index, m, uuid.NewString()[:8])
-		a := &sendAttempt{id: id, written: make(chan struct{})}
+		a := &sendAttempt{id: id, pos: m + 1, written: make(chan struct{})}
 		select {
 		case writes <- a:
 		case <-ctx.Done():
@@ -175,10 +175,15 @@ func sendMessages(ctx context.Context, p *userPair, n int, rate float64, writes 
 	return sent
 }
 
-func combine(results []pairResult, report *metrics.BenchReport) {
+func combine(results []pairResult, report *metrics.BenchReport, byPos bool) {
 	var uplink, elapsed time.Duration
 	ackRTT := make([]time.Duration, 0, report.TotalTargetMsgs)
 	delivery := make([]time.Duration, 0, report.TotalTargetMsgs)
+	var ackByPos, deliveryByPos [][]time.Duration
+	if byPos && report.MsgsPerPair > 0 {
+		ackByPos = make([][]time.Duration, report.MsgsPerPair)
+		deliveryByPos = make([][]time.Duration, report.MsgsPerPair)
+	}
 	// msg_id is globally unique. A collision makes both identities ambiguous;
 	// exclude both from latency and completeness, independent of pair order.
 	owners := make(map[uint64]int, report.TotalTargetMsgs)
@@ -198,9 +203,18 @@ func combine(results []pairResult, report *metrics.BenchReport) {
 				}
 				continue
 			}
-			ackRTT = append(ackRTT, a.at.Sub(a.sentAt))
+			ackDur := a.at.Sub(a.sentAt)
+			ackRTT = append(ackRTT, ackDur)
+			posIdx := a.pos - 1
+			if byPos && posIdx >= 0 && posIdx < len(ackByPos) {
+				ackByPos[posIdx] = append(ackByPos[posIdx], ackDur)
+			}
 			if !a.deliveredAt.IsZero() {
-				delivery = append(delivery, a.deliveredAt.Sub(a.sentAt))
+				delivDur := a.deliveredAt.Sub(a.sentAt)
+				delivery = append(delivery, delivDur)
+				if byPos && posIdx >= 0 && posIdx < len(deliveryByPos) {
+					deliveryByPos[posIdx] = append(deliveryByPos[posIdx], delivDur)
+				}
 			}
 		}
 		report.SentCount += int64(r.sent)
@@ -213,6 +227,16 @@ func combine(results []pairResult, report *metrics.BenchReport) {
 	}
 	report.DurationMs = float64(elapsed) / float64(time.Millisecond)
 	report.SendAckRTT, report.E2ELatency = metrics.Summarize(ackRTT), metrics.Summarize(delivery)
+	if byPos && len(ackByPos) > 0 {
+		report.ByPosition = make([]metrics.PositionLatencyStats, len(ackByPos))
+		for i := range ackByPos {
+			report.ByPosition[i] = metrics.PositionLatencyStats{
+				Position:   i + 1,
+				SendAckRTT: metrics.Summarize(ackByPos[i]),
+				E2ELatency: metrics.Summarize(deliveryByPos[i]),
+			}
+		}
+	}
 	report.AckedCount, report.DeliveredCount = int64(len(ackRTT)), int64(len(delivery))
 	report.AckFailedCount = int64(report.TotalTargetMsgs) - report.AckedCount
 	if uplink > 0 {
