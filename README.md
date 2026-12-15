@@ -24,7 +24,7 @@
 - **编译器级 DDD 架构守卫**：7 个核心业务微服务严格遵循 **Clean Architecture + 六边形架构（Ports & Adapters）**，并通过基于 `go/packages` 的静态依赖守卫（[`pkg/archtest`](pkg/archtest/)）强制阻止任何基础设施代码逆向渗入 `domain/` 与 `usecase/`。
 - **双网关长连接与高可用自愈**：默认运行 `gw-1` / `gw-2` 双 WebSocket 网关（Protobuf 二进制帧），通过 **etcd 10s Lease** 注册保活；实测 `SIGKILL` 强杀 `gateway-1` 后 etcd 自动摘除、客户端无感切至 `gateway-2` 并经 **Two-Phase Sync** 零丢包补齐宕机期消息。
 - **消息不丢、不重、严格有序**：
-  - **双模式会话级 `Seq` 候选号**：支持 **Redis 原子递增 + MongoDB 冷启动安全恢复** 与 **MongoDB Leaf-Segment 双 Buffer 异步预取号段发号器**（`SEQ_ALLOCATOR_MODE=segment`，消耗达 80% 后台预取下一号段，不依赖 Redis 持久化）。[M5 消息事务](docs/architecture/08-message-consistency.md)按已提交会话尾序号校准候选值，避免重启或回滚引入空号。
+  - **三模式会话级 `Seq` 分配**：支持 **Redis 原子递增 + MongoDB 冷启动安全恢复**、**MongoDB Leaf-Segment 双 Buffer 异步预取号段**（`SEQ_ALLOCATOR_MODE=segment`）与 **纯事务尾序号分配**（`SEQ_ALLOCATOR_MODE=tx`）。[M5/M6 消息事务](docs/architecture/08-message-consistency.md)统一在事务内按已提交尾序号分配连续 `seq`（支持同会话单事务批提交），避免重启或回滚引入空号。
   - **强事务 Outbox**：MongoDB 副本集（`rs0`）多文档 ACID 事务原子写入 `messages + outbox_events`，PG 业务域使用 `FOR UPDATE SKIP LOCKED` Outbox Relay 可靠投递 Kafka；
   - **Push + Pull 空洞自愈 & 三层幂等**：客户端自动检测 `seq > local_seq + 1` 并精准补拉缺失区间；`(sender_id, client_msg_id)` Redis + DB 唯一索引 + 消费端 `consumed_events` 实现全链路幂等。
   - **[Web 消息恢复](docs/architecture/09-web-recovery.md)** 支持丢 ACK 后刷新重试、离线历史逐页保存，以及补齐空洞后更新已读进度。
@@ -223,7 +223,7 @@ npm run test:e2e
 ```bash
 SEQ_ALLOCATOR_MODE=segment SEQ_SEGMENT_STEP=20 \
 GROUP_READ_FANOUT_THRESHOLD=3 GROUP_WRITE_FANOUT_HYSTERESIS=3 \
-GATEWAY_CHAOS_ENABLED=true DELIVERY_PARTITION_WORKERS=4 ./scripts/dev-m1.sh up
+GATEWAY_CHAOS_ENABLED=true GATEWAY_SEND_BATCH_SIZE=32 DELIVERY_PARTITION_WORKERS=4 ./scripts/dev-m1.sh up
 
 make e2e      # 6 项，含群扩散往返切换、SIGKILL gateway-1、etcd 摘除与 gw-2 补拉
 make chaos    # CLI 4 项分布式混沌演练清单（跨网关 / 并发幂等 / 服务端丢包补拉 / 断线切换）
@@ -231,7 +231,7 @@ make chaos    # CLI 4 项分布式混沌演练清单（跨网关 / 并发幂等 
 
 ### 4. 本地实机压测基准（`cli-bench`，M5 调整前的历史样本）
 
-当前结果见 [M6.2 投递分区并发与 ACK 诊断](docs/architecture/12-delivery-performance.md)。投递服务默认串行；上面的测试集群显式开启四路并发。压测分别报告 ACK 和接收完成吞吐、重复帧与异常帧。升级消息服务前先停旧版 Relay，避免两版同时处理同一批[批量发布租约](docs/architecture/11-outbox-performance.md)。
+当前结果见 [M6.3 发送路径精简与同连接有序批提交](docs/architecture/13-send-ack-performance.md) 与 [M6.2 投递分区并发](docs/architecture/12-delivery-performance.md)。网关批合并（`GATEWAY_SEND_BATCH_SIZE`）和投递分区并发（`DELIVERY_PARTITION_WORKERS`）默认均为 1；上面的测试集群显式开启 `32` 与 `4`。压测支持 `--by-pos` 按发送位置拆分延迟，并分别报告 ACK 和接收完成吞吐、重复帧与异常帧。升级消息服务前先停旧版 Relay，避免两版同时处理同一批[批量发布租约](docs/architecture/11-outbox-performance.md)。
 
 ```bash
 go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
@@ -261,6 +261,7 @@ go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 10. [10. Kafka 消费失败、死信与定向重放](docs/architecture/10-kafka-recovery.md)
 11. [11. 跨网关性能复测与 Outbox 批量发布](docs/architecture/11-outbox-performance.md)
 12. [12. 投递分区并发与 ACK 等待诊断](docs/architecture/12-delivery-performance.md)
+13. [13. 发送路径精简与同连接有序批提交](docs/architecture/13-send-ack-performance.md)
 
 ---
 

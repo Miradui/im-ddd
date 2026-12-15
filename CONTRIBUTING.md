@@ -100,7 +100,7 @@ For cross-service flows, gateway routing, fanout, or recovery changes, also run 
 # Three members must retain the previous mode in both directions.
 SEQ_ALLOCATOR_MODE=segment SEQ_SEGMENT_STEP=20 \
 GROUP_READ_FANOUT_THRESHOLD=3 GROUP_WRITE_FANOUT_HYSTERESIS=3 \
-GATEWAY_CHAOS_ENABLED=true DELIVERY_PARTITION_WORKERS=4 make m1-up
+GATEWAY_CHAOS_ENABLED=true GATEWAY_SEND_BATCH_SIZE=32 DELIVERY_PARTITION_WORKERS=4 make m1-up
 
 # End-to-end M1–M5 suite, including two group fanout round trips
 make e2e
@@ -116,7 +116,7 @@ M5_KAFKA_BROKER=127.0.0.1:19092 go test -race -tags=integration -count=1 -v -run
 make chaos
 ```
 
-The distributed suite uses four delivery workers, matching Reliability CI. Check `partition_workers` in `.run/logs/delivery-svc.log` after startup. The default is one; changing it requires restarting `delivery-svc`. See the [delivery benchmark](docs/architecture/12-delivery-performance.md) for the comparison and downstream concurrency costs.
+The distributed suite uses `GATEWAY_SEND_BATCH_SIZE=32` and `DELIVERY_PARTITION_WORKERS=4`, matching Reliability CI. Check `send_batch_size` in `.run/logs/gateway-{1,2}.log` and `partition_workers` in `.run/logs/delivery-svc.log` after startup. Both default to `1`; changing them requires restarting the respective service. See the [send ACK benchmark](docs/architecture/13-send-ack-performance.md) and [delivery benchmark](docs/architecture/12-delivery-performance.md) for controlled comparisons, `SEQ_ALLOCATOR_MODE=tx`, and downstream concurrency tradeoffs.
 
 The [Kafka recovery runbook](docs/architecture/10-kafka-recovery.md) covers offset commits, failure injection and safe per-group replay. A missing `M5_KAFKA_BROKER` skips the Kafka integration tests locally; Reliability CI requires all four scenarios and rejects skips.
 

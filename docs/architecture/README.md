@@ -116,3 +116,4 @@ flowchart TB
 | [10-kafka-recovery.md](10-kafka-recovery.md) | Kafka 分区退避、重启与再均衡、死信坐标、人工重放和幂等验收 |
 | [11-outbox-performance.md](11-outbox-performance.md) | M6.1 压测口径、分段追踪、批量发布、租约恢复与 ACK 回退 |
 | [12-delivery-performance.md](12-delivery-performance.md) | M6.2 同连接 ACK 等待、投递分区并发对照、资源开销与回退 |
+| [13-send-ack-performance.md](13-send-ack-performance.md) | M6.3 发送路径精简、纯事务序号模式与同连接有序批提交对照 |
