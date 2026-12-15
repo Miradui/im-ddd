@@ -88,12 +88,13 @@ type RedisConfig struct {
 
 // KafkaConfig defines reusable Kafka client parameters.
 type KafkaConfig struct {
-	Brokers       []string      `yaml:"brokers"`
-	ClientID      string        `yaml:"client_id"`
-	ConsumerGroup string        `yaml:"consumer_group"`
-	Topics        []string      `yaml:"topics"`
-	EnableReplay  bool          `yaml:"enable_replay"` // Only for idempotent projections.
-	DialTimeout   time.Duration `yaml:"dial_timeout"`
+	Brokers          []string      `yaml:"brokers"`
+	ClientID         string        `yaml:"client_id"`
+	ConsumerGroup    string        `yaml:"consumer_group"`
+	Topics           []string      `yaml:"topics"`
+	EnableReplay     bool          `yaml:"enable_replay"`     // Only for idempotent projections.
+	PartitionWorkers int           `yaml:"partition_workers"` // Zero or one keeps handlers serial.
+	DialTimeout      time.Duration `yaml:"dial_timeout"`
 }
 
 // EtcdConfig defines reusable etcd client parameters.

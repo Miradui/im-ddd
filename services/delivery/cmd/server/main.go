@@ -123,9 +123,10 @@ func main() {
 	}()
 
 	consumer, err := kafka.NewConsumerGroup(pkgconfig.KafkaConfig{
-		Brokers:       cfg.KafkaBrokers,
-		ClientID:      "delivery-svc",
-		ConsumerGroup: cfg.ConsumerGroup,
+		Brokers:          cfg.KafkaBrokers,
+		ClientID:         "delivery-svc",
+		ConsumerGroup:    cfg.ConsumerGroup,
+		PartitionWorkers: cfg.PartitionWorkers,
 		Topics: []string{
 			router.TopicMessageAccepted,
 			router.TopicMessageRecalled,
@@ -151,6 +152,7 @@ func main() {
 	)
 	logger.Info("delivery-svc started",
 		slog.String("consumer_group", cfg.ConsumerGroup),
+		slog.Int("partition_workers", cfg.PartitionWorkers),
 		slog.Any("brokers", cfg.KafkaBrokers),
 		slog.String("presence_addr", cfg.PresenceAddr),
 		slog.String("group_addr", cfg.GroupAddr),

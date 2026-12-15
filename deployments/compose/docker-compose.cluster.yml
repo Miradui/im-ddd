@@ -485,6 +485,7 @@ services:
         SERVICE_NAME: delivery-svc
     environment:
       DELIVERY_ADMIN_ADDR: ":19105"
+      DELIVERY_PARTITION_WORKERS: "${DELIVERY_PARTITION_WORKERS:-1}"
       KAFKA_BROKERS: "kafka:9092"
       PRESENCE_ADDR: "presence-svc:9104"
       GROUP_ADDR: "group-svc:9107"

@@ -35,6 +35,7 @@ type Record struct {
 }
 
 // HandlerFunc processes a single consumed Kafka record.
+// With PartitionWorkers > 1 it may be called concurrently across physical partitions.
 // Return nil after durable success, a classified invalid-record error for
 // immediate quarantine, or any other error for bounded retry.
 type HandlerFunc func(ctx context.Context, rec Record) error
@@ -58,16 +59,17 @@ type retry struct {
 // ConsumerGroup wraps a franz-go consumer group for ordered per-partition processing
 // with explicit offset commits and graceful shutdown.
 type ConsumerGroup struct {
-	client      *kgo.Client
-	logger      *slog.Logger
-	group       string
-	topics      []string
-	inbox       string
-	backoff     []time.Duration
-	batchWindow time.Duration
-	publish     func(context.Context, *kgo.Record) error
-	mu          sync.Mutex // Poll preparation can overlap a revoke callback.
-	retries     map[partition]retry
+	client           *kgo.Client
+	logger           *slog.Logger
+	group            string
+	topics           []string
+	inbox            string
+	backoff          []time.Duration
+	batchWindow      time.Duration
+	partitionWorkers int
+	publish          func(context.Context, *kgo.Record) error
+	mu               sync.Mutex // Poll preparation can overlap a revoke callback.
+	retries          map[partition]retry
 }
 
 // NewConsumerGroup creates a Kafka ConsumerGroup subscribing to cfg.Topics under cfg.ConsumerGroup.
@@ -87,8 +89,9 @@ func NewConsumerGroup(cfg config.KafkaConfig, logger *slog.Logger, extraOpts ...
 
 	c := &ConsumerGroup{
 		logger: logger, group: cfg.ConsumerGroup, topics: slices.Clone(cfg.Topics),
-		backoff:     []time.Duration{time.Second, 5 * time.Second, 30 * time.Second},
-		batchWindow: 20 * time.Second, retries: make(map[partition]retry),
+		backoff:          []time.Duration{time.Second, 5 * time.Second, 30 * time.Second},
+		partitionWorkers: cfg.PartitionWorkers,
+		batchWindow:      20 * time.Second, retries: make(map[partition]retry),
 	}
 	topics := slices.Clone(cfg.Topics)
 	if cfg.EnableReplay {
@@ -181,6 +184,7 @@ func (c *ConsumerGroup) Run(ctx context.Context, handler HandlerFunc) error {
 	for ctx.Err() == nil {
 		pollCtx, cancel := c.pollContext(ctx)
 		fetches := c.client.PollRecords(pollCtx, 128)
+		polledAt := time.Now()
 		cancel()
 		if fetches.IsClientClosed() || ctx.Err() != nil {
 			return nil
@@ -192,42 +196,105 @@ func (c *ConsumerGroup) Run(ctx context.Context, handler HandlerFunc) error {
 			outcomes.WithLabelValues(c.group, fe.Topic, "fetch_error").Inc()
 			c.logger.Error("kafka fetch error", "group", c.group, "topic", fe.Topic, "partition", fe.Partition, "error", fe.Err)
 		}
-		c.processBatch(ctx, fetches, handler)
+		c.processBatch(ctx, fetches, polledAt, handler)
 		c.client.AllowRebalance()
 	}
 	return nil
 }
 
-// BlockRebalanceOnPoll excludes revoke callbacks throughout processing.
-func (c *ConsumerGroup) processBatch(ctx context.Context, fetches kgo.Fetches, handler HandlerFunc) {
-	var processed []*kgo.Record
-	rewind := make(map[string]map[int32]kgo.EpochOffset)
-	paused := make(map[string][]int32)
+type partitionBatch struct {
+	records []*kgo.Record
+	last    *kgo.Record // Last record in the completed prefix.
+	rewind  *kgo.Record // First unresolved record, including an unstarted suffix.
+	pause   bool
+	pending retry
+}
+
+// Each worker owns a whole physical partition. Only the poller accesses the
+// retries map; BlockRebalanceOnPoll excludes revoke callbacks until it finishes.
+func (c *ConsumerGroup) handleBatch(ctx context.Context, fetches kgo.Fetches, polledAt time.Time, handler HandlerFunc) map[partition]*partitionBatch {
 	// Leave room inside the 60s rebalance timeout for one last handler,
 	// quarantine and prefix commit. Unstarted suffixes are rewound, not paused.
 	deadline := time.Now().Add(c.batchWindow)
-	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-		if _, blocked := rewind[p.Topic][p.Partition]; blocked {
+	run := func(b *partitionBatch, records []*kgo.Record) {
+		if b.rewind != nil {
 			return
 		}
-		for _, raw := range p.Records {
+		for _, raw := range records {
 			if ctx.Err() != nil {
 				return
 			}
-			deferRecord := time.Now().After(deadline)
-			if deferRecord || !c.process(ctx, raw, handler) {
-				if rewind[p.Topic] == nil {
-					rewind[p.Topic] = make(map[int32]kgo.EpochOffset)
-				}
-				rewind[p.Topic][p.Partition] = kgo.EpochOffset{Epoch: raw.LeaderEpoch, Offset: raw.Offset}
-				if !deferRecord {
-					paused[p.Topic] = append(paused[p.Topic], p.Partition)
-				}
+			if time.Now().After(deadline) {
+				b.rewind = raw
 				return
 			}
-			processed = append(processed, raw)
+			if !c.process(ctx, raw, &b.pending, polledAt, handler) {
+				b.rewind, b.pause = raw, true
+				return
+			}
+			b.last = raw
+		}
+	}
+
+	parts := make(map[partition]*partitionBatch)
+	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+		if len(p.Records) == 0 {
+			return
+		}
+		key := partition{p.Topic, p.Partition}
+		b := parts[key]
+		if b == nil {
+			b = &partitionBatch{pending: c.retries[key]}
+			parts[key] = b
+		}
+		if c.partitionWorkers <= 1 {
+			run(b, p.Records) // Preserve fetch order even for interleaved fragments.
+		} else {
+			b.records = append(b.records, p.Records...)
 		}
 	})
+	if c.partitionWorkers > 1 && len(parts) != 0 {
+		jobs := make(chan *partitionBatch, len(parts))
+		for _, b := range parts {
+			jobs <- b
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range min(c.partitionWorkers, len(parts)) {
+			wg.Go(func() {
+				for b := range jobs {
+					run(b, b.records)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	return parts
+}
+
+func (c *ConsumerGroup) processBatch(ctx context.Context, fetches kgo.Fetches, polledAt time.Time, handler HandlerFunc) {
+	var processed []*kgo.Record
+	rewind := make(map[string]map[int32]kgo.EpochOffset)
+	paused := make(map[string][]int32)
+	for p, b := range c.handleBatch(ctx, fetches, polledAt, handler) {
+		if b.pending.attempts == 0 {
+			delete(c.retries, p)
+		} else {
+			c.retries[p] = b.pending
+		}
+		if b.last != nil {
+			processed = append(processed, b.last)
+		}
+		if raw := b.rewind; raw != nil {
+			if rewind[p.topic] == nil {
+				rewind[p.topic] = make(map[int32]kgo.EpochOffset)
+			}
+			rewind[p.topic][p.id] = kgo.EpochOffset{Epoch: raw.LeaderEpoch, Offset: raw.Offset}
+			if b.pause {
+				paused[p.topic] = append(paused[p.topic], p.id)
+			}
+		}
+	}
 	if len(processed) > 0 {
 		commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := c.client.CommitRecords(commitCtx, processed...); err != nil {
@@ -242,9 +309,9 @@ func (c *ConsumerGroup) processBatch(ctx context.Context, fetches kgo.Fetches, h
 	}
 }
 
-func (c *ConsumerGroup) process(ctx context.Context, raw *kgo.Record, handler HandlerFunc) bool {
+func (c *ConsumerGroup) process(ctx context.Context, raw *kgo.Record, pending *retry, polledAt time.Time, handler HandlerFunc) bool {
 	p := partition{raw.Topic, raw.Partition}
-	state := c.retries[p]
+	state := *pending
 	if state.offset != raw.Offset {
 		state = retry{offset: raw.Offset}
 	}
@@ -266,11 +333,11 @@ func (c *ConsumerGroup) process(ctx context.Context, raw *kgo.Record, handler Ha
 			rec.Replayed = replay
 			rec.FinalAttempt = state.attempts > len(c.backoff)
 			handlerCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			err = handle(handlerCtx, handler, rec)
+			err = handle(handlerCtx, handler, rec, polledAt)
 			cancel()
 		}
 		if err == nil {
-			delete(c.retries, p)
+			*pending = retry{}
 			count("success")
 			return true
 		}
@@ -280,7 +347,7 @@ func (c *ConsumerGroup) process(ctx context.Context, raw *kgo.Record, handler Ha
 		reason := failureReason(err)
 		if reason == "exhausted" && state.attempts <= len(c.backoff) {
 			state.until = time.Now().Add(c.backoff[state.attempts-1])
-			c.retries[p] = state
+			*pending = state
 			count("retry")
 			c.logger.Warn("kafka retry scheduled", "group", c.group, "topic", p.topic, "partition", p.id, "offset", raw.Offset, "attempts", state.attempts, "error_type", fmt.Sprintf("%T", err))
 			return false
@@ -292,26 +359,28 @@ func (c *ConsumerGroup) process(ctx context.Context, raw *kgo.Record, handler Ha
 	defer cancel()
 	if err := c.publish(pubCtx, dlq); err != nil {
 		state.until = time.Now().Add(5 * time.Second)
-		c.retries[p] = state
+		*pending = state
 		count("dlq_error")
 		c.logger.Error("kafka DLQ unavailable", "group", c.group, "topic", p.topic, "partition", p.id, "offset", raw.Offset, "error_type", fmt.Sprintf("%T", err))
 		return false
 	}
-	delete(c.retries, p)
+	*pending = retry{}
 	count("dead_letter")
 	c.logger.Error("kafka record quarantined", "group", c.group, "topic", source.Topic, "partition", source.Partition, "offset", source.Offset, "reason", state.reason, "attempts", state.attempts, "replay", replay, "dlq_partition", dlq.Partition, "dlq_offset", dlq.Offset)
 	return true
 }
 
-func handle(ctx context.Context, handler HandlerFunc, rec Record) error {
+func handle(ctx context.Context, handler HandlerFunc, rec Record, polledAt time.Time) error {
 	if traceID := rec.Headers[TraceIDHeaderKey]; traceID != "" {
 		ctx = obs.WithTraceID(ctx, traceID)
 	}
 	if tp := rec.Headers[TraceparentHeaderKey]; tp != "" {
 		ctx = obs.ExtractTraceparent(ctx, tp)
 	}
+	startedAt := time.Now()
 	ctx, span := obs.Tracer("kafka-consumer").Start(ctx, "kafka.consume "+rec.Topic,
-		trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
+		trace.WithTimestamp(startedAt), trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
+			attribute.Int64("im.kafka.poll_to_handler_us", startedAt.Sub(polledAt).Microseconds()),
 			attribute.String("messaging.destination.name", rec.Topic),
 			attribute.Int("messaging.kafka.partition", int(rec.Partition)),
 			attribute.Int64("messaging.kafka.offset", rec.Offset)))
