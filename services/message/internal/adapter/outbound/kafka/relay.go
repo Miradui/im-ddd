@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
 	"github.com/hxf/im-ddd/pkg/config"
 	pkgkafka "github.com/hxf/im-ddd/pkg/mq/kafka"
 	"github.com/hxf/im-ddd/pkg/outbox"
@@ -28,7 +30,9 @@ func NewRelayAdapter(
 	relayCfg outbox.RelayConfig,
 	logger *slog.Logger,
 ) (*RelayAdapter, error) {
-	producer, err := pkgkafka.NewProducer(kafkaCfg)
+	// A lost response can cause redelivery, but must not pin the relay past
+	// its MongoDB lease or prevent shutdown while a request is in flight.
+	producer, err := pkgkafka.NewProducer(kafkaCfg, kgo.AllowIdempotentProduceCancellation())
 	if err != nil {
 		return nil, fmt.Errorf("kafka relay adapter: create producer: %w", err)
 	}

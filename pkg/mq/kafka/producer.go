@@ -56,11 +56,42 @@ func NewProducer(cfg config.KafkaConfig, extraOpts ...kgo.Opt) (*Producer, error
 // Publish synchronously sends a record to topic with partitionKey and waits for broker acknowledgment.
 // If ctx carries a trace ID (via obs.WithTraceID), it is automatically injected into headers unless already present.
 func (p *Producer) Publish(ctx context.Context, topic, partitionKey string, payload []byte, headers ...kgo.RecordHeader) error {
+	rec, err := p.record(ctx, topic, partitionKey, payload, headers)
+	if err != nil {
+		return err
+	}
+	if err := p.client.ProduceSync(ctx, rec).FirstErr(); err != nil {
+		return fmt.Errorf("kafka: produce topic=%q key=%q: %w", topic, partitionKey, err)
+	}
+	return nil
+}
+
+// PublishAsync enqueues in caller order. done runs exactly once, including
+// validation failures, and must not block. Payload is borrowed until then.
+func (p *Producer) PublishAsync(ctx context.Context, topic, partitionKey string, payload []byte, done func(error)) {
+	rec, err := p.record(ctx, topic, partitionKey, payload, nil)
+	if err != nil {
+		done(err)
+		return
+	}
+	p.client.Produce(ctx, rec, func(_ *kgo.Record, err error) { done(err) })
+}
+
+// Flush ends the producer's linger interval. Individual callbacks, not a
+// successful flush, determine which records were acknowledged.
+func (p *Producer) Flush(ctx context.Context) error {
 	if p == nil || p.client == nil {
 		return errors.New("kafka: nil producer")
 	}
+	return p.client.Flush(ctx)
+}
+
+func (p *Producer) record(ctx context.Context, topic, partitionKey string, payload []byte, headers []kgo.RecordHeader) (*kgo.Record, error) {
+	if p == nil || p.client == nil {
+		return nil, errors.New("kafka: nil producer")
+	}
 	if strings.TrimSpace(topic) == "" {
-		return errors.New("kafka: empty topic")
+		return nil, errors.New("kafka: empty topic")
 	}
 
 	recHeaders := make([]kgo.RecordHeader, 0, len(headers)+2)
@@ -101,10 +132,7 @@ func (p *Producer) Publish(ctx context.Context, topic, partitionKey string, payl
 		rec.Key = []byte(partitionKey)
 	}
 
-	if err := p.client.ProduceSync(ctx, rec).FirstErr(); err != nil {
-		return fmt.Errorf("kafka: produce topic=%q key=%q: %w", topic, partitionKey, err)
-	}
-	return nil
+	return rec, nil
 }
 
 // Ping verifies broker connectivity.

@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -76,13 +77,41 @@ func NewKafkaPublisher(producer *kafka.Producer) *KafkaPublisher {
 
 // Publish publishes the outbox record to Kafka, propagating rec.TraceID (or W3C traceparent) if present.
 func (p *KafkaPublisher) Publish(ctx context.Context, rec Record) error {
+	ctx, span := publishSpan(ctx, rec)
+	err := p.producer.Publish(ctx, rec.Topic, rec.PartitionKey, rec.Payload)
+	endPublish(span, err)
+	return err
+}
+
+// Enqueue in claim order, but associate each acknowledgment with its input
+// index: different Kafka partitions can complete in any order.
+func (p *KafkaPublisher) publishBatch(ctx context.Context, records []Record) []error {
+	results := make([]error, len(records))
+	var wg sync.WaitGroup
+	wg.Add(len(records))
+	for i, rec := range records {
+		pubCtx, span := publishSpan(ctx, rec)
+		p.producer.PublishAsync(pubCtx, rec.Topic, rec.PartitionKey, rec.Payload, func(err error) {
+			results[i] = err
+			endPublish(span, err)
+			wg.Done()
+		})
+	}
+	// No further records will be enqueued until this batch is settled.
+	// Even on cancellation we must join every callback before reading results.
+	_ = p.producer.Flush(ctx)
+	wg.Wait()
+	return results
+}
+
+func publishSpan(ctx context.Context, rec Record) (context.Context, trace.Span) {
 	if strings.HasPrefix(rec.TraceID, "00-") {
 		ctx = obs.ExtractTraceparent(ctx, rec.TraceID)
 	} else if rec.TraceID != "" && obs.TraceIDFromContext(ctx) == "" {
 		ctx = obs.WithTraceID(ctx, rec.TraceID)
 	}
 
-	ctx, span := obs.Tracer("outbox").Start(ctx, "outbox.publish",
+	return obs.Tracer("outbox").Start(ctx, "outbox.publish",
 		trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(
 			attribute.String("messaging.destination.name", rec.Topic),
@@ -90,12 +119,12 @@ func (p *KafkaPublisher) Publish(ctx context.Context, rec Record) error {
 			attribute.String("im.outbox.event_type", rec.EventType),
 		),
 	)
-	defer span.End()
+}
 
-	if err := p.producer.Publish(ctx, rec.Topic, rec.PartitionKey, rec.Payload); err != nil {
+func endPublish(span trace.Span, err error) {
+	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		return err
 	}
-	return nil
+	span.End()
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -30,8 +31,7 @@ type mongoOutboxDoc struct {
 	SentAt       *time.Time `bson:"sent_at"`
 }
 
-// MongoStore implements Store against a MongoDB outbox_events collection using
-// replica-set session transactions on Insert and locked_until lease atomic FindOneAndUpdate on ClaimPending.
+// MongoStore uses the caller's transaction for inserts and leases for relay work.
 type MongoStore struct {
 	coll          *mongo.Collection
 	leaseDuration time.Duration
@@ -116,17 +116,9 @@ func (s *MongoStore) ClaimPending(ctx context.Context, limit int) ([]Record, err
 
 	now := s.nowFunc()
 	leaseUntil := now.Add(s.leaseDuration)
-
-	filter := bson.D{
-		{Key: "$or", Value: bson.A{
-			bson.D{{Key: "status", Value: StatusPending}},
-			bson.D{
-				{Key: "status", Value: StatusProcessing},
-				{Key: "locked_until", Value: bson.D{{Key: "$lte", Value: now}}},
-			},
-		}},
-	}
+	filter := eligibleAt(now)
 	update := bson.D{
+		{Key: "$unset", Value: bson.M{"lease_id": ""}},
 		{Key: "$set", Value: bson.D{
 			{Key: "status", Value: StatusProcessing},
 			{Key: "locked_until", Value: leaseUntil},
@@ -146,20 +138,109 @@ func (s *MongoStore) ClaimPending(ctx context.Context, limit int) ([]Record, err
 		if err != nil {
 			return records, fmt.Errorf("outbox/mongo: claim pending: %w", err)
 		}
-		records = append(records, Record{
-			EventID:      doc.EventID,
-			Topic:        doc.Topic,
-			PartitionKey: doc.PartitionKey,
-			EventType:    doc.EventType,
-			Payload:      doc.Payload,
-			Status:       doc.Status,
-			RetryCount:   doc.RetryCount,
-			TraceID:      doc.TraceID,
-			CreatedAt:    doc.CreatedAt,
-			SentAt:       doc.SentAt,
-		})
+		records = append(records, doc.record())
 	}
 	return records, nil
+}
+
+func (doc mongoOutboxDoc) record() Record {
+	return Record{
+		EventID: doc.EventID, Topic: doc.Topic, PartitionKey: doc.PartitionKey,
+		EventType: doc.EventType, Payload: doc.Payload, Status: doc.Status, RetryCount: doc.RetryCount,
+		TraceID: doc.TraceID, CreatedAt: doc.CreatedAt, SentAt: doc.SentAt,
+	}
+}
+
+func eligibleAt(now time.Time) bson.M {
+	return bson.M{"$or": bson.A{
+		bson.M{"status": StatusPending},
+		bson.M{"status": StatusProcessing, "locked_until": bson.M{"$lte": now}},
+	}}
+}
+
+type mongoBatch struct {
+	owner   string
+	until   time.Time
+	records []Record
+}
+
+// A candidate list grants no ownership. Recheck eligibility atomically per
+// document, then read only this lease's winners, including fresh retry counts.
+func (s *MongoStore) claimBatch(ctx context.Context, limit int) (mongoBatch, error) {
+	filter := eligibleAt(s.nowFunc())
+	cursor, err := s.coll.Find(ctx, filter, options.Find().SetLimit(int64(limit)).
+		SetSort(bson.D{{Key: "created_at", Value: 1}}).SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		return mongoBatch{}, err
+	}
+	var candidates []struct {
+		ID string `bson:"_id"`
+	}
+	if err := cursor.All(ctx, &candidates); err != nil || len(candidates) == 0 {
+		return mongoBatch{}, err
+	}
+	ids := make([]string, len(candidates))
+	for i, candidate := range candidates {
+		ids[i] = candidate.ID
+	}
+	batch := mongoBatch{owner: uuid.NewString(), until: s.nowFunc().Add(s.leaseDuration)}
+	filter["_id"] = bson.M{"$in": ids}
+	result, err := s.coll.UpdateMany(ctx, filter, bson.M{"$set": bson.M{
+		"status": StatusProcessing, "locked_until": batch.until, "lease_id": batch.owner,
+	}})
+	if err != nil || result.MatchedCount == 0 {
+		return mongoBatch{}, err
+	}
+	cursor, err = s.coll.Find(ctx, bson.M{"_id": filter["_id"], "lease_id": batch.owner, "status": StatusProcessing})
+	if err != nil {
+		return mongoBatch{}, err
+	}
+	var docs []mongoOutboxDoc
+	if err := cursor.All(ctx, &docs); err != nil {
+		return mongoBatch{}, err
+	}
+	owned := make(map[string]Record, len(docs))
+	for _, doc := range docs {
+		owned[doc.EventID] = doc.record()
+	}
+	for _, id := range ids {
+		if rec, ok := owned[id]; ok {
+			batch.records = append(batch.records, rec)
+		}
+	}
+	return batch, nil
+}
+
+// A late acknowledgment cannot overwrite a successor's claim. A partial
+// database error leaves unresolved records recoverable by lease expiry.
+func (s *MongoStore) settleBatch(ctx context.Context, batch mongoBatch, results []error, maxRetries int, sentAt time.Time) error {
+	writes := make([]mongo.WriteModel, len(batch.records))
+	for i, rec := range batch.records {
+		set := bson.M{"locked_until": nil}
+		update := bson.M{"$set": set, "$unset": bson.M{"lease_id": ""}}
+		if results[i] == nil {
+			set["status"], set["sent_at"] = StatusSent, sentAt
+		} else if errors.Is(results[i], errLeaseExpired) {
+			set["status"] = StatusPending
+		} else {
+			set["status"] = StatusPending
+			if rec.RetryCount+1 >= maxRetries {
+				set["status"] = StatusFailed
+			}
+			update["$inc"] = bson.M{"retry_count": 1}
+		}
+		writes[i] = mongo.NewUpdateOneModel().SetFilter(bson.M{
+			"_id": rec.EventID, "status": StatusProcessing, "lease_id": batch.owner,
+		}).SetUpdate(update)
+	}
+	result, err := s.coll.BulkWrite(ctx, writes, options.BulkWrite().SetOrdered(false))
+	if err != nil {
+		return fmt.Errorf("outbox/mongo: settle batch: %w", err)
+	}
+	if result.MatchedCount != int64(len(writes)) {
+		return fmt.Errorf("outbox/mongo: lost lease on %d records", int64(len(writes))-result.MatchedCount)
+	}
+	return nil
 }
 
 // MarkSent marks the outbox document as SENT and clears its lease.
@@ -173,7 +254,7 @@ func (s *MongoStore) MarkSent(ctx context.Context, eventID string, sentAt time.T
 
 	_, err := s.coll.UpdateOne(
 		ctx,
-		bson.D{{Key: "_id", Value: eventID}},
+		bson.M{"_id": eventID, "lease_id": nil},
 		bson.D{{Key: "$set", Value: bson.D{
 			{Key: "status", Value: StatusSent},
 			{Key: "sent_at", Value: sentAt},
@@ -198,7 +279,7 @@ func (s *MongoStore) MarkFailed(ctx context.Context, eventID string, retryable b
 
 	_, err := s.coll.UpdateOne(
 		ctx,
-		bson.D{{Key: "_id", Value: eventID}},
+		bson.M{"_id": eventID, "lease_id": nil},
 		bson.D{
 			{Key: "$set", Value: bson.D{
 				{Key: "status", Value: nextStatus},

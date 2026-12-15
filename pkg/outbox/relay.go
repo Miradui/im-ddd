@@ -138,6 +138,13 @@ func (w *RelayWorker) drain(ctx context.Context) (totalSent int, totalFailed int
 }
 
 func (w *RelayWorker) processBatch(ctx context.Context) (claimed, sent, failed int, err error) {
+	// PostgreSQL keeps its existing transaction and row locks. Only the
+	// Mongo relay can fence a batch independently of an open transaction.
+	if store, ok := w.store.(*MongoStore); ok {
+		if publisher, ok := w.publisher.(batchPublisher); ok {
+			return w.processMongoBatch(ctx, store, publisher)
+		}
+	}
 	run := func(batchCtx context.Context) error {
 		records, claimErr := w.store.ClaimPending(batchCtx, w.cfg.BatchSize)
 		if claimErr != nil {
@@ -151,13 +158,7 @@ func (w *RelayWorker) processBatch(ctx context.Context) (claimed, sent, failed i
 			if pubErr := w.publisher.Publish(batchCtx, rec); pubErr != nil {
 				failed++
 				retryable := rec.RetryCount+1 < w.cfg.MaxRetries
-				w.cfg.Logger.Warn("outbox publish failed",
-					slog.String("event_id", rec.EventID),
-					slog.String("topic", rec.Topic),
-					slog.Int("retry_count", rec.RetryCount+1),
-					slog.Bool("retryable", retryable),
-					slog.Any("error", pubErr),
-				)
+				w.logFailure(rec, pubErr)
 				if markErr := w.store.MarkFailed(batchCtx, rec.EventID, retryable); markErr != nil {
 					return markErr
 				}
@@ -179,6 +180,55 @@ func (w *RelayWorker) processBatch(ctx context.Context) (claimed, sent, failed i
 
 	err = run(ctx)
 	return claimed, sent, failed, err
+}
+
+type batchPublisher interface {
+	publishBatch(ctx context.Context, records []Record) []error
+}
+
+var errLeaseExpired = errors.New("outbox: lease expired before Kafka acknowledgment")
+
+func (w *RelayWorker) processMongoBatch(ctx context.Context, store *MongoStore, publisher batchPublisher) (claimed, sent, failed int, err error) {
+	batch, err := store.claimBatch(ctx, w.cfg.BatchSize)
+	if err != nil || len(batch.records) == 0 {
+		return 0, 0, 0, err
+	}
+	claimed = len(batch.records)
+	pubCtx, cancel := context.WithDeadline(ctx, batch.until)
+	defer cancel()
+	if err := pubCtx.Err(); err != nil {
+		return claimed, 0, 0, err
+	}
+	results := publisher.publishBatch(pubCtx, batch.records)
+	if err := ctx.Err(); err != nil {
+		return claimed, 0, 0, err // Shutdown is not a failed delivery attempt.
+	}
+	if len(results) != claimed {
+		return claimed, 0, 0, errors.New("outbox: incomplete batch results")
+	}
+	for i, pubErr := range results {
+		if pubErr != nil {
+			failed++
+			if pubCtx.Err() == context.DeadlineExceeded && (errors.Is(pubErr, context.DeadlineExceeded) || errors.Is(pubErr, context.Canceled)) {
+				// The lease bounds waiting, not the lifetime of a committed event.
+				results[i] = errLeaseExpired
+				w.cfg.Logger.Warn("outbox lease expired without acknowledgment", "event_id", batch.records[i].EventID)
+				continue
+			}
+			w.logFailure(batch.records[i], pubErr)
+		}
+	}
+	if err := store.settleBatch(ctx, batch, results, w.cfg.MaxRetries, w.cfg.Clock.Now()); err != nil {
+		return claimed, 0, failed, err
+	}
+	return claimed, claimed - failed, failed, nil
+}
+
+func (w *RelayWorker) logFailure(rec Record, err error) {
+	w.cfg.Logger.Warn("outbox publish failed",
+		slog.String("event_id", rec.EventID), slog.String("topic", rec.Topic),
+		slog.Int("retry_count", rec.RetryCount+1), slog.Bool("retryable", rec.RetryCount+1 < w.cfg.MaxRetries),
+		slog.Any("error", err))
 }
 
 func (w *RelayWorker) backoffDuration(attempt int) time.Duration {

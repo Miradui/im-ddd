@@ -12,8 +12,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	mongodrv "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/hxf/im-ddd/pkg/ddd"
+	"github.com/hxf/im-ddd/pkg/obs"
 	"github.com/hxf/im-ddd/pkg/outbox"
 	pkgmongo "github.com/hxf/im-ddd/pkg/storage/mongo"
 	"github.com/hxf/im-ddd/services/message/internal/domain/model"
@@ -119,7 +121,8 @@ func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.N
 	}
 	const maxAttempts = 32
 	for attempt := 0; ; attempt++ {
-		err = r.txManager.WithTransaction(ctx, func(txCtx context.Context) error {
+		attemptCtx, span := obs.Tracer("message-mongo").Start(ctx, "mongo.append_with_outbox")
+		err = r.txManager.WithTransaction(attemptCtx, func(txCtx context.Context) error {
 			tail, err := r.MaxSeq(txCtx, params.ConversationID.String())
 			if err != nil {
 				return err
@@ -148,6 +151,10 @@ func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.N
 			}
 			return nil
 		})
+		if err != nil {
+			span.SetStatus(codes.Error, "append transaction failed")
+		}
+		span.End()
 		if err == nil {
 			return prepared.msg, nil
 		}
