@@ -92,6 +92,7 @@ type KafkaConfig struct {
 	ClientID      string        `yaml:"client_id"`
 	ConsumerGroup string        `yaml:"consumer_group"`
 	Topics        []string      `yaml:"topics"`
+	EnableReplay  bool          `yaml:"enable_replay"` // Only for idempotent projections.
 	DialTimeout   time.Duration `yaml:"dial_timeout"`
 }
 
