@@ -1,6 +1,9 @@
 package adapter
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // PushRecord represents a dispatched offline push notification.
 type PushRecord struct {
@@ -12,6 +15,11 @@ type PushRecord struct {
 	Body           string `json:"body"`
 	OccurredAtMs   int64  `json:"occurred_at_ms"`
 	ReceivedAtMs   int64  `json:"received_at_ms"`
+}
+
+// Older delivery workers generated a fresh event ID on every publish attempt.
+func (r PushRecord) idempotencyKey() string {
+	return fmt.Sprintf("im.push.offline:%d:%d", r.MsgID, r.UserID)
 }
 
 // PushAdapter delivers an offline push notification to a concrete channel (ring buffer, webhook, APNs/FCM, etc.).

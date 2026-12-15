@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
@@ -58,12 +61,19 @@ type fakeGatewayClient struct {
 	gatewayv1.GatewayInternalServiceClient
 	mu      sync.Mutex
 	batches []*gatewayv1.BatchPushRequest
+	err     error
 }
 
-func (f *fakeGatewayClient) BatchPush(_ context.Context, req *gatewayv1.BatchPushRequest, _ ...grpc.CallOption) (*gatewayv1.BatchPushResponse, error) {
+func (f *fakeGatewayClient) BatchPush(ctx context.Context, req *gatewayv1.BatchPushRequest, _ ...grpc.CallOption) (*gatewayv1.BatchPushResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	f.batches = append(f.batches, req)
 	f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
 	return &gatewayv1.BatchPushResponse{DeliveredCount: uint32(len(req.Targets))}, nil
 }
 
@@ -94,7 +104,7 @@ func TestRouter_MessageAccepted_MultiDeviceAndOfflineGateway(t *testing.T) {
 				{UserId: 1001, DeviceId: "dev-sender-2", GatewayId: "gw-2", ConnId: "conn-s2"}, // other device: MUST receive is_self_sync=true
 			},
 			1002: {
-				{UserId: 1002, DeviceId: "dev-peer-1", GatewayId: "gw-1", ConnId: "conn-p1"},    // recipient on active gw-1
+				{UserId: 1002, DeviceId: "dev-peer-1", GatewayId: "gw-1", ConnId: "conn-p1"},      // recipient on active gw-1
 				{UserId: 1002, DeviceId: "dev-peer-dead", GatewayId: "gw-dead", ConnId: "conn-x"}, // offline gw: skipped
 			},
 		},
@@ -279,7 +289,8 @@ func TestRouter_GroupMessage_ReadFanout_SendsSyncNotifyAndBatchesPresence(t *tes
 		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1, "gw-2": gw2},
 	}
 
-	r := NewRouter(presence, groups, resolver, nil)
+	pub := &fakeOfflinePublisher{}
+	r := NewRouter(presence, groups, resolver, nil, WithOfflinePushPublisher(pub))
 
 	evBytes, _ := proto.Marshal(&eventsv1.MessageAcceptedEvent{
 		Message: &commonv1.MessageItem{
@@ -304,6 +315,9 @@ func TestRouter_GroupMessage_ReadFanout_SendsSyncNotifyAndBatchesPresence(t *tes
 	}
 
 	// Verify presence was queried in 2 batches: 500 + 101.
+	if len(pub.snapshot()) != 0 {
+		t.Fatal("read fanout must not generate offline pushes")
+	}
 	if len(presence.queryBatchSize) != 2 || presence.queryBatchSize[0] != 500 || presence.queryBatchSize[1] != 101 {
 		t.Fatalf("expected presence batches [500 101], got %v", presence.queryBatchSize)
 	}
@@ -599,16 +613,21 @@ type publishedOfflineRecord struct {
 type fakeOfflinePublisher struct {
 	mu      sync.Mutex
 	records []publishedOfflineRecord
+	failAt  int
+	err     error
 }
 
 func (f *fakeOfflinePublisher) Publish(_ context.Context, topic, partitionKey string, value []byte) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.records = append(f.records, publishedOfflineRecord{
 		topic:        topic,
 		partitionKey: partitionKey,
 		value:        append([]byte(nil), value...),
 	})
-	f.mu.Unlock()
+	if len(f.records) == f.failAt {
+		return f.err
+	}
 	return nil
 }
 
@@ -618,6 +637,202 @@ func (f *fakeOfflinePublisher) snapshot() []publishedOfflineRecord {
 	out := make([]publishedOfflineRecord, len(f.records))
 	copy(out, f.records)
 	return out
+}
+
+func TestRouter_OfflinePublishRetryBeforeGatewayDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		convType   commonv1.ConversationType
+		convID     string
+		target     uint64
+		recipients int
+	}{
+		{"single", commonv1.ConversationType_CONVERSATION_TYPE_SINGLE, "c2c:1_2", 2, 1},
+		{"group partial publish", commonv1.ConversationType_CONVERSATION_TYPE_GROUP, "grp:9", 9, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			presence := &fakePresenceClient{sessions: map[uint64][]*presencev1.OnlineSession{
+				1: {{UserId: 1, GatewayId: "gw", ConnId: "other-device"}},
+			}}
+			groups := &fakeGroupFetcher{members: map[uint64][]uint64{9: {1, 2, 3}}}
+			gw := &fakeGatewayClient{err: errors.New("gateway unavailable")}
+			pool := &fakeGatewayResolver{clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw": gw}}
+			pub := &fakeOfflinePublisher{failAt: tc.recipients, err: errors.New("publish outcome unknown")}
+			r := NewRouter(presence, groups, pool, nil, WithOfflinePushPublisher(pub))
+			accepted := &eventsv1.MessageAcceptedEvent{
+				Message:  &commonv1.MessageItem{MsgId: 42, SenderId: 1, Seq: 1, ConversationId: tc.convID, ConvType: tc.convType},
+				TargetId: tc.target,
+			}
+			send := func(eventID string) error {
+				payload := mustMarshal(t, accepted)
+				return r.HandleRecord(context.Background(), kafka.Record{Topic: TopicMessageAccepted,
+					Value: mustMarshal(t, &eventsv1.EventEnvelope{EventId: eventID, Payload: payload})})
+			}
+			if err := send("first"); !errors.Is(err, pub.err) || len(gw.allTargets()) != 0 {
+				t.Fatalf("publish failure must be retryable before any gateway frames, err=%v", err)
+			}
+			if err := send("retry"); err != nil || len(gw.allTargets()) != 1 {
+				t.Fatalf("gateway failure after successful publish must remain best effort, err=%v", err)
+			}
+			accepted.Message.MsgId++
+			if err := send("next"); err != nil {
+				t.Fatal(err)
+			}
+			records := pub.snapshot()
+			if len(records) != 3*tc.recipients {
+				t.Fatalf("unexpected number of publishes: %d", len(records))
+			}
+			for batch := range slices.Chunk(records, tc.recipients) {
+				slices.SortFunc(batch, func(a, b publishedOfflineRecord) int { return strings.Compare(a.partitionKey, b.partitionKey) })
+			}
+			ids := make([]string, len(records))
+			for i, rec := range records {
+				var env eventsv1.EventEnvelope
+				if err := proto.Unmarshal(rec.value, &env); err != nil || uuid.Validate(env.EventId) != nil {
+					t.Fatalf("publish %d: invalid UUID or envelope", i)
+				}
+				ids[i] = env.EventId
+			}
+			for i := range tc.recipients {
+				if ids[i] != ids[i+tc.recipients] || ids[i] == ids[i+2*tc.recipients] || (i > 0 && ids[0] == ids[i]) {
+					t.Fatalf("expected stable IDs per (message, recipient), got %v", ids)
+				}
+			}
+		})
+	}
+}
+
+func TestRouter_FirstOfflineFailureDoesNotStarveOtherRecipients(t *testing.T) {
+	presence := &fakePresenceClient{sessions: map[uint64][]*presencev1.OnlineSession{4: {{UserId: 4, GatewayId: "gw", ConnId: "live"}}}}
+	groups := &fakeGroupFetcher{members: map[uint64][]uint64{9: {1, 2, 3, 4}}}
+	gw := &fakeGatewayClient{}
+	pool := &fakeGatewayResolver{clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw": gw}}
+	pub := &fakeOfflinePublisher{err: errors.New("partition offline")}
+	r := NewRouter(presence, groups, pool, nil, WithOfflinePushPublisher(pub))
+	payload := mustMarshal(t, &eventsv1.MessageAcceptedEvent{TargetId: 9, Message: &commonv1.MessageItem{MsgId: 42, SenderId: 1, Seq: 1, ConversationId: "grp:9", ConvType: commonv1.ConversationType_CONVERSATION_TYPE_GROUP}})
+	for i := range 4 {
+		pub.failAt = 2*i + 1
+		rec := kafka.Record{Topic: TopicMessageAccepted, Value: mustMarshal(t, &eventsv1.EventEnvelope{Payload: payload}), FinalAttempt: i == 3}
+		if err := r.HandleRecord(t.Context(), rec); !errors.Is(err, pub.err) {
+			t.Fatalf("failure not reported: %v", err)
+		}
+		got := pub.snapshot()
+		if len(got) != 2*i+2 || got[2*i+1].partitionKey == got[2*i].partitionKey {
+			t.Fatal("healthy recipient starved")
+		}
+	}
+	if len(gw.allTargets()) != 1 {
+		t.Fatal("expected one live frame")
+	}
+}
+
+type slowPublisher struct{ tail chan struct{} }
+
+func (p slowPublisher) Publish(ctx context.Context, _, key string, _ []byte) error {
+	if key == "999" && ctx.Err() == nil {
+		close(p.tail)
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRouter_SlowOfflineBatchLeavesTimeForTailAndGateway(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	gw := &fakeGatewayClient{}
+	pool := &fakeGatewayResolver{clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw": gw}}
+	pub := slowPublisher{tail: make(chan struct{})}
+	r := NewRouter(nil, nil, pool, nil, WithOfflinePushPublisher(pub))
+	ids := make([]uint64, offlinePublishBatchSize)
+	for i := range ids {
+		ids[i] = uint64(i + 2)
+	}
+	err := r.deliverMessage(ctx, &commonv1.MessageItem{MsgId: 42, SenderId: 1}, append(ids, 999), nil, map[string][]*gatewayv1.PushTarget{"gw": {{ConnId: "live"}}}, true)
+	if !errors.Is(err, context.DeadlineExceeded) || len(gw.allTargets()) != 1 {
+		t.Fatalf("missing failure or live frame: %v", err)
+	}
+	select {
+	case <-pub.tail:
+	default:
+		t.Fatal("later batch starved")
+	}
+}
+
+func mustMarshal(t *testing.T, msg proto.Message) []byte {
+	t.Helper()
+	raw, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestRouter_InvalidRecordClassification(t *testing.T) {
+	ctx := context.Background()
+	presence := &fakePresenceClient{}
+	r := NewRouter(presence, nil, nil, nil)
+	if err := r.HandleRecord(ctx, kafka.Record{Topic: TopicMessageAccepted, Value: []byte{0xff}}); !errors.Is(err, kafka.ErrInvalidEnvelope) {
+		t.Fatalf("malformed envelope: %v", err)
+	}
+	for topic, typ := range map[string]string{
+		TopicMessageAccepted:  "im.message.accepted.v1",
+		TopicMessageRecalled:  "im.message.recalled.v1",
+		TopicConversationRead: "im.conversation.read.v1",
+		TopicRelationEvents:   "im.relation.changed.v1",
+	} {
+		for _, test := range []struct {
+			eventType string
+			want      error
+		}{
+			{"im.push.offline.v1", kafka.ErrInvalidEvent}, // reject before decoding
+			{typ, kafka.ErrInvalidPayload},
+			{"", kafka.ErrInvalidPayload},
+		} {
+			env := &eventsv1.EventEnvelope{EventType: test.eventType, Payload: []byte{0xff}}
+			if err := r.HandleRecord(ctx, kafka.Record{Topic: topic, Value: mustMarshal(t, env)}); !errors.Is(err, test.want) {
+				t.Fatalf("topic=%s event_type=%q: expected %v, got %v", topic, test.eventType, test.want, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		topic, eventType string
+		invalid          proto.Message
+	}{
+		{TopicMessageAccepted, "", &eventsv1.MessageAcceptedEvent{TargetId: 2}},
+		{TopicMessageAccepted, "", &eventsv1.MessageAcceptedEvent{Message: &commonv1.MessageItem{
+			MsgId: 42, Seq: 1, SenderId: 1, ConvType: commonv1.ConversationType_CONVERSATION_TYPE_GROUP, ConversationId: "grp:9",
+		}}},
+		{TopicMessageAccepted, "", &eventsv1.MessageAcceptedEvent{TargetId: 9, FanoutMode: 99, Message: &commonv1.MessageItem{
+			MsgId: 42, Seq: 1, SenderId: 1, ConvType: commonv1.ConversationType_CONVERSATION_TYPE_GROUP, ConversationId: "grp:9",
+		}}},
+		{TopicMessageRecalled, EventTypeMessageRecalled, &eventsv1.MessageRecalledEvent{SenderId: 1, TargetId: 2}},
+		{TopicConversationRead, "", &eventsv1.ConversationReadEvent{ConversationId: "c2c:1_2", PeerId: 1, ReadSeq: 2}},
+		{TopicConversationRead, "", &eventsv1.ConversationReadEvent{ConversationId: "c2c:1_2", UserId: 2, PeerId: 1, ReadSeq: 2, ConvType: 99}},
+		{TopicGroupEvents, EventTypeGroupMemberChanged, &eventsv1.GroupMemberChangedEvent{GroupId: 9, Action: "JOINED"}},
+		{TopicGroupEvents, EventTypeGroupMemberChanged, &eventsv1.GroupMemberChangedEvent{GroupId: 9, Action: "JOINED", MemberIds: []uint64{0, 2}}},
+		{TopicGroupEvents, EventTypeGroupMemberChanged, &eventsv1.GroupMemberChangedEvent{GroupId: 9, Action: "JOINED", MemberIds: []uint64{2}, FanoutMode: 99}},
+		{TopicGroupEvents, EventTypeGroupScaleModeChanged, &eventsv1.GroupScaleModeChangedEvent{GroupId: 9, NewMode: 1, GroupVersion: -1}},
+		{TopicRelationEvents, "", &eventsv1.RelationChangedEvent{FromUserId: 1, ToUserId: 2, Action: " "}},
+		{TopicGroupEvents, EventTypeGroupMemberChanged, &eventsv1.GroupMemberChangedEvent{Action: "JOINED", MemberIds: []uint64{2}}},
+		{TopicGroupEvents, EventTypeGroupScaleModeChanged, &eventsv1.GroupScaleModeChangedEvent{GroupId: 9}},
+	} {
+		env := &eventsv1.EventEnvelope{EventId: "evt", EventType: tc.eventType, Payload: []byte{0xff}}
+		if err := r.HandleRecord(ctx, kafka.Record{Topic: tc.topic, Value: mustMarshal(t, env)}); !errors.Is(err, kafka.ErrInvalidPayload) {
+			t.Fatalf("%T: expected invalid payload, got %v", tc.invalid, err)
+		}
+		env.Payload = mustMarshal(t, tc.invalid)
+		if err := r.HandleRecord(ctx, kafka.Record{Topic: tc.topic, Value: mustMarshal(t, env)}); !errors.Is(err, kafka.ErrInvalidEvent) {
+			t.Fatalf("%T: expected invalid fields, got %v", tc.invalid, err)
+		}
+	}
+	future := &eventsv1.EventEnvelope{EventType: "im.group.future.v2", Payload: []byte{0xff}}
+	if err := r.HandleRecord(ctx, kafka.Record{Topic: TopicGroupEvents, Value: mustMarshal(t, future)}); err != nil {
+		t.Fatalf("unknown group event should not be decoded: %v", err)
+	}
+	if len(presence.queryBatchSize) != 0 {
+		t.Fatal("invalid or unknown events must not be routed")
+	}
 }
 
 func TestRouter_MessageRecalled_SingleAndGroup_PushesRecallNotify(t *testing.T) {

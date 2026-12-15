@@ -42,14 +42,11 @@ func NewOfflinePushConsumer(pushAdapter adapter.PushAdapter, logger *slog.Logger
 // HandleRecord implements kafka.HandlerFunc.
 func (c *OfflinePushConsumer) HandleRecord(ctx context.Context, rec kafka.Record) error {
 	var envelope eventsv1.EventEnvelope
-	if err := proto.Unmarshal(rec.Value, &envelope); err != nil {
-		c.logger.Error("push: drop malformed EventEnvelope",
-			slog.String("topic", rec.Topic),
-			slog.Int("partition", int(rec.Partition)),
-			slog.Int64("offset", rec.Offset),
-			slog.Any("error", err),
-		)
-		return nil
+	if len(rec.Value) == 0 || proto.Unmarshal(rec.Value, &envelope) != nil {
+		return kafka.ErrInvalidEnvelope
+	}
+	if typ := strings.TrimSpace(envelope.GetEventType()); typ != "" && typ != "im.push.offline.v1" {
+		return kafka.ErrInvalidEvent
 	}
 
 	if traceID := strings.TrimSpace(envelope.GetTraceId()); traceID != "" && obs.TraceIDFromContext(ctx) == "" {
@@ -58,18 +55,11 @@ func (c *OfflinePushConsumer) HandleRecord(ctx context.Context, rec kafka.Record
 
 	var ev eventsv1.OfflinePushEvent
 	if err := proto.Unmarshal(envelope.GetPayload(), &ev); err != nil {
-		c.logger.Error("push: drop malformed OfflinePushEvent",
-			slog.String("event_id", envelope.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+		return kafka.ErrInvalidPayload
 	}
 
-	if ev.GetUserId() == 0 {
-		c.logger.Warn("push: drop OfflinePushEvent with zero user_id",
-			slog.String("event_id", envelope.GetEventId()),
-		)
-		return nil
+	if ev.GetUserId() == 0 || ev.GetMsgId() == 0 || strings.TrimSpace(ev.GetConversationId()) == "" {
+		return kafka.ErrInvalidEvent
 	}
 
 	pushRec := adapter.PushRecord{
@@ -84,7 +74,8 @@ func (c *OfflinePushConsumer) HandleRecord(ctx context.Context, rec kafka.Record
 	}
 
 	if err := c.pushAdapter.Send(ctx, pushRec); err != nil {
-		return fmt.Errorf("push/consumer: dispatch push for user %d msg %d: %w", pushRec.UserID, pushRec.MsgID, err)
+		c.logger.WarnContext(ctx, "push: dispatch failed", slog.Int("partition", int(rec.Partition)), slog.Int64("offset", rec.Offset))
+		return fmt.Errorf("push/consumer: dispatch push: %w", err)
 	}
 	return nil
 }

@@ -87,7 +87,7 @@ func main() {
 		Brokers:     cfg.KafkaBrokers,
 		ClientID:    "delivery-svc-producer",
 		DialTimeout: 5 * time.Second,
-	})
+	}, kgo.AllowIdempotentProduceCancellation())
 	if err != nil {
 		logger.Error("failed to create kafka producer for offline push", slog.Any("error", err))
 		return
@@ -134,7 +134,7 @@ func main() {
 			router.TopicGroupEvents,
 		},
 		DialTimeout: 5 * time.Second,
-	}, logger, kgo.AllowAutoTopicCreation())
+	}, logger)
 	if err != nil {
 		logger.Error("failed to create kafka consumer group", slog.Any("error", err))
 		return

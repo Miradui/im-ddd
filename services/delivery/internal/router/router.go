@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/hxf/im-ddd/api/gen/go/common/v1"
@@ -35,7 +37,10 @@ const (
 	TopicGroupEvents      = "im.group.events"
 	TopicPushOffline      = "im.push.offline"
 
+	EventTypeMessageAccepted       = "im.message.accepted.v1"
 	EventTypeMessageRecalled       = "im.message.recalled.v1"
+	EventTypeConversationRead      = "im.conversation.read.v1"
+	EventTypeRelationChanged       = "im.relation.changed.v1"
 	EventTypeGroupMemberChanged    = "im.group.member_changed.v1"
 	EventTypeGroupScaleModeChanged = "im.group.scale_mode_changed.v1"
 	EventTypeOfflinePush           = "im.push.offline.v1"
@@ -43,6 +48,7 @@ const (
 	presenceBatchSize       = 500
 	gatewayPushBatchSize    = 200
 	offlinePushTextMaxRunes = 64
+	offlinePublishBatchSize = 32
 )
 
 var (
@@ -142,15 +148,9 @@ func NewRouter(presence presencev1.PresenceServiceClient, group GroupMemberFetch
 // HandleRecord dispatches a single Kafka record based on topic.
 func (r *Router) HandleRecord(ctx context.Context, rec kafka.Record) error {
 	var env eventsv1.EventEnvelope
-	if err := proto.Unmarshal(rec.Value, &env); err != nil {
-		r.logger.Error("delivery: unmarshal EventEnvelope failed, skipping poison message",
-			slog.String("topic", rec.Topic),
-			slog.Int("partition", int(rec.Partition)),
-			slog.Int64("offset", rec.Offset),
-			slog.Any("error", err),
-		)
+	if len(rec.Value) == 0 || proto.Unmarshal(rec.Value, &env) != nil {
 		deliveryEventsTotal.WithLabelValues(rec.Topic, "malformed").Inc()
-		return nil
+		return kafka.ErrInvalidEnvelope
 	}
 
 	if env.GetTraceId() != "" {
@@ -160,7 +160,7 @@ func (r *Router) HandleRecord(ctx context.Context, rec kafka.Record) error {
 	var err error
 	switch rec.Topic {
 	case TopicMessageAccepted:
-		err = r.handleMessageAccepted(ctx, &env)
+		err = r.handleMessageAccepted(ctx, &env, rec.FinalAttempt)
 	case TopicMessageRecalled:
 		err = r.handleMessageRecalled(ctx, &env)
 	case TopicConversationRead:
@@ -182,32 +182,39 @@ func (r *Router) HandleRecord(ctx context.Context, rec kafka.Record) error {
 	return nil
 }
 
-func (r *Router) handleMessageAccepted(ctx context.Context, env *eventsv1.EventEnvelope) error {
+// Single-event topics can identify legacy payloads without an explicit type.
+func decodeSingleEvent(env *eventsv1.EventEnvelope, expected string, dst proto.Message) error {
+	if typ := strings.TrimSpace(env.GetEventType()); typ != "" && typ != expected {
+		return kafka.ErrInvalidEvent
+	}
+	if err := proto.Unmarshal(env.GetPayload(), dst); err != nil {
+		return kafka.ErrInvalidPayload
+	}
+	return nil
+}
+
+func (r *Router) handleMessageAccepted(ctx context.Context, env *eventsv1.EventEnvelope, finalAttempt bool) error {
 	var ev eventsv1.MessageAcceptedEvent
-	if err := proto.Unmarshal(env.GetPayload(), &ev); err != nil {
-		r.logger.Error("delivery: unmarshal MessageAcceptedEvent failed, skipping",
-			slog.String("event_id", env.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+	if err := decodeSingleEvent(env, EventTypeMessageAccepted, &ev); err != nil {
+		return err
 	}
 	msg := ev.GetMessage()
-	if msg == nil {
-		r.logger.Warn("delivery: MessageAcceptedEvent missing message body", slog.String("event_id", env.GetEventId()))
-		return nil
+	if msg.GetMsgId() == 0 || msg.GetSeq() == 0 || strings.TrimSpace(msg.GetConversationId()) == "" ||
+		msg.GetSenderId() == 0 || ev.GetTargetId() == 0 {
+		return kafka.ErrInvalidEvent
 	}
 
 	if msg.GetConvType() == commonv1.ConversationType_CONVERSATION_TYPE_GROUP {
-		return r.handleGroupMessageAccepted(ctx, env, &ev)
+		return r.handleGroupMessageAccepted(ctx, env, &ev, finalAttempt)
+	}
+	if msg.GetConvType() != commonv1.ConversationType_CONVERSATION_TYPE_SINGLE {
+		return kafka.ErrInvalidEvent
 	}
 
 	// Single chat target users: [target_id, sender_id] (deduplicated).
 	targetID := ev.GetTargetId()
 	senderID := msg.GetSenderId()
 	userIDs := deduplicateUserIDs(targetID, senderID)
-	if len(userIDs) == 0 {
-		return nil
-	}
 
 	users, err := r.batchQueryOnlineSessions(ctx, userIDs)
 	if err != nil {
@@ -266,19 +273,15 @@ func (r *Router) handleMessageAccepted(ctx context.Context, env *eventsv1.EventE
 		}
 	}
 
-	r.dispatchToGateways(ctx, byGateway)
-	if targetID > 0 && targetID != senderID {
-		r.publishOfflinePushes(ctx, msg, []uint64{targetID}, users)
-	}
-	return nil
+	return r.deliverMessage(ctx, msg, []uint64{targetID}, users, byGateway, finalAttempt)
 }
 
-func (r *Router) handleGroupMessageAccepted(ctx context.Context, env *eventsv1.EventEnvelope, ev *eventsv1.MessageAcceptedEvent) error {
+func (r *Router) handleGroupMessageAccepted(ctx context.Context, env *eventsv1.EventEnvelope, ev *eventsv1.MessageAcceptedEvent, finalAttempt bool) error {
 	msg := ev.GetMessage()
 	groupID := ev.GetTargetId()
-	if groupID == 0 {
-		r.logger.Warn("delivery: group MessageAcceptedEvent missing target group_id", slog.String("event_id", env.GetEventId()))
-		return nil
+	fanoutMode := ev.GetFanoutMode()
+	if fanoutMode != commonv1.FanoutMode_FANOUT_MODE_UNSPECIFIED && !validFanoutMode(fanoutMode) {
+		return kafka.ErrInvalidEvent
 	}
 	if r.group == nil {
 		return fmt.Errorf("delivery: group client not configured for group message %d", msg.GetMsgId())
@@ -296,12 +299,13 @@ func (r *Router) handleGroupMessageAccepted(ctx context.Context, env *eventsv1.E
 		return nil
 	}
 
-	fanoutMode := ev.GetFanoutMode()
 	if fanoutMode == commonv1.FanoutMode_FANOUT_MODE_UNSPECIFIED {
 		fanoutMode = memberResp.GetFanoutMode()
 	}
 	if fanoutMode == commonv1.FanoutMode_FANOUT_MODE_UNSPECIFIED {
 		fanoutMode = commonv1.FanoutMode_FANOUT_MODE_WRITE
+	} else if !validFanoutMode(fanoutMode) {
+		return fmt.Errorf("delivery: group service returned unknown fanout mode")
 	}
 
 	users, err := r.batchQueryOnlineSessions(ctx, userIDs)
@@ -400,36 +404,36 @@ func (r *Router) handleGroupMessageAccepted(ctx context.Context, env *eventsv1.E
 		}
 	}
 
-	r.dispatchToGateways(ctx, byGateway)
-	r.publishOfflinePushes(ctx, msg, userIDs, users)
-	return nil
+	return r.deliverMessage(ctx, msg, userIDs, users, byGateway, finalAttempt)
+}
+
+func (r *Router) deliverMessage(ctx context.Context, msg *commonv1.MessageItem, ids []uint64, users []*presencev1.UserSessions, byGateway map[string][]*gatewayv1.PushTarget, finalAttempt bool) error {
+	// On the final attempt do not spend the gateway budget on a failing
+	// offline partition. Earlier attempts send frames only after publishing.
+	if finalAttempt {
+		r.dispatchToGateways(ctx, byGateway)
+	}
+	err := r.publishOfflinePushes(ctx, msg, ids, users)
+	if err == nil && !finalAttempt {
+		r.dispatchToGateways(ctx, byGateway)
+	}
+	return err
 }
 
 func (r *Router) handleMessageRecalled(ctx context.Context, env *eventsv1.EventEnvelope) error {
-	if et := env.GetEventType(); et != "" && et != EventTypeMessageRecalled {
-		r.logger.Debug("delivery: ignoring unhandled recall event type",
-			slog.String("event_id", env.GetEventId()),
-			slog.String("event_type", et),
-		)
-		return nil
-	}
-
 	var ev eventsv1.MessageRecalledEvent
-	if err := proto.Unmarshal(env.GetPayload(), &ev); err != nil {
-		r.logger.Error("delivery: unmarshal MessageRecalledEvent failed, skipping",
-			slog.String("event_id", env.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+	if err := decodeSingleEvent(env, EventTypeMessageRecalled, &ev); err != nil {
+		return err
+	}
+	if ev.GetMsgId() == 0 || ev.GetSeq() == 0 || strings.TrimSpace(ev.GetConversationId()) == "" ||
+		ev.GetTargetId() == 0 || ev.GetSenderId() == 0 || ev.GetOperatorId() == 0 {
+		return kafka.ErrInvalidEvent
 	}
 
 	var userIDs []uint64
-	if ev.GetConvType() == commonv1.ConversationType_CONVERSATION_TYPE_GROUP {
+	switch ev.GetConvType() {
+	case commonv1.ConversationType_CONVERSATION_TYPE_GROUP:
 		groupID := ev.GetTargetId()
-		if groupID == 0 {
-			r.logger.Warn("delivery: group MessageRecalledEvent missing target group_id", slog.String("event_id", env.GetEventId()))
-			return nil
-		}
 		if r.group == nil {
 			return fmt.Errorf("delivery: group client not configured for recall message %d", ev.GetMsgId())
 		}
@@ -440,8 +444,10 @@ func (r *Router) handleMessageRecalled(ctx context.Context, env *eventsv1.EventE
 			return fmt.Errorf("delivery: list group %d members for recall message %d: %w", groupID, ev.GetMsgId(), err)
 		}
 		userIDs = deduplicateUserIDs(memberResp.GetMemberIds()...)
-	} else {
+	case commonv1.ConversationType_CONVERSATION_TYPE_SINGLE:
 		userIDs = deduplicateUserIDs(ev.GetSenderId(), ev.GetTargetId())
+	default:
+		return kafka.ErrInvalidEvent
 	}
 
 	if len(userIDs) == 0 {
@@ -493,9 +499,9 @@ func (r *Router) handleMessageRecalled(ctx context.Context, env *eventsv1.EventE
 	return nil
 }
 
-func (r *Router) publishOfflinePushes(ctx context.Context, msg *commonv1.MessageItem, candidateRecipientIDs []uint64, users []*presencev1.UserSessions) {
+func (r *Router) publishOfflinePushes(ctx context.Context, msg *commonv1.MessageItem, candidateRecipientIDs []uint64, users []*presencev1.UserSessions) error {
 	if msg == nil || len(candidateRecipientIDs) == 0 || r.offlinePublisher == nil {
-		return
+		return nil
 	}
 
 	activeOnline := make(map[uint64]bool, len(users))
@@ -533,7 +539,7 @@ func (r *Router) publishOfflinePushes(ctx context.Context, msg *commonv1.Message
 		}
 	}
 	if len(offlineUserIDs) == 0 {
-		return
+		return nil
 	}
 
 	mutedByUser := make(map[uint64]bool, len(offlineUserIDs))
@@ -550,10 +556,11 @@ func (r *Router) publishOfflinePushes(ctx context.Context, msg *commonv1.Message
 			})
 			cancel()
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				r.logger.Warn("delivery: GetUserMuteStatus failed, degrading to unmuted",
-					slog.String("conversation_id", msg.GetConversationId()),
 					slog.Int("user_count", end-start),
-					slog.Any("error", err),
 				)
 				continue
 			}
@@ -573,10 +580,10 @@ func (r *Router) publishOfflinePushes(ctx context.Context, msg *commonv1.Message
 	traceID := obs.TraceIDFromContext(ctx)
 	nowMs := time.Now().UnixMilli()
 
-	for _, uid := range offlineUserIDs {
+	publish := func(ctx context.Context, uid uint64) error {
 		if mutedByUser[uid] {
 			deliveryOfflinePushTotal.WithLabelValues("muted").Inc()
-			continue
+			return nil
 		}
 
 		uidStr := strconv.FormatUint(uid, 10)
@@ -588,17 +595,14 @@ func (r *Router) publishOfflinePushes(ctx context.Context, msg *commonv1.Message
 			Body:           bodyPreview,
 		})
 		if err != nil {
-			r.logger.Warn("delivery: marshal OfflinePushEvent failed",
-				slog.Uint64("user_id", uid),
-				slog.Uint64("msg_id", msg.GetMsgId()),
-				slog.Any("error", err),
-			)
 			deliveryOfflinePushTotal.WithLabelValues("error").Inc()
-			continue
+			return fmt.Errorf("delivery: marshal offline push: %w", err)
 		}
 
+		// A previous attempt may already have reached some recipients' partitions.
+		identity := fmt.Sprintf("%s:%d:%d", TopicPushOffline, msg.GetMsgId(), uid)
 		envBytes, err := proto.Marshal(&eventsv1.EventEnvelope{
-			EventId:      uuid.NewString(),
+			EventId:      uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String(),
 			EventType:    EventTypeOfflinePush,
 			AggregateId:  uidStr,
 			TraceId:      traceID,
@@ -606,29 +610,46 @@ func (r *Router) publishOfflinePushes(ctx context.Context, msg *commonv1.Message
 			Payload:      pushBytes,
 		})
 		if err != nil {
-			r.logger.Warn("delivery: marshal offline push EventEnvelope failed",
-				slog.Uint64("user_id", uid),
-				slog.Uint64("msg_id", msg.GetMsgId()),
-				slog.Any("error", err),
-			)
 			deliveryOfflinePushTotal.WithLabelValues("error").Inc()
-			continue
+			return fmt.Errorf("delivery: marshal offline push envelope: %w", err)
 		}
 
-		pubCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err = r.offlinePublisher.Publish(pubCtx, TopicPushOffline, uidStr, envBytes)
-		cancel()
+		err = r.offlinePublisher.Publish(ctx, TopicPushOffline, uidStr, envBytes)
 		if err != nil {
-			r.logger.Warn("delivery: publish offline push event failed",
-				slog.Uint64("user_id", uid),
-				slog.Uint64("msg_id", msg.GetMsgId()),
-				slog.Any("error", err),
-			)
 			deliveryOfflinePushTotal.WithLabelValues("error").Inc()
-			continue
+			return fmt.Errorf("delivery: publish offline push: %w", err)
 		}
 		deliveryOfflinePushTotal.WithLabelValues("published").Inc()
+		return nil
 	}
+	var firstErr error
+	// Split the remaining handler budget across batches, so a slow first
+	// partition cannot monopolize every retry. Keep one event in flight per user.
+	remaining := (len(offlineUserIDs) + offlinePublishBatchSize - 1) / offlinePublishBatchSize
+	for batch := range slices.Chunk(offlineUserIDs, offlinePublishBatchSize) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		budget := 2 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/time.Duration(remaining))
+		}
+		batchCtx, cancel := context.WithTimeout(ctx, budget)
+		errs := make([]error, len(batch))
+		var wg sync.WaitGroup
+		for i, uid := range batch {
+			wg.Go(func() { errs[i] = publish(batchCtx, uid) })
+		}
+		wg.Wait()
+		cancel()
+		remaining--
+		for _, err := range errs {
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 func formatOfflinePushBody(msg *commonv1.MessageItem) string {
@@ -679,15 +700,15 @@ func truncateRunes(s string, maxRunes int) string {
 
 func (r *Router) handleConversationRead(ctx context.Context, env *eventsv1.EventEnvelope) error {
 	var ev eventsv1.ConversationReadEvent
-	if err := proto.Unmarshal(env.GetPayload(), &ev); err != nil {
-		r.logger.Error("delivery: unmarshal ConversationReadEvent failed, skipping",
-			slog.String("event_id", env.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+	if err := decodeSingleEvent(env, EventTypeConversationRead, &ev); err != nil {
+		return err
 	}
 
 	readerID := ev.GetUserId()
+	if readerID == 0 || ev.GetReadSeq() == 0 || strings.TrimSpace(ev.GetConversationId()) == "" ||
+		(ev.GetConvType() != commonv1.ConversationType_CONVERSATION_TYPE_SINGLE && ev.GetConvType() != commonv1.ConversationType_CONVERSATION_TYPE_GROUP) {
+		return kafka.ErrInvalidEvent
+	}
 	isSingleWithPeer := ev.GetConvType() == commonv1.ConversationType_CONVERSATION_TYPE_SINGLE &&
 		ev.GetPeerId() > 0 &&
 		ev.GetPeerId() != readerID
@@ -698,13 +719,9 @@ func (r *Router) handleConversationRead(ctx context.Context, env *eventsv1.Event
 	} else {
 		userIDs = deduplicateUserIDs(readerID)
 	}
-	if len(userIDs) == 0 {
-		return nil
-	}
-
 	users, err := r.batchQueryOnlineSessions(ctx, userIDs)
 	if err != nil {
-		return fmt.Errorf("delivery: query presence for read event %s: %w", env.GetEventId(), err)
+		return fmt.Errorf("delivery: query presence for read event: %w", err)
 	}
 
 	readAtMs := ev.GetReadAtMs()
@@ -776,23 +793,19 @@ func (r *Router) handleConversationRead(ctx context.Context, env *eventsv1.Event
 
 func (r *Router) handleRelationEvent(ctx context.Context, env *eventsv1.EventEnvelope) error {
 	var ev eventsv1.RelationChangedEvent
-	if err := proto.Unmarshal(env.GetPayload(), &ev); err != nil {
-		r.logger.Error("delivery: unmarshal RelationChangedEvent failed, skipping",
-			slog.String("event_id", env.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+	if err := decodeSingleEvent(env, EventTypeRelationChanged, &ev); err != nil {
+		return err
 	}
 
 	action := strings.TrimSpace(ev.GetAction())
+	if action == "" || ev.GetFromUserId() == 0 || ev.GetToUserId() == 0 {
+		return kafka.ErrInvalidEvent
+	}
 	targetIDs := []uint64{ev.GetToUserId()}
 	if strings.EqualFold(action, "FRIEND_ACCEPTED") {
 		targetIDs = append(targetIDs, ev.GetFromUserId())
 	}
 	userIDs := deduplicateUserIDs(targetIDs...)
-	if len(userIDs) == 0 {
-		return nil
-	}
 
 	paramsBytes, err := json.Marshal(map[string]any{
 		"action":       action,
@@ -808,21 +821,25 @@ func (r *Router) handleRelationEvent(ctx context.Context, env *eventsv1.EventEnv
 }
 
 func (r *Router) handleGroupEvent(ctx context.Context, env *eventsv1.EventEnvelope) error {
-	switch env.GetEventType() {
+	switch strings.TrimSpace(env.GetEventType()) {
+	case "":
+		// Unlike single-event topics, this topic requires a discriminator.
+		return kafka.ErrInvalidEnvelope
 	case EventTypeGroupMemberChanged:
 		var ev eventsv1.GroupMemberChangedEvent
 		if err := proto.Unmarshal(env.GetPayload(), &ev); err != nil {
-			r.logger.Error("delivery: unmarshal GroupMemberChangedEvent failed, skipping",
-				slog.String("event_id", env.GetEventId()),
-				slog.Any("error", err),
-			)
-			return nil
+			return kafka.ErrInvalidPayload
+		}
+		action := strings.TrimSpace(ev.GetAction())
+		if ev.GetGroupId() == 0 || ev.GetGroupVersion() < 0 || action == "" || slices.Contains(ev.GetMemberIds(), 0) ||
+			(len(ev.GetMemberIds()) == 0 && !(strings.EqualFold(action, "CREATED") && ev.GetOperatorId() != 0)) ||
+			(ev.GetFanoutMode() != 0 && !validFanoutMode(ev.GetFanoutMode())) {
+			return kafka.ErrInvalidEvent
 		}
 		userIDs := deduplicateUserIDs(ev.GetMemberIds()...)
 		if len(userIDs) == 0 {
 			return nil
 		}
-		action := strings.TrimSpace(ev.GetAction())
 		paramsBytes, err := json.Marshal(map[string]any{
 			"group_id":     strconv.FormatUint(ev.GetGroupId(), 10),
 			"action":       action,
@@ -837,17 +854,13 @@ func (r *Router) handleGroupEvent(ctx context.Context, env *eventsv1.EventEnvelo
 	case EventTypeGroupScaleModeChanged:
 		var ev eventsv1.GroupScaleModeChangedEvent
 		if err := proto.Unmarshal(env.GetPayload(), &ev); err != nil {
-			r.logger.Error("delivery: unmarshal GroupScaleModeChangedEvent failed, skipping",
-				slog.String("event_id", env.GetEventId()),
-				slog.Any("error", err),
-			)
-			return nil
+			return kafka.ErrInvalidPayload
 		}
-		if ev.GetGroupId() == 0 {
-			return nil
+		if ev.GetGroupId() == 0 || ev.GetGroupVersion() < 0 || !validFanoutMode(ev.GetNewMode()) {
+			return kafka.ErrInvalidEvent
 		}
 		if r.group == nil {
-			return fmt.Errorf("delivery: group client not configured for scale mode changed event %s", env.GetEventId())
+			return fmt.Errorf("delivery: group client not configured for scale mode changed event")
 		}
 
 		groupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -873,10 +886,7 @@ func (r *Router) handleGroupEvent(ctx context.Context, env *eventsv1.EventEnvelo
 		return r.pushSystemNotify(ctx, env, userIDs, "group.scale_mode_changed", paramsBytes)
 
 	default:
-		r.logger.Debug("delivery: ignoring unhandled group event type",
-			slog.String("event_id", env.GetEventId()),
-			slog.String("event_type", env.GetEventType()),
-		)
+		// Future group events may have payloads we cannot decode.
 		return nil
 	}
 }
@@ -982,7 +992,7 @@ func (r *Router) dispatchToGateways(ctx context.Context, byGateway map[string][]
 					r.logger.Warn("delivery: BatchPush failed",
 						slog.String("gateway_id", id),
 						slog.Int("target_count", len(batch)),
-						slog.Any("error", err),
+						slog.String("grpc_code", status.Code(err).String()),
 					)
 					deliveryPushTargetsTotal.WithLabelValues(id, "rpc_error").Add(float64(len(batch)))
 					continue
@@ -1000,6 +1010,10 @@ func (r *Router) dispatchToGateways(ctx context.Context, byGateway map[string][]
 		}(gwID, client, targets)
 	}
 	wg.Wait()
+}
+
+func validFanoutMode(mode commonv1.FanoutMode) bool {
+	return mode == commonv1.FanoutMode_FANOUT_MODE_WRITE || mode == commonv1.FanoutMode_FANOUT_MODE_READ
 }
 
 func deduplicateUserIDs(ids ...uint64) []uint64 {

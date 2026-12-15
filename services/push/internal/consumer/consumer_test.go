@@ -1,13 +1,16 @@
 package consumer_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -78,13 +81,6 @@ func TestOfflinePushConsumer_RingBufferEvictionAndWebhook(t *testing.T) {
 		}
 	}
 
-	// Poison message dropped without error.
-	if err := c.HandleRecord(ctx, kafka.Record{Topic: consumer.TopicPushOffline, Value: []byte("corrupt")}); err != nil {
-		t.Fatalf("expected malformed record dropped, got %v", err)
-	}
-
-	webhook.Wait()
-
 	if ring.Len() != 3 {
 		t.Fatalf("expected ring len 3, got %d", ring.Len())
 	}
@@ -108,5 +104,89 @@ func TestOfflinePushConsumer_RingBufferEvictionAndWebhook(t *testing.T) {
 	defer mu.Unlock()
 	if len(webhookReceived) != 5 {
 		t.Fatalf("expected 5 webhook deliveries, got %d", len(webhookReceived))
+	}
+}
+
+func TestOfflinePushConsumer_InvalidRecords(t *testing.T) {
+	ring := adapter.NewMockRingBufferAdapter(3, nil)
+	c := consumer.NewOfflinePushConsumer(ring, nil)
+	badPayload, err := proto.Marshal(&eventsv1.EventEnvelope{EventId: "evt", Payload: []byte{0xff}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongType, err := proto.Marshal(&eventsv1.EventEnvelope{EventType: "im.message.accepted.v1", Payload: []byte{0xff}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		value []byte
+		want  error
+	}{
+		{[]byte{0xff}, kafka.ErrInvalidEnvelope},
+		{nil, kafka.ErrInvalidEnvelope},
+		{badPayload, kafka.ErrInvalidPayload},
+		{wrongType, kafka.ErrInvalidEvent},
+		{marshalPushEnvelope(t, "evt", &eventsv1.OfflinePushEvent{MsgId: 1, ConversationId: "grp:1"}), kafka.ErrInvalidEvent},
+		{marshalPushEnvelope(t, "evt", &eventsv1.OfflinePushEvent{UserId: 2, ConversationId: "grp:1"}), kafka.ErrInvalidEvent},
+		{marshalPushEnvelope(t, "evt", &eventsv1.OfflinePushEvent{UserId: 2, MsgId: 1, ConversationId: " "}), kafka.ErrInvalidEvent},
+	} {
+		err := c.HandleRecord(context.Background(), kafka.Record{Topic: consumer.TopicPushOffline, Value: tc.value})
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("expected %v, got %v", tc.want, err)
+		}
+	}
+	if ring.Len() != 0 {
+		t.Fatal("invalid records must not be dispatched")
+	}
+}
+
+func TestOfflinePushConsumer_RetryWithLegacyEventIDs(t *testing.T) {
+	var mu sync.Mutex
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		if len(keys) == 1 {
+			http.Error(w, "private-response", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	ring := adapter.NewMockRingBufferAdapter(3, logger)
+	webhook := adapter.NewWebhookAdapter(srv.URL+"?token=private-url", srv.Client(), logger)
+	c := consumer.NewOfflinePushConsumer(adapter.NewMultiAdapter(ring, webhook), logger)
+	send := func(id string, user, msg uint64) error {
+		raw := marshalPushEnvelope(t, id, &eventsv1.OfflinePushEvent{
+			UserId: user, MsgId: msg, ConversationId: "grp:10", Title: "private-title", Body: "private-body",
+		})
+		return c.HandleRecord(context.Background(), kafka.Record{Topic: consumer.TopicPushOffline, Value: raw})
+	}
+	err := send("legacy-1", 1, 42)
+	if err == nil || errors.Is(err, kafka.ErrInvalidEnvelope) || errors.Is(err, kafka.ErrInvalidPayload) || errors.Is(err, kafka.ErrInvalidEvent) {
+		t.Fatalf("webhook 503 must synchronously return a retryable error, got %v", err)
+	}
+	if strings.Contains(logs.String()+err.Error(), "private-") {
+		t.Fatal("dispatch logs or errors contained private data")
+	}
+	if err := send("legacy-2", 1, 42); err != nil {
+		t.Fatal(err)
+	}
+	if err := send("legacy-2", 2, 42); err != nil {
+		t.Fatal(err)
+	}
+	if err := send("legacy-2", 1, 43); err != nil {
+		t.Fatal(err)
+	}
+	if got := ring.Query(0, false); len(got) != 3 || got[0].EventID != "legacy-1" || got[1].UserID != 2 || got[2].MsgID != 43 {
+		t.Fatalf("unexpected ring contents: %+v", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != 4 || keys[0] == "" || keys[0] != keys[1] || keys[0] == keys[2] || keys[0] == keys[3] {
+		t.Fatalf("expected one stable key per (message, recipient), got %v", keys)
 	}
 }

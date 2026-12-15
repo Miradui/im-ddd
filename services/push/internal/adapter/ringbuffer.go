@@ -21,11 +21,11 @@ var (
 	}, []string{"adapter", "result"})
 )
 
-// MockRingBufferAdapter is a thread-safe fixed-capacity ring buffer PushAdapter that logs every push
-// and retains the most recent records for /debug/pushes queries.
+// MockRingBufferAdapter deduplicates pushes only while retained for /debug/pushes.
 type MockRingBufferAdapter struct {
 	mu       sync.RWMutex
 	buf      []PushRecord
+	retained map[string]struct{}
 	capacity int
 	head     int // next write index
 	count    int // current number of valid items
@@ -44,6 +44,7 @@ func NewMockRingBufferAdapter(capacity int, logger *slog.Logger) *MockRingBuffer
 	}
 	return &MockRingBufferAdapter{
 		buf:      make([]PushRecord, capacity),
+		retained: make(map[string]struct{}, capacity),
 		capacity: capacity,
 		logger:   logger,
 	}
@@ -51,23 +52,25 @@ func NewMockRingBufferAdapter(capacity int, logger *slog.Logger) *MockRingBuffer
 
 // Send records the push notification in the ring buffer and emits a structured log line.
 func (a *MockRingBufferAdapter) Send(ctx context.Context, rec PushRecord) error {
+	key := rec.idempotencyKey()
 	a.mu.Lock()
-	a.buf[a.head] = rec
-	a.head = (a.head + 1) % a.capacity
-	if a.count < a.capacity {
+	if _, exists := a.retained[key]; exists {
+		a.mu.Unlock()
+		pushDispatchedTotal.WithLabelValues("ring_buffer", "duplicate").Inc()
+		return nil
+	}
+	if a.count == a.capacity {
+		delete(a.retained, a.buf[a.head].idempotencyKey())
+	} else {
 		a.count++
 	}
+	a.retained[key] = struct{}{}
+	a.buf[a.head] = rec
+	a.head = (a.head + 1) % a.capacity
 	a.mu.Unlock()
 
 	pushDispatchedTotal.WithLabelValues("ring_buffer", "ok").Inc()
-	a.logger.InfoContext(ctx, "offline push dispatched",
-		slog.String("event_id", rec.EventID),
-		slog.Uint64("user_id", rec.UserID),
-		slog.String("conversation_id", rec.ConversationID),
-		slog.Uint64("msg_id", rec.MsgID),
-		slog.String("title", rec.Title),
-		slog.String("body", rec.Body),
-	)
+	a.logger.InfoContext(ctx, "offline push recorded", slog.Uint64("msg_id", rec.MsgID))
 	return nil
 }
 

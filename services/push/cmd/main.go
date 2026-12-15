@@ -85,14 +85,11 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 
 	ringBuf := adapter.NewMockRingBufferAdapter(adapter.DefaultRingBufferCapacity, logger)
 
-	var (
-		pushAdapter adapter.PushAdapter = ringBuf
-		webhook     *adapter.WebhookAdapter
-	)
+	var pushAdapter adapter.PushAdapter = ringBuf
 	if cfg.WebhookURL != "" {
-		webhook = adapter.NewWebhookAdapter(cfg.WebhookURL, nil, logger)
+		webhook := adapter.NewWebhookAdapter(cfg.WebhookURL, nil, logger)
 		pushAdapter = adapter.NewMultiAdapter(ringBuf, webhook)
-		logger.Info("push webhook enabled", slog.String("webhook_url", cfg.WebhookURL))
+		logger.Info("push webhook enabled")
 	}
 
 	pushConsumer := consumer.NewOfflinePushConsumer(pushAdapter, logger)
@@ -141,8 +138,5 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 	}
 
 	wg.Wait()
-	if webhook != nil {
-		webhook.Wait()
-	}
 	return exitErr
 }
