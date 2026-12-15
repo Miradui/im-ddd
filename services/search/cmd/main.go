@@ -130,6 +130,16 @@ func initIndexStore(ctx context.Context, cfg runtimeConfig, logger *slog.Logger)
 	}
 }
 
+func indexerConfig(cfg runtimeConfig, activeBackend string) config.KafkaConfig {
+	return config.KafkaConfig{
+		Brokers: cfg.KafkaBrokers, ClientID: "search-svc-consumer",
+		ConsumerGroup: subscriber.ConsumerGroupName,
+		// A fresh memory fallback cannot see durable recall tombstones.
+		EnableReplay: activeBackend == "opensearch",
+		Topics:       []string{subscriber.TopicMessageAccepted, subscriber.TopicMessageRecalled},
+	}
+}
+
 func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 	shutdownTracer, err := obs.InitTracer(ctx, "search-svc")
 	if err != nil {
@@ -170,15 +180,8 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 
 	// Inbound Kafka consumer (cg-search-indexer)
 	msgConsumer := subscriber.NewMessageConsumer(indexer, logger)
-	consumerGroup, err := pkgkafka.NewConsumerGroup(config.KafkaConfig{
-		Brokers:       cfg.KafkaBrokers,
-		ClientID:      "search-svc-consumer",
-		ConsumerGroup: subscriber.ConsumerGroupName,
-		Topics: []string{
-			subscriber.TopicMessageAccepted,
-			subscriber.TopicMessageRecalled,
-		},
-	}, logger)
+	kafkaConfig := indexerConfig(cfg, activeBackend)
+	consumerGroup, err := pkgkafka.NewConsumerGroup(kafkaConfig, logger)
 	if err != nil {
 		return fmt.Errorf("init kafka consumer group: %w", err)
 	}
@@ -215,7 +218,8 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 		defer wg.Done()
 		logger.Info("search kafka indexer started",
 			slog.String("consumer_group", subscriber.ConsumerGroupName),
-			slog.Any("topics", []string{subscriber.TopicMessageAccepted, subscriber.TopicMessageRecalled}),
+			slog.Any("topics", kafkaConfig.Topics),
+			slog.Bool("replay_enabled", kafkaConfig.EnableReplay),
 		)
 		if err := consumerGroup.Run(runCtx, msgConsumer.HandleRecord); err != nil {
 			errCh <- fmt.Errorf("kafka consumer: %w", err)

@@ -47,15 +47,8 @@ func NewMessageAcceptedConsumer(cmd inbound.ConversationCommandUseCase, logger *
 // HandleRecord implements kafka.HandlerFunc.
 func (c *MessageAcceptedConsumer) HandleRecord(ctx context.Context, rec kafka.Record) error {
 	var envelope eventsv1.EventEnvelope
-	if err := proto.Unmarshal(rec.Value, &envelope); err != nil {
-		c.logger.Error("drop malformed EventEnvelope on conversation updater consumer",
-			slog.String("topic", rec.Topic),
-			slog.Int("partition", int(rec.Partition)),
-			slog.Int64("offset", rec.Offset),
-			slog.Any("error", err),
-		)
-		// Malformed poison record should not stall the partition forever.
-		return nil
+	if len(rec.Value) == 0 || proto.Unmarshal(rec.Value, &envelope) != nil {
+		return kafka.ErrInvalidEnvelope
 	}
 
 	if traceID := strings.TrimSpace(envelope.GetTraceId()); traceID != "" && obs.TraceIDFromContext(ctx) == "" {
@@ -64,6 +57,9 @@ func (c *MessageAcceptedConsumer) HandleRecord(ctx context.Context, rec kafka.Re
 
 	eventUUID := normalizeEventUUID(envelope.GetEventId(), rec)
 	eventType := strings.TrimSpace(envelope.GetEventType())
+	if eventType != "" && rec.Topic != "" && eventType != rec.Topic+".v1" {
+		return kafka.ErrInvalidEvent
+	}
 
 	switch {
 	case rec.Topic == MessageRecalledTopic || eventType == EventTypeMessageRecalled:
@@ -87,19 +83,18 @@ func (c *MessageAcceptedConsumer) handleMessageAccepted(
 ) error {
 	var accepted eventsv1.MessageAcceptedEvent
 	if err := proto.Unmarshal(envelope.GetPayload(), &accepted); err != nil {
-		c.logger.Error("drop malformed MessageAcceptedEvent payload",
-			slog.String("event_id", envelope.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+		return kafka.ErrInvalidPayload
 	}
 
 	msg := accepted.GetMessage()
-	if msg == nil {
-		c.logger.Warn("ignore MessageAcceptedEvent with nil message",
-			slog.String("event_id", envelope.GetEventId()),
-		)
-		return nil
+	if mode := accepted.GetFanoutMode(); msg.GetConvType() == commonv1.ConversationType_CONVERSATION_TYPE_GROUP && mode != 0 &&
+		mode != commonv1.FanoutMode_FANOUT_MODE_WRITE && mode != commonv1.FanoutMode_FANOUT_MODE_READ {
+		return kafka.ErrInvalidEvent
+	}
+	if msg.GetMsgId() == 0 || msg.GetSeq() == 0 || msg.GetSenderId() == 0 ||
+		strings.TrimSpace(msg.GetConversationId()) == "" || !fromProtoConvType(msg.GetConvType()).IsValid() ||
+		(msg.GetConvType() == commonv1.ConversationType_CONVERSATION_TYPE_SINGLE && accepted.GetTargetId() == 0) {
+		return kafka.ErrInvalidEvent
 	}
 
 	var sentAt time.Time
@@ -137,20 +132,11 @@ func (c *MessageAcceptedConsumer) handleMessageRecalled(
 ) error {
 	var recalled eventsv1.MessageRecalledEvent
 	if err := proto.Unmarshal(envelope.GetPayload(), &recalled); err != nil {
-		c.logger.Error("drop malformed MessageRecalledEvent payload",
-			slog.String("event_id", envelope.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+		return kafka.ErrInvalidPayload
 	}
 
 	if strings.TrimSpace(recalled.GetConversationId()) == "" || recalled.GetMsgId() == 0 {
-		c.logger.Warn("ignore MessageRecalledEvent with empty conversation_id or zero msg_id",
-			slog.String("event_id", envelope.GetEventId()),
-			slog.String("conversation_id", recalled.GetConversationId()),
-			slog.Uint64("msg_id", recalled.GetMsgId()),
-		)
-		return nil
+		return kafka.ErrInvalidEvent
 	}
 
 	var recalledAt time.Time

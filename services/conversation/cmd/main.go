@@ -193,6 +193,7 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 		Brokers:       cfg.KafkaBrokers,
 		ClientID:      "conversation-svc-consumer",
 		ConsumerGroup: subscriber.ConsumerGroupName,
+		EnableReplay:  true,
 		Topics:        updaterTopics,
 	}, logger)
 	if err != nil {
@@ -207,6 +208,7 @@ func run(ctx context.Context, cfg runtimeConfig, logger *slog.Logger) error {
 		Brokers:       cfg.KafkaBrokers,
 		ClientID:      "conversation-svc-group-consumer",
 		ConsumerGroup: subscriber.GroupEventsConsumerGroupName,
+		EnableReplay:  true,
 		Topics:        []string{subscriber.GroupEventsTopic},
 	}, logger)
 	if err != nil {

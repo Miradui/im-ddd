@@ -2,6 +2,7 @@ package subscriber_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -73,6 +74,13 @@ func TestMessageAcceptedConsumer_DispatchAcceptedAndRecalled(t *testing.T) {
 	if len(spy.acceptedCmds) != 1 || spy.acceptedCmds[0].MsgID != 90001 || spy.acceptedCmds[0].Preview != "hi" {
 		t.Fatalf("unexpected acceptedCmds: %+v", spy.acceptedCmds)
 	}
+	groupPayload, _ := proto.Marshal(&eventsv1.MessageAcceptedEvent{TargetId: 9, FanoutMode: 99, Message: &commonv1.MessageItem{
+		MsgId: 42, SenderId: 1, Seq: 1, ConversationId: "grp:9", ConvType: commonv1.ConversationType_CONVERSATION_TYPE_GROUP,
+	}})
+	invalid, _ := proto.Marshal(&eventsv1.EventEnvelope{Payload: groupPayload})
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.MessageAcceptedTopic, Value: invalid}); !errors.Is(err, kafka.ErrInvalidEvent) || len(spy.acceptedCmds) != 1 {
+		t.Fatalf("invalid fanout mode reached projection: %v", err)
+	}
 
 	// 2. Dispatch im.message.recalled (by topic & EventType "im.message.recalled.v1")
 	recalledPayload, err := proto.Marshal(&eventsv1.MessageRecalledEvent{
@@ -113,9 +121,12 @@ func TestMessageAcceptedConsumer_DispatchAcceptedAndRecalled(t *testing.T) {
 		t.Fatalf("unexpected recalled cmd: %+v", got)
 	}
 
-	// 3. Poison records (malformed envelope / malformed payload / zero msg_id) do not fail partition consumption
-	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.MessageRecalledTopic, Value: []byte("bad-proto")}); err != nil {
-		t.Fatalf("malformed envelope should be dropped cleanly, got %v", err)
+	// Quarantine invalid events without invoking the command.
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.MessageRecalledTopic, Value: []byte("bad-proto")}); !errors.Is(err, kafka.ErrInvalidEnvelope) {
+		t.Fatalf("malformed envelope: %v", err)
+	}
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.MessageAcceptedTopic, Value: envRecalled}); !errors.Is(err, kafka.ErrInvalidEvent) {
+		t.Fatalf("cross-topic recall: %v", err)
 	}
 	zeroRecalledPayload, _ := proto.Marshal(&eventsv1.MessageRecalledEvent{
 		ConversationId: "c2c:1001_2002",
@@ -126,10 +137,26 @@ func TestMessageAcceptedConsumer_DispatchAcceptedAndRecalled(t *testing.T) {
 		EventType: subscriber.EventTypeMessageRecalled,
 		Payload:   zeroRecalledPayload,
 	})
-	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.MessageRecalledTopic, Value: envZero}); err != nil {
-		t.Fatalf("zero msg_id recall should be dropped cleanly, got %v", err)
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.MessageRecalledTopic, Value: envZero}); !errors.Is(err, kafka.ErrInvalidEvent) {
+		t.Fatalf("zero msg_id recall: %v", err)
 	}
 	if len(spy.recalledCmds) != 1 {
 		t.Fatalf("zero msg_id recall must not invoke command usecase")
+	}
+}
+
+func TestLegacyEventUsesOriginalCoordinates(t *testing.T) {
+	spy := &spyMessageUpdaterUC{}
+	c := subscriber.NewMessageAcceptedConsumer(spy, nil)
+	payload, _ := proto.Marshal(&eventsv1.MessageRecalledEvent{ConversationId: "c2c:1_2", MsgId: 7})
+	raw, _ := proto.Marshal(&eventsv1.EventEnvelope{Payload: payload})
+	for _, offset := range []int64{17, 17, 18} {
+		if err := c.HandleRecord(t.Context(), kafka.Record{Topic: subscriber.MessageRecalledTopic, Partition: 3, Offset: offset, Value: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmds := spy.recalledCmds
+	if len(cmds) != 3 || cmds[0].EventID == "" || cmds[0].EventID != cmds[1].EventID || cmds[0].EventID == cmds[2].EventID {
+		t.Fatalf("unstable deduplication: %+v", cmds)
 	}
 }

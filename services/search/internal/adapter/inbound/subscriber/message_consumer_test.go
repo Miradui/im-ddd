@@ -112,9 +112,15 @@ func TestMessageConsumer_AcceptedAndRecalled(t *testing.T) {
 		t.Fatalf("handle recalled: %v", err)
 	}
 
-	// 4. Malformed poison record is dropped without error.
-	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageAccepted, Value: []byte("not-a-proto")}); err != nil {
-		t.Fatalf("expected poison message to be dropped cleanly, got %v", err)
+	// Invalid events must not reach the projection.
+	bad, _ := proto.Marshal(&eventsv1.EventEnvelope{Payload: []byte{0xff}})
+	for _, tc := range []struct {
+		value []byte
+		want  error
+	}{{[]byte("not-a-proto"), kafka.ErrInvalidEnvelope}, {bad, kafka.ErrInvalidPayload}, {recalledPayload, kafka.ErrInvalidEvent}} {
+		if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.TopicMessageAccepted, Value: tc.value}); !errors.Is(err, tc.want) {
+			t.Fatalf("got %v, want %v", err, tc.want)
+		}
 	}
 
 	if len(spy.indexed) != 2 {
@@ -138,7 +144,7 @@ func TestMessageConsumer_RecallByIDAndRetry(t *testing.T) {
 			Value: mustMarshalEnvelope(t, "im.message.recalled.v1", &eventsv1.MessageRecalledEvent{MsgId: id}),
 		}
 	}
-	if err := consumer.HandleRecord(ctx, recall(0)); err != nil || len(spy.deleted) != 0 {
+	if err := consumer.HandleRecord(ctx, recall(0)); !errors.Is(err, kafka.ErrInvalidEvent) || len(spy.deleted) != 0 {
 		t.Fatalf("zero ID reached the indexer: deleted=%v err=%v", spy.deleted, err)
 	}
 	rec := recall(math.MaxUint64)

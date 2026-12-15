@@ -2,6 +2,7 @@ package subscriber_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -95,9 +96,20 @@ func TestGroupEventsConsumer_DispatchAndPoisonTolerance(t *testing.T) {
 		t.Fatalf("unexpected scaleCmds: %+v", spy.scaleCmds)
 	}
 
-	// 3. Malformed payload and unknown event types should be safely dropped (return nil)
-	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.GroupEventsTopic, Value: []byte("not-protobuf")}); err != nil {
-		t.Fatalf("malformed envelope should not return error: %v", err)
+	// Malformed known events go to DLQ; unrelated future event types are ignored.
+	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.GroupEventsTopic, Value: []byte("not-protobuf")}); !errors.Is(err, kafka.ErrInvalidEnvelope) {
+		t.Fatalf("malformed envelope: %v", err)
+	}
+	for _, typ := range []string{subscriber.EventTypeGroupMemberChanged, subscriber.EventTypeGroupScaleModeChanged} {
+		for _, tc := range []struct {
+			payload []byte
+			want    error
+		}{{[]byte{0xff}, kafka.ErrInvalidPayload}, {nil, kafka.ErrInvalidEvent}} {
+			raw, _ := proto.Marshal(&eventsv1.EventEnvelope{EventType: typ, Payload: tc.payload})
+			if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.GroupEventsTopic, Value: raw}); !errors.Is(err, tc.want) {
+				t.Fatalf("%s: got %v, want %v", typ, err, tc.want)
+			}
+		}
 	}
 	envUnknown, _ := proto.Marshal(&eventsv1.EventEnvelope{
 		EventId:   "44444444-4444-4444-4444-444444444444",
@@ -105,5 +117,15 @@ func TestGroupEventsConsumer_DispatchAndPoisonTolerance(t *testing.T) {
 	})
 	if err := consumer.HandleRecord(ctx, kafka.Record{Topic: subscriber.GroupEventsTopic, Value: envUnknown}); err != nil {
 		t.Fatalf("unknown event type should not return error: %v", err)
+	}
+	legacy, _ := proto.Marshal(&eventsv1.GroupMemberChangedEvent{GroupId: 90001, Action: "LEFT", MemberIds: []uint64{1001}})
+	buf, _ := proto.Marshal(&eventsv1.EventEnvelope{EventType: subscriber.EventTypeGroupMemberChanged, Payload: legacy})
+	rec := kafka.Record{Topic: subscriber.GroupEventsTopic, Value: buf, Replayed: true}
+	if err := consumer.HandleRecord(ctx, rec); !errors.Is(err, kafka.ErrInvalidEvent) || len(spy.memberCmds) != 1 {
+		t.Fatalf("legacy replay: %v", err)
+	}
+	rec.Replayed = false
+	if err := consumer.HandleRecord(ctx, rec); err != nil || len(spy.memberCmds) != 2 {
+		t.Fatalf("legacy live: %v", err)
 	}
 }

@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
 
+	commonv1 "github.com/hxf/im-ddd/api/gen/go/common/v1"
 	eventsv1 "github.com/hxf/im-ddd/api/gen/go/events/v1"
 	"github.com/hxf/im-ddd/pkg/mq/kafka"
 	"github.com/hxf/im-ddd/pkg/obs"
@@ -42,14 +44,8 @@ func NewGroupEventsConsumer(cmd inbound.ConversationCommandUseCase, logger *slog
 // HandleRecord implements kafka.HandlerFunc.
 func (c *GroupEventsConsumer) HandleRecord(ctx context.Context, rec kafka.Record) error {
 	var envelope eventsv1.EventEnvelope
-	if err := proto.Unmarshal(rec.Value, &envelope); err != nil {
-		c.logger.Error("drop malformed EventEnvelope on im.group.events",
-			slog.String("topic", rec.Topic),
-			slog.Int("partition", int(rec.Partition)),
-			slog.Int64("offset", rec.Offset),
-			slog.Any("error", err),
-		)
-		return nil
+	if proto.Unmarshal(rec.Value, &envelope) != nil || strings.TrimSpace(envelope.GetEventType()) == "" {
+		return kafka.ErrInvalidEnvelope
 	}
 
 	if traceID := strings.TrimSpace(envelope.GetTraceId()); traceID != "" && obs.TraceIDFromContext(ctx) == "" {
@@ -63,17 +59,13 @@ func (c *GroupEventsConsumer) HandleRecord(ctx context.Context, rec kafka.Record
 	case EventTypeGroupMemberChanged:
 		var ev eventsv1.GroupMemberChangedEvent
 		if err := proto.Unmarshal(envelope.GetPayload(), &ev); err != nil {
-			c.logger.Error("drop malformed GroupMemberChangedEvent payload",
-				slog.String("event_id", envelope.GetEventId()),
-				slog.Any("error", err),
-			)
-			return nil
+			return kafka.ErrInvalidPayload
 		}
-		if ev.GetGroupId() == 0 {
-			c.logger.Warn("ignore GroupMemberChangedEvent with zero group_id",
-				slog.String("event_id", envelope.GetEventId()),
-			)
-			return nil
+		action := strings.ToUpper(strings.TrimSpace(ev.GetAction()))
+		if ev.GetGroupId() == 0 || ev.GetGroupVersion() < 0 || (rec.Replayed && ev.GetGroupVersion() == 0) || action == "" || slices.Contains(ev.GetMemberIds(), 0) ||
+			(len(ev.GetMemberIds()) == 0 && !(action == "CREATED" && ev.GetOperatorId() != 0)) ||
+			(ev.GetFanoutMode() != 0 && ev.GetFanoutMode() != commonv1.FanoutMode_FANOUT_MODE_WRITE && ev.GetFanoutMode() != commonv1.FanoutMode_FANOUT_MODE_READ) {
+			return kafka.ErrInvalidEvent
 		}
 		memberIDs := make([]uint64, len(ev.GetMemberIds()))
 		copy(memberIDs, ev.GetMemberIds())
@@ -98,17 +90,11 @@ func (c *GroupEventsConsumer) HandleRecord(ctx context.Context, rec kafka.Record
 	case EventTypeGroupScaleModeChanged:
 		var ev eventsv1.GroupScaleModeChangedEvent
 		if err := proto.Unmarshal(envelope.GetPayload(), &ev); err != nil {
-			c.logger.Error("drop malformed GroupScaleModeChangedEvent payload",
-				slog.String("event_id", envelope.GetEventId()),
-				slog.Any("error", err),
-			)
-			return nil
+			return kafka.ErrInvalidPayload
 		}
-		if ev.GetGroupId() == 0 {
-			c.logger.Warn("ignore GroupScaleModeChangedEvent with zero group_id",
-				slog.String("event_id", envelope.GetEventId()),
-			)
-			return nil
+		if ev.GetGroupId() == 0 || ev.GetGroupVersion() < 0 || (rec.Replayed && ev.GetGroupVersion() == 0) ||
+			(ev.GetNewMode() != commonv1.FanoutMode_FANOUT_MODE_WRITE && ev.GetNewMode() != commonv1.FanoutMode_FANOUT_MODE_READ) {
+			return kafka.ErrInvalidEvent
 		}
 
 		cmd := inbound.HandleGroupScaleModeChangedCommand{

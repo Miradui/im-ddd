@@ -42,14 +42,11 @@ func NewMessageConsumer(cmd inbound.SearchCommandUseCase, logger *slog.Logger) *
 // HandleRecord implements kafka.HandlerFunc.
 func (c *MessageConsumer) HandleRecord(ctx context.Context, rec kafka.Record) error {
 	var envelope eventsv1.EventEnvelope
-	if err := proto.Unmarshal(rec.Value, &envelope); err != nil {
-		c.logger.Error("search: drop malformed EventEnvelope",
-			slog.String("topic", rec.Topic),
-			slog.Int("partition", int(rec.Partition)),
-			slog.Int64("offset", rec.Offset),
-			slog.Any("error", err),
-		)
-		return nil
+	if len(rec.Value) == 0 || proto.Unmarshal(rec.Value, &envelope) != nil {
+		return kafka.ErrInvalidEnvelope
+	}
+	if typ := strings.TrimSpace(envelope.GetEventType()); typ != "" && typ != rec.Topic+".v1" {
+		return kafka.ErrInvalidEvent
 	}
 
 	if traceID := strings.TrimSpace(envelope.GetTraceId()); traceID != "" && obs.TraceIDFromContext(ctx) == "" {
@@ -70,16 +67,12 @@ func (c *MessageConsumer) HandleRecord(ctx context.Context, rec kafka.Record) er
 func (c *MessageConsumer) handleMessageAccepted(ctx context.Context, envelope *eventsv1.EventEnvelope) error {
 	var ev eventsv1.MessageAcceptedEvent
 	if err := proto.Unmarshal(envelope.GetPayload(), &ev); err != nil {
-		c.logger.Error("search: drop malformed MessageAcceptedEvent",
-			slog.String("event_id", envelope.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+		return kafka.ErrInvalidPayload
 	}
 
 	msg := ev.GetMessage()
-	if msg == nil {
-		return nil
+	if msg.GetMsgId() == 0 || msg.GetSeq() == 0 || strings.TrimSpace(msg.GetConversationId()) == "" {
+		return kafka.ErrInvalidEvent
 	}
 
 	var textContent, fileName string
@@ -123,14 +116,10 @@ func (c *MessageConsumer) handleMessageAccepted(ctx context.Context, envelope *e
 func (c *MessageConsumer) handleMessageRecalled(ctx context.Context, envelope *eventsv1.EventEnvelope) error {
 	var ev eventsv1.MessageRecalledEvent
 	if err := proto.Unmarshal(envelope.GetPayload(), &ev); err != nil {
-		c.logger.Error("search: drop malformed MessageRecalledEvent",
-			slog.String("event_id", envelope.GetEventId()),
-			slog.Any("error", err),
-		)
-		return nil
+		return kafka.ErrInvalidPayload
 	}
 	if ev.GetMsgId() == 0 {
-		return nil
+		return kafka.ErrInvalidEvent
 	}
 	if err := c.cmd.DeleteMessage(ctx, ev.GetMsgId()); err != nil {
 		return fmt.Errorf("search/subscriber: delete recalled msg %d: %w", ev.GetMsgId(), err)
