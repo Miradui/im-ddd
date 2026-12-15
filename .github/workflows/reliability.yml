@@ -65,6 +65,21 @@ jobs:
           make m1-up
           grep -q '"backend":"opensearch"' .run/logs/search-svc.log
 
+      - name: Kafka restart, quarantine, replay and rebalance (race)
+        timeout-minutes: 4
+        env:
+          M5_KAFKA_BROKER: '127.0.0.1:19092'
+        run: |
+          log="$RUNNER_TEMP/kafka.log"
+          go test -tags=integration -race -count=1 -v -run '^TestKafka' ./pkg/mq/kafka | tee "$log"
+          if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
+          for scenario in Recovery CancelInFlight LargeRecordAndRebalance; do
+            grep -q "^--- PASS: TestKafka${scenario} " "$log" || {
+              echo "::error::Missing Kafka integration pass for $scenario"
+              exit 1
+            }
+          done
+
       - name: PostgreSQL and OpenSearch recall and fanout integration (race)
         timeout-minutes: 5
         env:
