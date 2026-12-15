@@ -114,3 +114,4 @@ flowchart TB
 | [08-message-consistency.md](08-message-consistency.md) | 候选号、事务提交顺序、幂等回执、失败恢复、实测结果与历史数据边界 |
 | [09-web-recovery.md](09-web-recovery.md) | Web 待发队列、分页恢复、清空与已读进度、浏览器和独立集群回归 |
 | [10-kafka-recovery.md](10-kafka-recovery.md) | Kafka 分区退避、重启与再均衡、死信坐标、人工重放和幂等验收 |
+| [11-outbox-performance.md](11-outbox-performance.md) | M6.1 压测口径、分段追踪、批量发布、租约恢复与 ACK 回退 |

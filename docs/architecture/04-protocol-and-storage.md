@@ -214,13 +214,14 @@ message EventEnvelope {
   "payload": BinData(0, "..."),          // Protobuf EventEnvelope bytes
   "status": 0,                           // 0=PENDING, 1=PROCESSING, 2=SENT, 3=FAILED
   "retry_count": 0,
-  "locked_until": null,                  // 租约锁字段，防多实例 Relay 重复拉取
+  "locked_until": null,                  // 过期后允许其他 Relay 重新领取
+  "lease_id": "<batch-uuid>",            // 只在批量领取期间存在，结算时移除
   "created_at": ISODate("..."),
   "sent_at": null
 }
 ```
 - 索引：`{ status: 1, locked_until: 1, created_at: 1 }`；已发送文档可加部分 TTL 索引（如 `sent_at` 7 天后自动清理）。
-- **演进路径**：M1 用租约批拉 Relay（简单可靠、可控限流）；M4 可无缝切换为 MongoDB **Change Streams** 零轮询监听 `outbox_events` 插入事件。
+- [M6.1 消息 Relay](11-outbox-performance.md) 批量领取、逐条核对 Kafka 确认，按 `_id + status + lease_id` 回写。租约标识无需历史回填，发布与回写之间仍允许重复投递。
 
 ---
 

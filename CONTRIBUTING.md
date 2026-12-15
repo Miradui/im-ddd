@@ -108,6 +108,10 @@ make e2e
 # Disposable Kafka only: creates isolated topics and groups, requires >= 2 partitions.
 M5_KAFKA_BROKER=127.0.0.1:19092 go test -race -tags=integration -count=1 -v -run '^TestKafka' ./pkg/mq/kafka
 
+# Message relay: competing owners, partial ACKs, cancellation and lease expiry.
+M5_MONGO_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true' \
+M5_KAFKA_BROKER=127.0.0.1:19092 go test -race -tags=integration -count=1 -v -run '^TestMongoRelay' ./pkg/outbox
+
 # 4-scenario distributed chaos drill (cross-gw, idempotency, drop-seq recovery, reconnect)
 make chaos
 ```
