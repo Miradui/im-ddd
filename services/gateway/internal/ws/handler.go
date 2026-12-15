@@ -390,7 +390,9 @@ func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *
 		return
 	}
 
+	started := time.Now()
 	ctx, span := obs.Tracer("gateway-ws").Start(ctx, "ws.send_msg",
+		trace.WithTimestamp(started),
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(
 			attribute.String("im.gateway_id", h.deps.GatewayID),
@@ -400,6 +402,11 @@ func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *
 		),
 	)
 	defer span.End()
+	// Client wall clocks are untrusted. Only compare this trace attribute on
+	// synchronized hosts; it includes transport and time waiting to be read.
+	if sent := frame.GetTimestamp(); span.IsRecording() && sent > 0 && sent <= started.UnixMilli() {
+		span.SetAttributes(attribute.Int64("im.ws.client_to_handler_ms", started.UnixMilli()-sent))
+	}
 
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	resp, err := h.deps.Message.SendMessage(callCtx, &messagev1.SendMessageRequest{

@@ -130,6 +130,7 @@ func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.N
 			if tail >= math.MaxInt64 {
 				return model.ErrInvalidSeq.WithMessage("conversation sequence exhausted")
 			}
+			span.AddEvent("mongo.tail_read")
 			if prepared.msg.Seq() != tail+1 {
 				params.Seq = tail + 1
 				next, err := prepareAppend(txCtx, params)
@@ -144,11 +145,13 @@ func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.N
 				}
 				return fmt.Errorf("mongo/message: insert msg_id=%d: %w", params.MsgID, err)
 			}
+			span.AddEvent("mongo.message_inserted")
 			for _, rec := range prepared.records {
 				if err := r.outboxStore.Insert(txCtx, rec); err != nil {
 					return fmt.Errorf("mongo/message: insert outbox event_id=%s: %w", rec.EventID, err)
 				}
 			}
+			span.AddEvent("mongo.outbox_inserted")
 			return nil
 		})
 		if err != nil {
@@ -226,6 +229,8 @@ func (r *MessageRepository) UpdateWithOutbox(ctx context.Context, msg *model.Mes
 
 // FindByClientMsgID fetches a Message by its unique (sender_id, client_msg_id) idempotency key.
 func (r *MessageRepository) FindByClientMsgID(ctx context.Context, senderID uint64, clientMsgID string) (*model.Message, error) {
+	ctx, span := obs.Tracer("message-mongo").Start(ctx, "mongo.find_by_client_msg_id")
+	defer span.End()
 	filter := bson.D{
 		{Key: "sender_id", Value: int64(senderID)},
 		{Key: "client_msg_id", Value: clientMsgID},
