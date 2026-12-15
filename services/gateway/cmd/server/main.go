@@ -157,6 +157,7 @@ func main() {
 		Logger:         logger,
 		RateLimitRPS:   cfg.RateLimitRPS,
 		RateLimitBurst: cfg.RateLimitBurst,
+		SendBatchSize:  cfg.SendBatchSize,
 	})
 	wsMux.Handle("/ws", wsHandler)
 	wsMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -185,6 +186,7 @@ func main() {
 		logger.Info("gateway: WebSocket server started",
 			slog.String("gateway_id", cfg.GatewayID),
 			slog.String("addr", wsLn.Addr().String()),
+			slog.Int("send_batch_size", ws.NormalizeSendBatchSize(cfg.SendBatchSize)),
 		)
 		if err := wsSrv.Serve(wsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			wsErrCh <- err

@@ -61,16 +61,23 @@ func (p *fakePresence) RefreshHeartbeat(_ context.Context, _ *presencev1.Refresh
 
 type fakeMessage struct {
 	messagev1.MessageServiceClient
-	mu       sync.Mutex
-	lastReq  *messagev1.SendMessageRequest
-	sendFunc func(req *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error)
+	mu           sync.Mutex
+	lastReq      *messagev1.SendMessageRequest
+	sendFunc     func(req *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error)
+	sendCtxFunc  func(ctx context.Context, req *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error)
+	batchFunc    func(req *messagev1.SendMessageBatchRequest) (*messagev1.SendMessageBatchResponse, error)
+	batchCtxFunc func(ctx context.Context, req *messagev1.SendMessageBatchRequest) (*messagev1.SendMessageBatchResponse, error)
 }
 
-func (m *fakeMessage) SendMessage(_ context.Context, req *messagev1.SendMessageRequest, _ ...grpc.CallOption) (*messagev1.SendMessageResponse, error) {
+func (m *fakeMessage) SendMessage(ctx context.Context, req *messagev1.SendMessageRequest, _ ...grpc.CallOption) (*messagev1.SendMessageResponse, error) {
 	m.mu.Lock()
 	m.lastReq = req
+	ctxFn := m.sendCtxFunc
 	fn := m.sendFunc
 	m.mu.Unlock()
+	if ctxFn != nil {
+		return ctxFn(ctx, req)
+	}
 	if fn != nil {
 		return fn(req)
 	}
@@ -82,11 +89,33 @@ func (m *fakeMessage) SendMessage(_ context.Context, req *messagev1.SendMessageR
 	}, nil
 }
 
-type fakeConversation struct {
-	conversationv1.ConversationServiceClient
+func (m *fakeMessage) SendMessageBatch(ctx context.Context, req *messagev1.SendMessageBatchRequest, _ ...grpc.CallOption) (*messagev1.SendMessageBatchResponse, error) {
+	m.mu.Lock()
+	ctxFn := m.batchCtxFunc
+	fn := m.batchFunc
+	m.mu.Unlock()
+	if ctxFn != nil {
+		return ctxFn(ctx, req)
+	}
+	if fn != nil {
+		return fn(req)
+	}
+	return nil, status.Error(codes.Unimplemented, "batch not mocked")
 }
 
-func (c *fakeConversation) MarkRead(_ context.Context, req *conversationv1.MarkReadRequest, _ ...grpc.CallOption) (*conversationv1.MarkReadResponse, error) {
+type fakeConversation struct {
+	conversationv1.ConversationServiceClient
+	markReadFunc    func(req *conversationv1.MarkReadRequest) (*conversationv1.MarkReadResponse, error)
+	markReadCtxFunc func(ctx context.Context, req *conversationv1.MarkReadRequest) (*conversationv1.MarkReadResponse, error)
+}
+
+func (c *fakeConversation) MarkRead(ctx context.Context, req *conversationv1.MarkReadRequest, _ ...grpc.CallOption) (*conversationv1.MarkReadResponse, error) {
+	if c.markReadCtxFunc != nil {
+		return c.markReadCtxFunc(ctx, req)
+	}
+	if c.markReadFunc != nil {
+		return c.markReadFunc(req)
+	}
 	return &conversationv1.MarkReadResponse{ReadSeq: req.ReadSeq, UnreadCount: 0}, nil
 }
 
@@ -508,5 +537,491 @@ func TestGatewayWS_RateLimitReturns429WithoutClosingConn(t *testing.T) {
 	pong := readFrame()
 	if pong.Command != gatewayv1.Command_COMMAND_PONG || pong.RequestId != "req-ping-after-429" {
 		t.Fatalf("expected PONG after 429 (conn must stay open), got %+v", pong)
+	}
+}
+
+func TestGatewayWS_BurstCoalescingOrderBarrierAndUnimplementedFallback(t *testing.T) {
+	pub, priv, err := jwt.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	signer, _ := jwt.NewSigner(priv, "im-test", time.Hour)
+	verifier, _ := jwt.NewVerifier(pub, "")
+	token, _ := signer.Sign(jwt.Claims{UserID: 3001, DeviceID: "dev-batch-1", Platform: "web"})
+
+	var (
+		mu          sync.Mutex
+		events      []string
+		batchSizes  []int
+		nextSeq     uint64
+		firstIn     = make(chan struct{})
+		releaseHead = make(chan struct{})
+	)
+	msgSvc := &fakeMessage{
+		sendFunc: func(req *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error) {
+			if req.ClientMsgId == "m1" {
+				close(firstIn)
+				<-releaseHead
+			}
+			mu.Lock()
+			nextSeq++
+			seq := nextSeq
+			events = append(events, "single:"+req.ClientMsgId)
+			mu.Unlock()
+			return &messagev1.SendMessageResponse{
+				MsgId: 9000 + seq, ConversationId: req.ConversationId, Seq: seq, ServerTsMs: 1700000000000 + int64(seq),
+			}, nil
+		},
+		batchFunc: func(req *messagev1.SendMessageBatchRequest) (*messagev1.SendMessageBatchResponse, error) {
+			mu.Lock()
+			batchSizes = append(batchSizes, len(req.Items))
+			results := make([]*messagev1.SendMessageBatchItemResult, len(req.Items))
+			for i, it := range req.Items {
+				cid := it.Request.ClientMsgId
+				events = append(events, "batch:"+cid)
+				if cid == "m3-forbidden" {
+					results[i] = &messagev1.SendMessageBatchItemResult{
+						GrpcCode: uint32(codes.PermissionDenied),
+						ErrorMsg: "blocked by recipient",
+					}
+					continue
+				}
+				nextSeq++
+				seq := nextSeq
+				results[i] = &messagev1.SendMessageBatchItemResult{
+					Response: &messagev1.SendMessageResponse{
+						MsgId: 9000 + seq, ConversationId: it.Request.ConversationId, Seq: seq, ServerTsMs: 1700000000000 + int64(seq),
+					},
+				}
+			}
+			mu.Unlock()
+			return &messagev1.SendMessageBatchResponse{Results: results}, nil
+		},
+	}
+	convSvc := &fakeConversation{
+		markReadFunc: func(req *conversationv1.MarkReadRequest) (*conversationv1.MarkReadResponse, error) {
+			mu.Lock()
+			events = append(events, "mark_read")
+			mu.Unlock()
+			return &conversationv1.MarkReadResponse{ReadSeq: req.ReadSeq}, nil
+		},
+	}
+
+	wsHandler := ws.NewHandler(ws.Dependencies{
+		GatewayID:     "gw-1",
+		ConnMgr:       connmgr.NewManager(8),
+		Auth:          &fakeValidator{verifier: verifier},
+		Presence:      &fakePresence{},
+		Message:       msgSvc,
+		Conversation:  convSvc,
+		SendBatchSize: 8,
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/ws", wsHandler)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial ws: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	sendFrame := func(cmd gatewayv1.Command, reqID string, msg proto.Message) {
+		t.Helper()
+		payload, _ := proto.Marshal(msg)
+		raw, _ := proto.Marshal(&gatewayv1.Frame{
+			Version: 1, Command: cmd, RequestId: reqID, Timestamp: time.Now().UnixMilli(), Payload: payload,
+		})
+		if err := client.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+			t.Fatalf("write ws frame: %v", err)
+		}
+	}
+	readFrame := func() *gatewayv1.Frame {
+		t.Helper()
+		_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, data, err := client.ReadMessage()
+		if err != nil {
+			t.Fatalf("read ws frame: %v", err)
+		}
+		var frame gatewayv1.Frame
+		if err := proto.Unmarshal(data, &frame); err != nil {
+			t.Fatalf("unmarshal frame: %v", err)
+		}
+		return &frame
+	}
+	sendText := func(id string) {
+		sendFrame(gatewayv1.Command_COMMAND_SEND_MSG_REQ, id, &gatewayv1.SendMsgReq{
+			ClientMsgId: id, ConversationId: "c2c:3001_3002", ConvType: commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+			TargetId: 3002, MsgType: commonv1.MessageType_MESSAGE_TYPE_TEXT,
+			Payload: &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: id}}},
+		})
+	}
+
+	// Authenticate.
+	sendFrame(gatewayv1.Command_COMMAND_AUTH_REQ, "req-auth", &gatewayv1.AuthReq{
+		AccessToken: token, DeviceId: "dev-batch-1", Platform: commonv1.Platform_PLATFORM_WEB,
+	})
+	_ = readFrame()
+
+	// Send m1 and wait until unary SendMessage is in flight.
+	sendText("m1")
+	<-firstIn
+
+	// While m1 is blocked, burst m2, m3-forbidden, m4, MARK_READ barrier, m5, m6, plus a PING.
+	sendText("m2")
+	sendText("m3-forbidden")
+	sendText("m4")
+	sendFrame(gatewayv1.Command_COMMAND_MARK_READ_REQ, "req-mr", &gatewayv1.MarkReadReq{ConversationId: "c2c:3001_3002", ReadSeq: 3})
+	sendText("m5")
+	sendText("m6")
+	sendFrame(gatewayv1.Command_COMMAND_PING, "req-ping-live", &gatewayv1.PingPayload{ClientTsMs: 777})
+
+	// PING must be answered immediately while m1 is still blocked!
+	pong := readFrame()
+	if pong.Command != gatewayv1.Command_COMMAND_PONG || pong.RequestId != "req-ping-live" {
+		t.Fatalf("expected immediate PONG while send is blocked, got %+v", pong)
+	}
+
+	// Unblock m1 -> m2..m4 coalesce into batch 1, MARK_READ runs strictly between m4 and m5, m5..m6 coalesce into batch 2.
+	close(releaseHead)
+
+	wantFrames := []struct {
+		reqID string
+		cmd   gatewayv1.Command
+		seq   uint64
+		code  uint32
+	}{
+		{"m1", gatewayv1.Command_COMMAND_SEND_MSG_ACK, 1, 0},
+		{"m2", gatewayv1.Command_COMMAND_SEND_MSG_ACK, 2, 0},
+		{"m3-forbidden", gatewayv1.Command_COMMAND_ERROR, 0, 403},
+		{"m4", gatewayv1.Command_COMMAND_SEND_MSG_ACK, 3, 0},
+		{"m5", gatewayv1.Command_COMMAND_SEND_MSG_ACK, 4, 0},
+		{"m6", gatewayv1.Command_COMMAND_SEND_MSG_ACK, 5, 0},
+	}
+	for _, want := range wantFrames {
+		f := readFrame()
+		if f.Command != want.cmd || f.RequestId != want.reqID {
+			t.Fatalf("frame mismatch: got cmd=%v req=%s, want cmd=%v req=%s", f.Command, f.RequestId, want.cmd, want.reqID)
+		}
+		if want.cmd == gatewayv1.Command_COMMAND_SEND_MSG_ACK {
+			var ack gatewayv1.SendMsgAck
+			_ = proto.Unmarshal(f.Payload, &ack)
+			if ack.Seq != want.seq {
+				t.Fatalf("ack %s: seq=%d want %d", want.reqID, ack.Seq, want.seq)
+			}
+		} else {
+			var ep gatewayv1.ErrorPayload
+			_ = proto.Unmarshal(f.Payload, &ep)
+			if ep.Code != want.code {
+				t.Fatalf("err %s: code=%d want %d", want.reqID, ep.Code, want.code)
+			}
+		}
+	}
+
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	gotBatchSizes := append([]int(nil), batchSizes...)
+	mu.Unlock()
+	wantEvents := []string{"single:m1", "batch:m2", "batch:m3-forbidden", "batch:m4", "mark_read", "batch:m5", "batch:m6"}
+	if strings.Join(gotEvents, ",") != strings.Join(wantEvents, ",") {
+		t.Fatalf("order/barrier violation:\n got: %v\nwant: %v", gotEvents, wantEvents)
+	}
+	if len(gotBatchSizes) != 2 || gotBatchSizes[0] != 3 || gotBatchSizes[1] != 2 {
+		t.Fatalf("expected batch sizes [3 2], got %v", gotBatchSizes)
+	}
+
+	// Rolling-upgrade fallback: SendMessageBatch returns Unimplemented -> gateway replays sequentially via SendMessage.
+	firstFallbackIn := make(chan struct{})
+	releaseFallback := make(chan struct{})
+	var unimplCalls int
+	msgSvc.mu.Lock()
+	msgSvc.sendFunc = func(req *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error) {
+		if req.ClientMsgId == "fb1" {
+			close(firstFallbackIn)
+			<-releaseFallback
+		}
+		mu.Lock()
+		nextSeq++
+		seq := nextSeq
+		mu.Unlock()
+		return &messagev1.SendMessageResponse{
+			MsgId: 9000 + seq, ConversationId: req.ConversationId, Seq: seq, ServerTsMs: 1700000000000 + int64(seq),
+		}, nil
+	}
+	msgSvc.batchFunc = func(_ *messagev1.SendMessageBatchRequest) (*messagev1.SendMessageBatchResponse, error) {
+		mu.Lock()
+		unimplCalls++
+		mu.Unlock()
+		return nil, status.Error(codes.Unimplemented, "older message-svc")
+	}
+	msgSvc.mu.Unlock()
+
+	sendText("fb1")
+	<-firstFallbackIn
+	sendText("fb2")
+	sendText("fb3")
+	sendFrame(gatewayv1.Command_COMMAND_PING, "req-ping-fb", &gatewayv1.PingPayload{ClientTsMs: 888})
+	_ = readFrame() // ensure fb2 and fb3 are already queued in readLoop before releasing fb1
+	close(releaseFallback)
+
+	for i, id := range []string{"fb1", "fb2", "fb3"} {
+		f := readFrame()
+		var ack gatewayv1.SendMsgAck
+		_ = proto.Unmarshal(f.Payload, &ack)
+		if f.Command != gatewayv1.Command_COMMAND_SEND_MSG_ACK || f.RequestId != id || ack.Seq != uint64(6+i) {
+			t.Fatalf("fallback %s failed: frame=%+v ack=%+v", id, f, &ack)
+		}
+	}
+	mu.Lock()
+	gotUnimplCalls := unimplCalls
+	mu.Unlock()
+	if gotUnimplCalls != 1 {
+		t.Fatalf("expected SendMessageBatch to be attempted once before fallback, got %d", gotUnimplCalls)
+	}
+}
+
+func TestGatewayWS_BatchedDisconnectCancelsRPCAndRateLimitAndErrorShapes(t *testing.T) {
+	// 1. NormalizeSendBatchSize bounds.
+	for _, tc := range []struct{ in, want int }{{-5, 1}, {0, 1}, {1, 1}, {16, 16}, {64, 64}, {128, 64}} {
+		if got := ws.NormalizeSendBatchSize(tc.in); got != tc.want {
+			t.Fatalf("NormalizeSendBatchSize(%d)=%d want %d", tc.in, got, tc.want)
+		}
+	}
+
+	pub, priv, err := jwt.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	signer, _ := jwt.NewSigner(priv, "im-test", time.Hour)
+	verifier, _ := jwt.NewVerifier(pub, "")
+	token, _ := signer.Sign(jwt.Claims{UserID: 4001, DeviceID: "dev-tear-1", Platform: "web"})
+
+	// 2. Disconnect while blocked on MARK_READ_REQ with empty request_id cancels dispatchCtx
+	// promptly and prevents subsequent queued items from executing.
+	markReadEntered := make(chan struct{})
+	markReadCanceled := make(chan struct{})
+	var sendAfterCloseCalled bool
+	var mu sync.Mutex
+
+	mgr := connmgr.NewManager(8)
+	pres := &fakePresence{}
+	msgSvc := &fakeMessage{
+		sendCtxFunc: func(_ context.Context, _ *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error) {
+			mu.Lock()
+			sendAfterCloseCalled = true
+			mu.Unlock()
+			return &messagev1.SendMessageResponse{MsgId: 1, Seq: 1}, nil
+		},
+	}
+	convSvc := &fakeConversation{
+		markReadCtxFunc: func(ctx context.Context, _ *conversationv1.MarkReadRequest) (*conversationv1.MarkReadResponse, error) {
+			close(markReadEntered)
+			<-ctx.Done()
+			close(markReadCanceled)
+			return nil, ctx.Err()
+		},
+	}
+
+	wsHandler := ws.NewHandler(ws.Dependencies{
+		GatewayID:     "gw-1",
+		ConnMgr:       mgr,
+		Auth:          &fakeValidator{verifier: verifier},
+		Presence:      pres,
+		Message:       msgSvc,
+		Conversation:  convSvc,
+		SendBatchSize: 8,
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/ws", wsHandler)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("Dial ws: %v", err)
+	}
+	writeRawFrame := func(c *websocket.Conn, cmd gatewayv1.Command, reqID string, msg proto.Message) {
+		t.Helper()
+		payload, _ := proto.Marshal(msg)
+		raw, _ := proto.Marshal(&gatewayv1.Frame{Version: 1, Command: cmd, RequestId: reqID, Timestamp: time.Now().UnixMilli(), Payload: payload})
+		if err := c.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+			t.Fatalf("write ws frame: %v", err)
+		}
+	}
+	readRawFrame := func(c *websocket.Conn) *gatewayv1.Frame {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatalf("read ws frame: %v", err)
+		}
+		var frame gatewayv1.Frame
+		if err := proto.Unmarshal(data, &frame); err != nil {
+			t.Fatalf("unmarshal frame: %v", err)
+		}
+		return &frame
+	}
+
+	writeRawFrame(client, gatewayv1.Command_COMMAND_AUTH_REQ, "auth-1", &gatewayv1.AuthReq{
+		AccessToken: token, DeviceId: "dev-tear-1", Platform: commonv1.Platform_PLATFORM_WEB,
+	})
+	_ = readRawFrame(client)
+
+	// Send MARK_READ with EMPTY request_id (exercises P1-4) followed by a queued SEND_MSG_REQ.
+	writeRawFrame(client, gatewayv1.Command_COMMAND_MARK_READ_REQ, "", &gatewayv1.MarkReadReq{ConversationId: "c2c:4001_4002", ReadSeq: 1})
+	<-markReadEntered
+	writeRawFrame(client, gatewayv1.Command_COMMAND_SEND_MSG_REQ, "queued-after-mr", &gatewayv1.SendMsgReq{
+		ClientMsgId: "queued-after-mr", ConversationId: "c2c:4001_4002", ConvType: commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+		TargetId: 4002, MsgType: commonv1.MessageType_MESSAGE_TYPE_TEXT,
+		Payload: &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: "should not run"}}},
+	})
+	writeRawFrame(client, gatewayv1.Command_COMMAND_PING, "sync-q", &gatewayv1.PingPayload{ClientTsMs: 1})
+	_ = readRawFrame(client) // ensures SEND_MSG_REQ was already enqueued in readLoop
+
+	// Abruptly close client socket -> readLoop must remove conn, close conn, cancel MarkRead ctx promptly!
+	_ = client.Close()
+	select {
+	case <-markReadCanceled:
+	case <-time.After(1 * time.Second):
+		t.Fatal("MarkRead context with empty request_id was not canceled promptly on client disconnect")
+	}
+	// Wait briefly for readLoop defer Presence.UnregisterSession to finish.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		pres.mu.Lock()
+		nUnreg := len(pres.unregistered)
+		pres.mu.Unlock()
+		if nUnreg == 1 && mgr.Count() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mgr.Count() != 0 {
+		t.Fatalf("expected ConnMgr count=0 after disconnect, got %d", mgr.Count())
+	}
+	mu.Lock()
+	ranAfterClose := sendAfterCloseCalled
+	mu.Unlock()
+	if ranAfterClose {
+		t.Fatal("queued SEND_MSG_REQ should not execute after conn.Done() closed")
+	}
+
+	// 3. Batched mode: rate limit 429 + malformed/truncated batch response + top-level RPC error.
+	firstHeld := make(chan struct{}, 2)
+	releaseFirst := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	batchRound := 0
+	msgSvc2 := &fakeMessage{
+		sendFunc: func(req *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error) {
+			switch req.ClientMsgId {
+			case "hold-1":
+				firstHeld <- struct{}{}
+				<-releaseFirst
+			case "hold-2":
+				firstHeld <- struct{}{}
+				<-releaseSecond
+			}
+			return &messagev1.SendMessageResponse{MsgId: 100, ConversationId: req.ConversationId, Seq: 1}, nil
+		},
+		batchFunc: func(req *messagev1.SendMessageBatchRequest) (*messagev1.SendMessageBatchResponse, error) {
+			batchRound++
+			if batchRound == 1 {
+				// Return truncated + nil-response items to verify defensive 500 error mapping.
+				return &messagev1.SendMessageBatchResponse{
+					Results: []*messagev1.SendMessageBatchItemResult{
+						{GrpcCode: 0, Response: nil}, // nil response with OK code -> 500
+						// second item omitted (truncated) -> 500
+					},
+				}, nil
+			}
+			return nil, status.Error(codes.Unavailable, "message-svc down")
+		},
+	}
+	wsHandler2 := ws.NewHandler(ws.Dependencies{
+		GatewayID:      "gw-1",
+		ConnMgr:        connmgr.NewManager(8),
+		Auth:           &fakeValidator{verifier: verifier},
+		Presence:       &fakePresence{},
+		Message:        msgSvc2,
+		Conversation:   &fakeConversation{},
+		RateLimitRPS:   1,
+		RateLimitBurst: 3,
+		SendBatchSize:  8,
+	})
+	mux2 := http.NewServeMux()
+	mux2.Handle("/ws", wsHandler2)
+	ts2 := httptest.NewServer(mux2)
+	defer ts2.Close()
+
+	c2, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts2.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatalf("Dial ws2: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+	writeRawFrame(c2, gatewayv1.Command_COMMAND_AUTH_REQ, "auth-2", &gatewayv1.AuthReq{AccessToken: token, DeviceId: "d2", Platform: commonv1.Platform_PLATFORM_WEB})
+	_ = readRawFrame(c2)
+
+	sendOn := func(c *websocket.Conn, id string) {
+		writeRawFrame(c, gatewayv1.Command_COMMAND_SEND_MSG_REQ, id, &gatewayv1.SendMsgReq{
+			ClientMsgId: id, ConversationId: "c2c:4001_4002", ConvType: commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+			TargetId: 4002, MsgType: commonv1.MessageType_MESSAGE_TYPE_TEXT,
+			Payload: &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: id}}},
+		})
+	}
+	sendOn(c2, "hold-1")
+	<-firstHeld
+	sendOn(c2, "b-nil-resp")
+	sendOn(c2, "b-truncated")
+	sendOn(c2, "over-burst-429") // 4th frame exceeds burst=3 -> immediate 429!
+
+	f429 := readRawFrame(c2)
+	var ep429 gatewayv1.ErrorPayload
+	_ = proto.Unmarshal(f429.Payload, &ep429)
+	if f429.Command != gatewayv1.Command_COMMAND_ERROR || f429.RequestId != "over-burst-429" || ep429.Code != 429 {
+		t.Fatalf("expected immediate 429 in batched mode, got frame=%+v payload=%+v", f429, &ep429)
+	}
+	close(releaseFirst)
+
+	fAck := readRawFrame(c2)
+	if fAck.Command != gatewayv1.Command_COMMAND_SEND_MSG_ACK || fAck.RequestId != "hold-1" {
+		t.Fatalf("expected ACK for hold-1, got %+v", fAck)
+	}
+	for _, reqID := range []string{"b-nil-resp", "b-truncated"} {
+		fErr := readRawFrame(c2)
+		var ep gatewayv1.ErrorPayload
+		_ = proto.Unmarshal(fErr.Payload, &ep)
+		if fErr.Command != gatewayv1.Command_COMMAND_ERROR || fErr.RequestId != reqID || ep.Code != 500 {
+			t.Fatalf("expected 500 for %s, got frame=%+v payload=%+v", reqID, fErr, &ep)
+		}
+	}
+
+	// Second connection on same server tests top-level SendMessageBatch RPC error (503).
+	c3, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts2.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatalf("Dial ws3: %v", err)
+	}
+	defer func() { _ = c3.Close() }()
+	writeRawFrame(c3, gatewayv1.Command_COMMAND_AUTH_REQ, "auth-3", &gatewayv1.AuthReq{AccessToken: token, DeviceId: "d3", Platform: commonv1.Platform_PLATFORM_WEB})
+	_ = readRawFrame(c3)
+	sendOn(c3, "hold-2")
+	<-firstHeld
+	sendOn(c3, "rpc-err-1")
+	sendOn(c3, "rpc-err-2")
+	writeRawFrame(c3, gatewayv1.Command_COMMAND_PING, "sync-c3", &gatewayv1.PingPayload{ClientTsMs: 2})
+	_ = readRawFrame(c3)
+	close(releaseSecond)
+	if f := readRawFrame(c3); f.Command != gatewayv1.Command_COMMAND_SEND_MSG_ACK || f.RequestId != "hold-2" {
+		t.Fatalf("expected ACK for hold-2, got %+v", f)
+	}
+	for _, reqID := range []string{"rpc-err-1", "rpc-err-2"} {
+		fErr := readRawFrame(c3)
+		var ep gatewayv1.ErrorPayload
+		_ = proto.Unmarshal(fErr.Payload, &ep)
+		if fErr.Command != gatewayv1.Command_COMMAND_ERROR || fErr.RequestId != reqID || ep.Code != 503 {
+			t.Fatalf("expected 503 for %s, got frame=%+v payload=%+v", reqID, fErr, &ep)
+		}
 	}
 }

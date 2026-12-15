@@ -35,7 +35,21 @@ const (
 	writeTimeout             = 10 * time.Second
 	heartbeatRefreshInterval = 30 * time.Second
 	maxFrameBytes            = 1 << 20 // 1 MiB
+	maxSendBatchSize         = 64
+	minInboundQueueSize      = 128
 )
+
+// NormalizeSendBatchSize clamps the configured per-connection send batch size to [1, 64].
+// Values <= 1 preserve the inline synchronous readLoop path.
+func NormalizeSendBatchSize(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	if n > maxSendBatchSize {
+		return maxSendBatchSize
+	}
+	return n
+}
 
 var (
 	clientAcksTotal = promauto.NewCounter(prometheus.CounterOpts{
@@ -50,6 +64,14 @@ var (
 		Name: "im_gateway_rate_limited_total",
 		Help: "Total inbound frames rejected by the per-connection token bucket rate limiter.",
 	})
+	sendBatchesTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "im_gateway_send_batches_total",
+		Help: "Total SendMessageBatch RPCs issued by gateway.",
+	})
+	sendBatchItemsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "im_gateway_send_batch_items_total",
+		Help: "Total messages dispatched inside SendMessageBatch RPCs by gateway.",
+	})
 )
 
 // Dependencies bundles backend clients and collaborators used by the WebSocket handler.
@@ -63,6 +85,7 @@ type Dependencies struct {
 	Logger         *slog.Logger
 	RateLimitRPS   float64
 	RateLimitBurst int
+	SendBatchSize  int
 }
 
 // Handler upgrades HTTP connections to WebSocket and manages frame lifecycle per connection.
@@ -76,6 +99,7 @@ func NewHandler(deps Dependencies) *Handler {
 	if deps.Logger == nil {
 		deps.Logger = slog.Default()
 	}
+	deps.SendBatchSize = NormalizeSendBatchSize(deps.SendBatchSize)
 	return &Handler{
 		deps: deps,
 		upgrader: websocket.Upgrader{
@@ -151,14 +175,40 @@ func (h *Handler) writeLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 	}
 }
 
+type inboundItemKind uint8
+
+const (
+	itemSend inboundItemKind = iota + 1
+	itemMarkRead
+)
+
+type inboundItem struct {
+	kind        inboundItemKind
+	requestID   string
+	clientTsMs  int64
+	sendReq     *gatewayv1.SendMsgReq
+	markReadReq *gatewayv1.MarkReadReq
+	readAt      time.Time
+}
+
 func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 	authenticated := false
 	var lastHeartbeatRefresh time.Time
 	limiter := NewTokenBucket(h.deps.RateLimitRPS, h.deps.RateLimitBurst)
+	var (
+		inboundCh    chan inboundItem
+		dispatchDone chan struct{}
+	)
 
 	defer func() {
+		// Remove from ConnMgr and close conn BEFORE draining dispatchLoop so dead sockets
+		// stop receiving pushes immediately and dispatchCtx cancels any blocked RPCs.
 		h.deps.ConnMgr.Remove(conn.ConnID)
 		conn.Close()
+		if inboundCh != nil {
+			close(inboundCh)
+			<-dispatchDone
+		}
 		if authenticated && h.deps.Presence != nil {
 			unregCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -225,6 +275,12 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 			authenticated = true
 			lastHeartbeatRefresh = time.Now()
 			_ = wsConn.SetReadDeadline(time.Now().Add(readTimeout))
+			if h.deps.SendBatchSize > 1 {
+				queueCap := max(h.deps.SendBatchSize*4, minInboundQueueSize)
+				inboundCh = make(chan inboundItem, queueCap)
+				dispatchDone = make(chan struct{})
+				go h.dispatchLoop(conn, inboundCh, dispatchDone)
+			}
 			continue
 		}
 
@@ -240,19 +296,152 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 				h.sendError(conn, frame.GetRequestId(), 429, "rate limit exceeded")
 				continue
 			}
-			h.handleSendMsg(reqCtx, conn, &frame)
+			if inboundCh == nil {
+				h.handleSendMsg(reqCtx, conn, &frame)
+				continue
+			}
+			var req gatewayv1.SendMsgReq
+			if err := proto.Unmarshal(frame.GetPayload(), &req); err != nil {
+				h.sendError(conn, frame.GetRequestId(), 400, "invalid SendMsgReq payload")
+				continue
+			}
+			if h.deps.Message == nil {
+				h.sendError(conn, frame.GetRequestId(), 503, "message service unavailable")
+				continue
+			}
+			item := inboundItem{
+				kind:       itemSend,
+				requestID:  frame.GetRequestId(),
+				clientTsMs: frame.GetTimestamp(),
+				sendReq:    &req,
+				readAt:     time.Now(),
+			}
+			select {
+			case inboundCh <- item:
+			case <-conn.Done():
+				return
+			}
 		case gatewayv1.Command_COMMAND_MARK_READ_REQ:
 			if !limiter.Allow() {
 				rateLimitedTotal.Inc()
 				h.sendError(conn, frame.GetRequestId(), 429, "rate limit exceeded")
 				continue
 			}
-			h.handleMarkRead(reqCtx, conn, &frame)
+			if inboundCh == nil {
+				h.handleMarkRead(reqCtx, conn, &frame)
+				continue
+			}
+			var req gatewayv1.MarkReadReq
+			if err := proto.Unmarshal(frame.GetPayload(), &req); err != nil {
+				h.sendError(conn, frame.GetRequestId(), 400, "invalid MarkReadReq payload")
+				continue
+			}
+			if h.deps.Conversation == nil {
+				h.sendError(conn, frame.GetRequestId(), 503, "conversation service unavailable")
+				continue
+			}
+			item := inboundItem{
+				kind:        itemMarkRead,
+				requestID:   frame.GetRequestId(),
+				markReadReq: &req,
+			}
+			select {
+			case inboundCh <- item:
+			case <-conn.Done():
+				return
+			}
 		case gatewayv1.Command_COMMAND_CLIENT_ACK:
 			h.handleClientAck(conn, &frame)
 		default:
 			h.sendError(conn, frame.GetRequestId(), 400, "unsupported command: "+frame.GetCommand().String())
 		}
+	}
+}
+
+func (h *Handler) dispatchLoop(conn *connmgr.Conn, inboundCh <-chan inboundItem, done chan<- struct{}) {
+	defer close(done)
+
+	dispatchCtx, cancelDispatch := context.WithCancel(context.Background())
+	defer cancelDispatch()
+	go func() {
+		select {
+		case <-conn.Done():
+			cancelDispatch()
+		case <-dispatchCtx.Done():
+		}
+	}()
+
+	maxBatch := h.deps.SendBatchSize
+	batch := make([]inboundItem, 0, maxBatch)
+	var pending *inboundItem
+	closed := false
+
+	for {
+		select {
+		case <-conn.Done():
+			return
+		default:
+		}
+
+		var first inboundItem
+		if pending != nil {
+			first = *pending
+			pending = nil
+		} else {
+			if closed {
+				return
+			}
+			select {
+			case <-conn.Done():
+				return
+			case item, ok := <-inboundCh:
+				if !ok {
+					return
+				}
+				first = item
+			}
+		}
+
+		if first.kind == itemMarkRead {
+			h.handleMarkReadParsed(dispatchCtx, conn, first.requestID, first.markReadReq)
+			continue
+		}
+
+		batch = append(batch[:0], first)
+	drain:
+		for len(batch) < maxBatch && !closed {
+			select {
+			case <-conn.Done():
+				clear(batch)
+				return
+			default:
+			}
+			select {
+			case <-conn.Done():
+				clear(batch)
+				return
+			case next, ok := <-inboundCh:
+				if !ok {
+					closed = true
+					break drain
+				}
+				if next.kind != itemSend {
+					nextCopy := next
+					pending = &nextCopy
+					break drain
+				}
+				batch = append(batch, next)
+			default:
+				break drain
+			}
+		}
+
+		if len(batch) == 1 {
+			h.handleSendMsgParsed(dispatchCtx, conn, batch[0].requestID, batch[0].clientTsMs, batch[0].sendReq, batch[0].readAt)
+		} else {
+			h.handleSendMsgBatch(dispatchCtx, conn, batch)
+		}
+		clear(batch)
 	}
 }
 
@@ -389,27 +578,177 @@ func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *
 		h.sendError(conn, frame.GetRequestId(), 503, "message service unavailable")
 		return
 	}
+	h.handleSendMsgParsed(ctx, conn, frame.GetRequestId(), frame.GetTimestamp(), &req, time.Time{})
+}
 
+func (h *Handler) handleSendMsgParsed(
+	baseCtx context.Context,
+	conn *connmgr.Conn,
+	requestID string,
+	clientTsMs int64,
+	req *gatewayv1.SendMsgReq,
+	readAt time.Time,
+) {
 	started := time.Now()
-	ctx, span := obs.Tracer("gateway-ws").Start(ctx, "ws.send_msg",
+	spanCtx := baseCtx
+	if requestID != "" {
+		spanCtx = obs.WithTraceID(spanCtx, requestID)
+	}
+	ctx, span := obs.Tracer("gateway-ws").Start(spanCtx, "ws.send_msg",
 		trace.WithTimestamp(started),
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(
 			attribute.String("im.gateway_id", h.deps.GatewayID),
 			attribute.Int64("im.user_id", int64(conn.UserID)),
-			attribute.String("im.request_id", frame.GetRequestId()),
+			attribute.String("im.request_id", requestID),
 			attribute.String("im.conversation_id", req.GetConversationId()),
 		),
 	)
 	defer span.End()
 	// Client wall clocks are untrusted. Only compare this trace attribute on
 	// synchronized hosts; it includes transport and time waiting to be read.
-	if sent := frame.GetTimestamp(); span.IsRecording() && sent > 0 && sent <= started.UnixMilli() {
-		span.SetAttributes(attribute.Int64("im.ws.client_to_handler_ms", started.UnixMilli()-sent))
+	if span.IsRecording() && clientTsMs > 0 && clientTsMs <= started.UnixMilli() {
+		span.SetAttributes(attribute.Int64("im.ws.client_to_handler_ms", started.UnixMilli()-clientTsMs))
+	}
+	if span.IsRecording() && !readAt.IsZero() && !started.Before(readAt) {
+		span.SetAttributes(
+			attribute.Int("im.ws.batch_size", 1),
+			attribute.Int64("im.ws.queue_wait_ms", started.Sub(readAt).Milliseconds()),
+		)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	resp, err := h.deps.Message.SendMessage(callCtx, &messagev1.SendMessageRequest{
+	resp, err := h.deps.Message.SendMessage(callCtx, buildSendMessageRequest(conn, req))
+	cancel()
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(otelcodes.Error, err.Error())
+		h.sendGRPCError(conn, requestID, err)
+		return
+	}
+	if req.GetConversationId() == "" && resp.GetConversationId() != "" {
+		span.SetAttributes(attribute.String("im.conversation_id", resp.GetConversationId()))
+	}
+	h.emitSendAck(conn, requestID, req.GetClientMsgId(), resp)
+}
+
+func (h *Handler) handleSendMsgBatch(baseCtx context.Context, conn *connmgr.Conn, batch []inboundItem) {
+	started := time.Now()
+	n := len(batch)
+	itemCtxs := make([]context.Context, n)
+	spans := make([]trace.Span, n)
+	protoItems := make([]*messagev1.SendMessageBatchItem, n)
+
+	for i, item := range batch {
+		spanParent := baseCtx
+		if item.requestID != "" {
+			spanParent = obs.WithTraceID(spanParent, item.requestID)
+		}
+		itemCtx, span := obs.Tracer("gateway-ws").Start(spanParent, "ws.send_msg",
+			trace.WithTimestamp(started),
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(
+				attribute.String("im.gateway_id", h.deps.GatewayID),
+				attribute.Int64("im.user_id", int64(conn.UserID)),
+				attribute.String("im.request_id", item.requestID),
+				attribute.String("im.conversation_id", item.sendReq.GetConversationId()),
+				attribute.Int("im.ws.batch_size", n),
+				attribute.Int("im.ws.batch_index", i),
+			),
+		)
+		if span.IsRecording() && item.clientTsMs > 0 && item.clientTsMs <= started.UnixMilli() {
+			span.SetAttributes(attribute.Int64("im.ws.client_to_handler_ms", started.UnixMilli()-item.clientTsMs))
+		}
+		if span.IsRecording() && !item.readAt.IsZero() && !started.Before(item.readAt) {
+			span.SetAttributes(attribute.Int64("im.ws.queue_wait_ms", started.Sub(item.readAt).Milliseconds()))
+		}
+		itemCtxs[i] = itemCtx
+		spans[i] = span
+		protoItems[i] = &messagev1.SendMessageBatchItem{
+			Request:     buildSendMessageRequest(conn, item.sendReq),
+			Traceparent: obs.InjectTraceparent(itemCtx),
+			RequestId:   item.requestID,
+		}
+	}
+
+	batchTimeout := min(5*time.Second+time.Duration(n)*100*time.Millisecond, 15*time.Second)
+	callCtx, cancel := context.WithTimeout(baseCtx, batchTimeout)
+	sendBatchesTotal.Inc()
+	sendBatchItemsTotal.Add(float64(n))
+	resp, err := h.deps.Message.SendMessageBatch(callCtx, &messagev1.SendMessageBatchRequest{Items: protoItems})
+	cancel()
+
+	// Rolling-upgrade fallback: if talking to an older message-svc without SendMessageBatch,
+	// replay the batch sequentially over unary SendMessage in exact arrival order.
+	if status.Code(err) == codes.Unimplemented {
+		for i, item := range batch {
+			itemCallCtx, itemCancel := context.WithTimeout(itemCtxs[i], 5*time.Second)
+			singleResp, singleErr := h.deps.Message.SendMessage(itemCallCtx, protoItems[i].Request)
+			itemCancel()
+			if singleErr != nil {
+				spans[i].RecordError(singleErr)
+				spans[i].SetStatus(otelcodes.Error, singleErr.Error())
+				spans[i].End()
+				h.sendGRPCError(conn, item.requestID, singleErr)
+				continue
+			}
+			if item.sendReq.GetConversationId() == "" && singleResp.GetConversationId() != "" {
+				spans[i].SetAttributes(attribute.String("im.conversation_id", singleResp.GetConversationId()))
+			}
+			spans[i].End()
+			h.emitSendAck(conn, item.requestID, item.sendReq.GetClientMsgId(), singleResp)
+		}
+		return
+	}
+
+	if err != nil {
+		for i, item := range batch {
+			spans[i].RecordError(err)
+			spans[i].SetStatus(otelcodes.Error, err.Error())
+			spans[i].End()
+			h.sendGRPCError(conn, item.requestID, err)
+		}
+		return
+	}
+
+	results := resp.GetResults()
+	for i, item := range batch {
+		if i >= len(results) || results[i] == nil {
+			missingErr := status.Error(codes.Internal, "missing batch send result")
+			spans[i].RecordError(missingErr)
+			spans[i].SetStatus(otelcodes.Error, missingErr.Error())
+			spans[i].End()
+			h.sendGRPCError(conn, item.requestID, missingErr)
+			continue
+		}
+		res := results[i]
+		if res.GetGrpcCode() != 0 {
+			itemErr := status.Error(codes.Code(res.GetGrpcCode()), res.GetErrorMsg())
+			spans[i].RecordError(itemErr)
+			spans[i].SetStatus(otelcodes.Error, itemErr.Error())
+			spans[i].End()
+			h.sendGRPCError(conn, item.requestID, itemErr)
+			continue
+		}
+		ackResp := res.GetResponse()
+		if ackResp == nil {
+			nilErr := status.Error(codes.Internal, "empty batch send response")
+			spans[i].RecordError(nilErr)
+			spans[i].SetStatus(otelcodes.Error, nilErr.Error())
+			spans[i].End()
+			h.sendGRPCError(conn, item.requestID, nilErr)
+			continue
+		}
+		if item.sendReq.GetConversationId() == "" && ackResp.GetConversationId() != "" {
+			spans[i].SetAttributes(attribute.String("im.conversation_id", ackResp.GetConversationId()))
+		}
+		spans[i].End()
+		h.emitSendAck(conn, item.requestID, item.sendReq.GetClientMsgId(), ackResp)
+	}
+}
+
+func buildSendMessageRequest(conn *connmgr.Conn, req *gatewayv1.SendMsgReq) *messagev1.SendMessageRequest {
+	return &messagev1.SendMessageRequest{
 		SenderId:       conn.UserID,
 		ClientMsgId:    req.GetClientMsgId(),
 		ConversationId: req.GetConversationId(),
@@ -418,20 +757,12 @@ func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *
 		MsgType:        req.GetMsgType(),
 		Payload:        req.GetPayload(),
 		SourceDeviceId: conn.DeviceID,
-	})
-	cancel()
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(otelcodes.Error, err.Error())
-		h.sendGRPCError(conn, frame.GetRequestId(), err)
-		return
 	}
-	if req.GetConversationId() == "" && resp.GetConversationId() != "" {
-		span.SetAttributes(attribute.String("im.conversation_id", resp.GetConversationId()))
-	}
+}
 
+func (h *Handler) emitSendAck(conn *connmgr.Conn, requestID, clientMsgID string, resp *messagev1.SendMessageResponse) {
 	ackPayload, _ := proto.Marshal(&gatewayv1.SendMsgAck{
-		ClientMsgId:    req.GetClientMsgId(),
+		ClientMsgId:    clientMsgID,
 		ConversationId: resp.GetConversationId(),
 		MsgId:          resp.GetMsgId(),
 		Seq:            resp.GetSeq(),
@@ -440,7 +771,7 @@ func (h *Handler) handleSendMsg(ctx context.Context, conn *connmgr.Conn, frame *
 	_ = conn.SendFrame(&gatewayv1.Frame{
 		Version:   1,
 		Command:   gatewayv1.Command_COMMAND_SEND_MSG_ACK,
-		RequestId: frame.GetRequestId(),
+		RequestId: requestID,
 		Timestamp: time.Now().UnixMilli(),
 		Payload:   ackPayload,
 	})
@@ -456,13 +787,25 @@ func (h *Handler) handleMarkRead(ctx context.Context, conn *connmgr.Conn, frame 
 		h.sendError(conn, frame.GetRequestId(), 503, "conversation service unavailable")
 		return
 	}
+	h.handleMarkReadParsed(ctx, conn, frame.GetRequestId(), &req)
+}
 
-	ctx, span := obs.Tracer("gateway-ws").Start(ctx, "ws.mark_read",
+func (h *Handler) handleMarkReadParsed(
+	baseCtx context.Context,
+	conn *connmgr.Conn,
+	requestID string,
+	req *gatewayv1.MarkReadReq,
+) {
+	spanCtx := baseCtx
+	if requestID != "" {
+		spanCtx = obs.WithTraceID(spanCtx, requestID)
+	}
+	ctx, span := obs.Tracer("gateway-ws").Start(spanCtx, "ws.mark_read",
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(
 			attribute.String("im.gateway_id", h.deps.GatewayID),
 			attribute.Int64("im.user_id", int64(conn.UserID)),
-			attribute.String("im.request_id", frame.GetRequestId()),
+			attribute.String("im.request_id", requestID),
 			attribute.String("im.conversation_id", req.GetConversationId()),
 		),
 	)
@@ -479,7 +822,7 @@ func (h *Handler) handleMarkRead(ctx context.Context, conn *connmgr.Conn, frame 
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(otelcodes.Error, err.Error())
-		h.sendGRPCError(conn, frame.GetRequestId(), err)
+		h.sendGRPCError(conn, requestID, err)
 	}
 }
 

@@ -25,6 +25,7 @@ type Config struct {
 	LogLevel          string
 	RateLimitRPS      float64
 	RateLimitBurst    int
+	SendBatchSize     int
 	ChaosEnabled      bool
 }
 
@@ -48,6 +49,7 @@ func LoadFromEnv() Config {
 		LogLevel:          envOrDefault("LOG_LEVEL", "info"),
 		RateLimitRPS:      envFloatOrDefault("GATEWAY_RATE_LIMIT_RPS", 50),
 		RateLimitBurst:    envIntOrDefault("GATEWAY_RATE_LIMIT_BURST", 100),
+		SendBatchSize:     envIntOrDefault("GATEWAY_SEND_BATCH_SIZE", 1),
 		ChaosEnabled:      envBoolOrDefault("GATEWAY_CHAOS_ENABLED", false),
 	}
 }

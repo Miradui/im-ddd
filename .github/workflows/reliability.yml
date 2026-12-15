@@ -61,10 +61,18 @@ jobs:
           GROUP_READ_FANOUT_THRESHOLD: '3'
           GROUP_WRITE_FANOUT_HYSTERESIS: '3'
           GATEWAY_CHAOS_ENABLED: 'true'
+          GATEWAY_SEND_BATCH_SIZE: '32'
           DELIVERY_PARTITION_WORKERS: '4'
         run: |
           make m1-up
           grep -q '"backend":"opensearch"' .run/logs/search-svc.log
+          for gw in gateway-1 gateway-2; do
+            for attempt in {1..10}; do
+              if grep -q '"msg":"gateway: WebSocket server started"' ".run/logs/${gw}.log"; then break; fi
+              sleep 1
+            done
+            jq -e 'select(.msg == "gateway: WebSocket server started") | .send_batch_size == 32' ".run/logs/${gw}.log"
+          done
           # The admin probe can respond before the consumer has started.
           for attempt in {1..10}; do
             if grep -q '"msg":"delivery-svc started"' .run/logs/delivery-svc.log; then break; fi
@@ -137,7 +145,7 @@ jobs:
           log="$RUNNER_TEMP/sequence.log"
           go test -tags=integration -race -count=1 -v ./services/message/internal/adapter/outbound/mongo | tee "$log"
           if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
-          for scenario in Restart ConcurrentHandlers Duplicate OutboxRollback ConcurrentDuplicate RedisReservation; do
+          for scenario in Restart ConcurrentHandlers Duplicate OutboxRollback ConcurrentDuplicate RedisReservation TxMode BatchCommitAndConflicts BatchOutboxRollback ConcurrentBatchDuplicate; do
             grep -q "^--- PASS: TestSequenceIntegration_${scenario} " "$log" || {
               echo "::error::Missing sequence integration pass for $scenario"
               exit 1
