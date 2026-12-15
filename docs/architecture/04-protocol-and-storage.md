@@ -328,14 +328,17 @@ CREATE TABLE group_timeline_meta (
 
 | Topic | 分区数（本地/生产建议） | Partition Key | 生产者 | 消费者组（Consumer Groups） |
 | --- | --- | --- | --- | --- |
-| `im.message.accepted` | 6 / 32+ | `conversation_id`（**保证同会话严格有序**） | `message-svc` | `cg-conversation-updater`, `cg-delivery-router`, `cg-search-indexer` |
+| `im.message.accepted` | 6 / 32+ | `conversation_id`（分区内按 Kafka 位点消费，业务顺序以 Seq 为准） | `message-svc` | `cg-conversation-updater`, `cg-delivery-router`, `cg-search-indexer` |
 | `im.message.recalled` | 6 / 16 | `conversation_id` | `message-svc` | `cg-conversation-updater`, `cg-delivery-router`, `cg-search-indexer` |
 | `im.conversation.read` | 6 / 16 | `conversation_id` | `conversation-svc` | `cg-delivery-router` |
 | `im.group.events` | 3 / 12 | `group_id` | `group-svc` | `cg-conversation-group-sync`, `cg-delivery-router`, `cg-message-acl-cache` |
 | `im.relation.events` | 3 / 12 | `target_user_id` | `relation-svc` | `cg-delivery-router`, `cg-message-acl-cache` |
 | `im.identity.events` | 3 / 6 | `user_id` | `identity-svc` | `cg-presence-kick` |
 | `im.push.offline` | 3 / 12 | `user_id` | `delivery-svc` | `cg-offline-push-worker` |
-| `<topic>.dlq` | 1 / 3 | 原 Key | 各消费者重试耗尽转投 | 告警监控与人工回放 |
+| `<topic>.dlq` | 6 / 3 | 原 Key | 各消费组隔离坏记录或重试耗尽记录 | 受控运维工具按精确坐标读取 |
+| `im.replay.<consumer_group>` | 6 / 按需 | 原 Key | `cli-dlq` | 仅对应的会话、群同步或搜索投影组 |
+
+表中拓扑含规划项。Compose 自动创建时默认 6 分区，不按主题单独建分区。当前实际订阅、死信末尾的 `im-failure-v1` 头、回放限制及运维步骤见 [Kafka 消费恢复](10-kafka-recovery.md)。
 
 ---
 

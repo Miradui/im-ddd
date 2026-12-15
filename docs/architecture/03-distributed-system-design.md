@@ -172,14 +172,12 @@ go test -tags=integration -race -count=1 -v -run '^Test(Recall|Fanout)' \
 ## 6. 离线推送、背压限流与分布式故障演练
 
 ### 6.1 离线推送触发规则
-- `delivery-svc` 在路由单聊或小群消息时，若发现某接收者：
-  1. 在 Presence 中 **0 个活跃在线连接**（全部设备离线或切后台）；
-  2. 且在 `conversation-svc` 缓存中该会话**未开启免打扰（`is_muted == false`）**；
-- 则投递精简通知负载到 Kafka `im.push.offline`，由 `push-svc` 根据 `identity-svc` 的设备推送 Token 调用 APNs/FCM/Webhook（本地开发提供 Mock Push 落日志与 HTTP 回调便于自动化测试）。
+- `delivery-svc` 为单聊和写扩散群中没有在线连接的接收者查询会话免打扰状态。已静音的用户不推送；查询失败时仍按未静音处理。读扩散群不触发离线推送。
+- `delivery-svc` 按 `(msg_id, user_id)` 生成稳定事件 ID，向 Kafka `im.push.offline` 发布精简通知。`push-svc` 默认写入调试环形缓冲区；配置 Webhook 后还需同步收到 2xx 响应。接收方必须按 `Idempotency-Key` 持久去重。详见[通知重试与重放边界](10-kafka-recovery.md#各组如何去重)。
 
 ### 6.2 背压与过载保护
 - **Gateway 层**：单连接令牌桶限流（如 20 msg/s 防恶意刷屏）、下行写队列有界缓冲（每连接默认 256 帧，满载则丢弃可补拉帧或断开慢消费者连接，防止 OOM）。
-- **业务与 MQ 层**：gRPC 调用统一设置 Deadline（默认 2s）与熔断；Kafka 消费组按 `conversation_id` 分区并发处理，单批 `BatchPush` 按目标 `gateway_id` 合并（单次最多 200 条/连接）大幅降低内部 RPC QPS。
+- **业务与 MQ 层**：消息接受事件以 `conversation_id` 为分区键。单个消费者实例按顺序调用处理器，失败分区[暂停退避](10-kafka-recovery.md#提交条件与顺序)时可处理其他分区；同组多实例可分担分区。`delivery-svc` 按 `gateway_id` 合并推送目标，每次 `BatchPush` 最多 200 个目标，超时 2 秒。
 
 ### 6.3 本地多节点分布式故障演练清单（验收基准）
 架构落地后，我们在 Docker Compose 环境中通过自动化集成测试验证以下 4 个核心故障场景：

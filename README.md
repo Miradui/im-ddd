@@ -28,6 +28,7 @@
   - **强事务 Outbox**：MongoDB 副本集（`rs0`）多文档 ACID 事务原子写入 `messages + outbox_events`，PG 业务域使用 `FOR UPDATE SKIP LOCKED` Outbox Relay 可靠投递 Kafka；
   - **Push + Pull 空洞自愈 & 三层幂等**：客户端自动检测 `seq > local_seq + 1` 并精准补拉缺失区间；`(sender_id, client_msg_id)` Redis + DB 唯一索引 + 消费端 `consumed_events` 实现全链路幂等。
   - **[Web 消息恢复](docs/architecture/09-web-recovery.md)** 支持丢 ACK 后刷新重试、离线历史逐页保存，以及补齐空洞后更新已读进度。
+  - **[Kafka 消费恢复](docs/architecture/10-kafka-recovery.md)** 按分区退避，死信写入确认后才越过失败位点。`cli-dlq` 可按精确坐标预览，仅向会话或搜索投影定向重放。
 - **[混合扩散群聊](docs/architecture/03-distributed-system-design.md#扩散模式动态切换与迟滞防抖)**。消息正文只存一份。默认超过 500 人切读扩散，低于 400 人切回写扩散，区间内保持原模式。写扩散按网关合并推送完整消息，读扩散推送 `SyncNotify`，通过共享时间线与个人已读进度计算未读数。
 - **全功能 IM 业务闭环**：
   - 多端同时在线自同步、同端互踢（`KickNotify`）、已读回执与多端红点实时清零；
@@ -154,6 +155,8 @@ cd web && npm install && npm run dev
 
 已有开发集群升级到 M5.6 时，依次执行 `make m1-down`、`make migrate`、`make m1-up`。迁移 002 创建撤回标记，003 增加群扩散模式和成员版本。只执行 `make m1-up` 会跳过仍在运行的旧进程。升级前请查看[旧群校准与事件版本](docs/architecture/03-distributed-system-design.md#扩散模式动态切换与迟滞防抖)及[撤回回放与索引重建](docs/architecture/03-distributed-system-design.md#52-消息撤回recall全链路)。
 
+M5.7 不新增数据库迁移。升级前确认 [Kafka 主题、权限及 Webhook 幂等要求](docs/architecture/10-kafka-recovery.md)，重启会话、搜索、投递和推送消费者。旧进程可能把损坏的事件当作成功，勿与新版混用。
+
 ### 方式二：全容器化一键部署（Docker Compose）
 
 使用多阶段静态镜像一键构建并启动基础设施 + 自动迁移 + 13 个 Go 容器 + Nginx Web 前端：
@@ -252,6 +255,7 @@ go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 7. [07. M5–M10 迭代路线图与验收计划](docs/architecture/07-iteration-roadmap.md)
 8. [08. 已提交消息的连续序号与幂等回执](docs/architecture/08-message-consistency.md)
 9. [09. Web 消息重试与离线恢复](docs/architecture/09-web-recovery.md)
+10. [10. Kafka 消费失败、死信与定向重放](docs/architecture/10-kafka-recovery.md)
 
 ---
 

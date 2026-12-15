@@ -113,3 +113,4 @@ flowchart TB
 | [07-iteration-roadmap.md](07-iteration-roadmap.md) | M5–M10 路线、近期四轮计划、可靠性验收矩阵、性能基准与目标 |
 | [08-message-consistency.md](08-message-consistency.md) | 候选号、事务提交顺序、幂等回执、失败恢复、实测结果与历史数据边界 |
 | [09-web-recovery.md](09-web-recovery.md) | Web 待发队列、分页恢复、清空与已读进度、浏览器和独立集群回归 |
+| [10-kafka-recovery.md](10-kafka-recovery.md) | Kafka 分区退避、重启与再均衡、死信坐标、人工重放和幂等验收 |

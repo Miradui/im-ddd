@@ -204,7 +204,7 @@ sequenceDiagram
 ### 幂等性保障分层
 1. **业务自然幂等优先**：如 `UPDATE user_conversations SET read_seq = GREATEST(read_seq, ?)`，天然不怕重复消费。
 2. **事件去重表兜底**：对非天然幂等操作（如增加积分、系统通知计数），消费者在同一本地事务内执行 `INSERT INTO consumed_events(event_id, consumer_group)`，主键冲突直接跳过。
-3. **重投与死信（DLQ）**：消费失败按指数退避重试（如 1s / 5s / 30s），超过阈值转入 `<topic>.dlq` 并触发告警指标，绝不阻塞同分区后续会话消息。
+3. **[重投与死信（DLQ）](10-kafka-recovery.md)**：坏记录直接隔离，临时故障以 1s / 5s / 30s 退避。失败分区在恢复或 `<topic>.dlq` 写入确认前不越过失败记录；等待期间可继续消费其他分区。重放仅进入目标投影组的专用主题。
 
 ---
 

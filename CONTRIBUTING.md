@@ -12,6 +12,7 @@ im-ddd/
 ├── pkg/                # Domain-agnostic shared infrastructure & archtest guard
 ├── services/           # 12 Go microservices (13 runtime processes incl. gw-1 & gw-2)
 ├── clients/cli-bench/  # Distributed benchmark, chaos drill & CLI chat client
+├── clients/cli-dlq/    # Inspect a dead letter and replay it to one eligible projection
 ├── web/                # React 19 + TypeScript + Vite + Tailwind + Zustand + IndexedDB SPA
 ├── deployments/        # Dockerfiles, Compose stacks, DB migrations, Prometheus & Grafana
 ├── scripts/            # Migration runner & local 13-process orchestrator
@@ -104,9 +105,14 @@ GATEWAY_CHAOS_ENABLED=true make m1-up
 # End-to-end M1–M5 suite, including two group fanout round trips
 make e2e
 
+# Disposable Kafka only: creates isolated topics and groups, requires >= 2 partitions.
+M5_KAFKA_BROKER=127.0.0.1:19092 go test -race -tags=integration -count=1 -v -run '^TestKafka' ./pkg/mq/kafka
+
 # 4-scenario distributed chaos drill (cross-gw, idempotency, drop-seq recovery, reconnect)
 make chaos
 ```
+
+The [Kafka recovery runbook](docs/architecture/10-kafka-recovery.md) covers offset commits, failure injection and safe per-group replay. A missing `M5_KAFKA_BROKER` skips the Kafka integration tests locally; Reliability CI treats skips as failures.
 
 ## Commit & Pull Request Conventions
 
