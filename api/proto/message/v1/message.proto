@@ -6,6 +6,7 @@ import "common/v1/types.proto";
 
 service MessageService {
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc SendMessageBatch(SendMessageBatchRequest) returns (SendMessageBatchResponse);
   rpc RecallMessage(RecallMessageRequest) returns (RecallMessageResponse);
   rpc SyncMessagesByRange(SyncMessagesByRangeRequest) returns (SyncMessagesByRangeResponse);
   rpc GetMessagesByIDs(GetMessagesByIDsRequest) returns (GetMessagesByIDsResponse);
@@ -28,6 +29,26 @@ message SendMessageResponse {
   uint64 seq             = 3;
   int64  server_ts_ms    = 4;
   bool   deduplicated    = 5;
+}
+
+message SendMessageBatchItem {
+  SendMessageRequest request     = 1;
+  string             traceparent = 2;
+  string             request_id  = 3;
+}
+
+message SendMessageBatchRequest {
+  repeated SendMessageBatchItem items = 1;
+}
+
+message SendMessageBatchItemResult {
+  SendMessageResponse response  = 1;
+  uint32              grpc_code = 2;
+  string              error_msg = 3;
+}
+
+message SendMessageBatchResponse {
+  repeated SendMessageBatchItemResult results = 1;
 }
 
 message RecallMessageRequest {

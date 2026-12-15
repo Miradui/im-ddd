@@ -28,6 +28,19 @@ type SendMessageResult struct {
 	Deduplicated   bool
 }
 
+// BatchSendItem pairs one send command with optional per-item trace propagation metadata.
+type BatchSendItem struct {
+	Cmd         SendMessageCommand
+	Traceparent string
+	RequestID   string
+}
+
+// BatchSendOutcome captures the per-item result or error for SendMessageBatchUseCase.
+type BatchSendOutcome struct {
+	Result *SendMessageResult
+	Err    error
+}
+
 // RecallMessageCommand represents a request to recall a previously sent message.
 type RecallMessageCommand struct {
 	OperatorID uint64
@@ -85,6 +98,12 @@ type MessageView struct {
 // SendMessageUseCase handles message persistence and outbox event scheduling.
 type SendMessageUseCase interface {
 	Execute(ctx context.Context, cmd SendMessageCommand) (*SendMessageResult, error)
+}
+
+// SendMessageBatchUseCase persists an ordered batch of messages while preserving
+// per-message validation, permission checks, idempotency, and contiguous sequence semantics.
+type SendMessageBatchUseCase interface {
+	ExecuteBatch(ctx context.Context, items []BatchSendItem) []BatchSendOutcome
 }
 
 // RecallMessageUseCase handles message recall authorization, state transition, and outbox notification.

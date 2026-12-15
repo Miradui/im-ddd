@@ -262,3 +262,87 @@ func TestServer_MessageQueriesRedactRecalledPayloads(t *testing.T) {
 		assertMessages(t, resp.Messages)
 	})
 }
+
+type stubBatchSendUC struct {
+	stubSendUC
+	batchFn func(ctx context.Context, items []inbound.BatchSendItem) []inbound.BatchSendOutcome
+}
+
+func (s *stubBatchSendUC) ExecuteBatch(ctx context.Context, items []inbound.BatchSendItem) []inbound.BatchSendOutcome {
+	return s.batchFn(ctx, items)
+}
+
+func TestServer_SendMessageBatch(t *testing.T) {
+	ctx := context.Background()
+	var gotTraceparents []string
+	uc := &stubBatchSendUC{
+		batchFn: func(_ context.Context, items []inbound.BatchSendItem) []inbound.BatchSendOutcome {
+			out := make([]inbound.BatchSendOutcome, len(items))
+			for i, it := range items {
+				gotTraceparents = append(gotTraceparents, it.Traceparent)
+				if it.Cmd.SenderID == 999 {
+					out[i] = inbound.BatchSendOutcome{Err: model.ErrSendForbidden.WithMessage("blocked")}
+					continue
+				}
+				out[i] = inbound.BatchSendOutcome{
+					Result: &inbound.SendMessageResult{
+						MsgID:          uint64(100 + i),
+						ConversationID: "c2c:1001_1002",
+						Seq:            uint64(i + 1),
+						ServerTsMs:     1700000000000 + int64(i),
+					},
+				}
+			}
+			return out
+		},
+	}
+	srv := inboundgrpc.NewServer(uc, nil, nil, nil, nil)
+
+	// Empty batch -> empty response.
+	emptyResp, err := srv.SendMessageBatch(ctx, &messagev1.SendMessageBatchRequest{})
+	if err != nil || len(emptyResp.Results) != 0 {
+		t.Fatalf("empty batch: resp=%+v err=%v", emptyResp, err)
+	}
+
+	// Over-limit batch -> InvalidArgument.
+	tooMany := make([]*messagev1.SendMessageBatchItem, 65)
+	if _, err := srv.SendMessageBatch(ctx, &messagev1.SendMessageBatchRequest{Items: tooMany}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("over-limit batch: got %v, want InvalidArgument", status.Code(err))
+	}
+
+	// Mixed positional outcomes (nil item + valid + forbidden).
+	resp, err := srv.SendMessageBatch(ctx, &messagev1.SendMessageBatchRequest{
+		Items: []*messagev1.SendMessageBatchItem{
+			nil,
+			{
+				Request: &messagev1.SendMessageRequest{
+					SenderId: 1001, ClientMsgId: "m1", ConvType: commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+					TargetId: 1002, MsgType: commonv1.MessageType_MESSAGE_TYPE_TEXT,
+					Payload: &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: "ok"}}},
+				},
+				Traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+				RequestId:   "req-1",
+			},
+			{
+				Request: &messagev1.SendMessageRequest{SenderId: 999, ClientMsgId: "m2"},
+				Traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b8-01",
+				RequestId:   "req-2",
+			},
+		},
+	})
+	if err != nil || len(resp.Results) != 3 {
+		t.Fatalf("mixed batch failed: resp=%+v err=%v", resp, err)
+	}
+	if resp.Results[0].GrpcCode != uint32(codes.InvalidArgument) {
+		t.Fatalf("item 0: expected InvalidArgument, got %+v", resp.Results[0])
+	}
+	if resp.Results[1].GrpcCode != 0 || resp.Results[1].Response == nil || resp.Results[1].Response.Seq != 1 {
+		t.Fatalf("item 1: expected success seq=1, got %+v", resp.Results[1])
+	}
+	if resp.Results[2].GrpcCode != uint32(codes.PermissionDenied) || resp.Results[2].ErrorMsg == "" {
+		t.Fatalf("item 2: expected PermissionDenied, got %+v", resp.Results[2])
+	}
+	if len(gotTraceparents) != 2 || gotTraceparents[0] == "" || gotTraceparents[1] == "" {
+		t.Fatalf("traceparents not propagated: %v", gotTraceparents)
+	}
+}

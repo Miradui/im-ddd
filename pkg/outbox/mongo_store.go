@@ -104,6 +104,49 @@ func (s *MongoStore) Insert(ctx context.Context, rec Record) error {
 	return nil
 }
 
+// InsertMany inserts multiple outbox documents in order inside the caller's active transaction (if any).
+func (s *MongoStore) InsertMany(ctx context.Context, records []Record) error {
+	if len(records) == 0 {
+		return nil
+	}
+	if len(records) == 1 {
+		return s.Insert(ctx, records[0])
+	}
+	if s == nil || s.coll == nil {
+		return errors.New("outbox/mongo: nil collection")
+	}
+
+	docs := make([]any, len(records))
+	var fallbackNow time.Time
+	for i, rec := range records {
+		createdAt := rec.CreatedAt
+		if createdAt.IsZero() {
+			if fallbackNow.IsZero() {
+				fallbackNow = s.nowFunc()
+			}
+			createdAt = fallbackNow
+		}
+		docs[i] = mongoOutboxDoc{
+			EventID:      rec.EventID,
+			Topic:        rec.Topic,
+			PartitionKey: rec.PartitionKey,
+			EventType:    rec.EventType,
+			Payload:      rec.Payload,
+			Status:       StatusPending,
+			RetryCount:   rec.RetryCount,
+			TraceID:      rec.TraceID,
+			LockedUntil:  nil,
+			CreatedAt:    createdAt,
+			SentAt:       nil,
+		}
+	}
+
+	if _, err := s.coll.InsertMany(ctx, docs, options.InsertMany().SetOrdered(true)); err != nil {
+		return fmt.Errorf("outbox/mongo: insert many (%d records): %w", len(records), err)
+	}
+	return nil
+}
+
 // ClaimPending atomically claims up to limit pending or lease-expired records using FindOneAndUpdate
 // with a locked_until lease so concurrent relay workers never process the same record simultaneously.
 func (s *MongoStore) ClaimPending(ctx context.Context, limit int) ([]Record, error) {

@@ -178,8 +178,11 @@ func run() error {
 			slog.String("mode", "segment"),
 			slog.Uint64("step", cfg.SeqSegmentStep),
 		)
+	case "tx":
+		seqAllocator = nil
+		logger.Info("sequence allocator configured", slog.String("mode", "tx"))
 	default:
-		return fmt.Errorf("invalid seq_allocator_mode %q: expected \"redis\" or \"segment\"", cfg.SeqAllocatorMode)
+		return fmt.Errorf("invalid seq_allocator_mode %q: expected \"redis\", \"segment\", or \"tx\"", cfg.SeqAllocatorMode)
 	}
 	idempStore := outboundredis.NewIdempotencyStore(redisClient, cfg.IdempotencyTTL)
 

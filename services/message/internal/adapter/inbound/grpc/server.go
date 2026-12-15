@@ -88,6 +88,120 @@ func (s *Server) SendMessage(ctx context.Context, req *messagev1.SendMessageRequ
 	}, nil
 }
 
+const maxSendBatchSize = 64
+
+// SendMessageBatch persists an ordered batch of messages, returning one positional result per item.
+func (s *Server) SendMessageBatch(ctx context.Context, req *messagev1.SendMessageBatchRequest) (*messagev1.SendMessageBatchResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request cannot be nil")
+	}
+	if len(req.Items) == 0 {
+		return &messagev1.SendMessageBatchResponse{}, nil
+	}
+	if len(req.Items) > maxSendBatchSize {
+		return nil, status.Errorf(codes.InvalidArgument, "batch size %d exceeds max %d", len(req.Items), maxSendBatchSize)
+	}
+
+	results := make([]*messagev1.SendMessageBatchItemResult, len(req.Items))
+	batchItems := make([]inbound.BatchSendItem, 0, len(req.Items))
+	itemIndices := make([]int, 0, len(req.Items))
+
+	for i, item := range req.Items {
+		if item == nil || item.Request == nil {
+			results[i] = &messagev1.SendMessageBatchItemResult{
+				GrpcCode: uint32(codes.InvalidArgument),
+				ErrorMsg: "request cannot be nil",
+			}
+			continue
+		}
+		var payloadBytes []byte
+		if item.Request.Payload != nil {
+			var err error
+			payloadBytes, err = proto.Marshal(item.Request.Payload)
+			if err != nil {
+				results[i] = &messagev1.SendMessageBatchItemResult{
+					GrpcCode: uint32(codes.InvalidArgument),
+					ErrorMsg: "marshal payload: " + err.Error(),
+				}
+				continue
+			}
+		}
+		batchItems = append(batchItems, inbound.BatchSendItem{
+			Cmd: inbound.SendMessageCommand{
+				SenderID:       item.Request.SenderId,
+				ClientMsgID:    item.Request.ClientMsgId,
+				ConversationID: item.Request.ConversationId,
+				ConvType:       model.ConversationType(item.Request.ConvType),
+				TargetID:       item.Request.TargetId,
+				MsgType:        model.MessageType(item.Request.MsgType),
+				Payload:        fromProtoPayload(item.Request.Payload),
+				PayloadBytes:   payloadBytes,
+				SourceDeviceID: item.Request.SourceDeviceId,
+			},
+			Traceparent: item.Traceparent,
+			RequestID:   item.RequestId,
+		})
+		itemIndices = append(itemIndices, i)
+	}
+
+	var outcomes []inbound.BatchSendOutcome
+	if len(batchItems) > 0 {
+		if batchUC, ok := s.sendUC.(inbound.SendMessageBatchUseCase); ok {
+			outcomes = batchUC.ExecuteBatch(ctx, batchItems)
+		} else {
+			outcomes = make([]inbound.BatchSendOutcome, len(batchItems))
+			for i, bi := range batchItems {
+				itemCtx := batchItemContext(ctx, bi.Traceparent, bi.RequestID)
+				res, err := s.sendUC.Execute(itemCtx, bi.Cmd)
+				outcomes[i] = inbound.BatchSendOutcome{Result: res, Err: err}
+			}
+		}
+	}
+
+	for i, out := range outcomes {
+		dstIdx := itemIndices[i]
+		if out.Err != nil {
+			itemCtx := batchItemContext(ctx, batchItems[i].Traceparent, batchItems[i].RequestID)
+			mapped := s.mapError(itemCtx, out.Err)
+			st, _ := status.FromError(mapped)
+			results[dstIdx] = &messagev1.SendMessageBatchItemResult{
+				GrpcCode: uint32(st.Code()),
+				ErrorMsg: st.Message(),
+			}
+			continue
+		}
+		if out.Result == nil {
+			results[dstIdx] = &messagev1.SendMessageBatchItemResult{
+				GrpcCode: uint32(codes.Internal),
+				ErrorMsg: "internal server error",
+			}
+			continue
+		}
+		results[dstIdx] = &messagev1.SendMessageBatchItemResult{
+			Response: &messagev1.SendMessageResponse{
+				MsgId:          out.Result.MsgID,
+				ConversationId: out.Result.ConversationID,
+				Seq:            out.Result.Seq,
+				ServerTsMs:     out.Result.ServerTsMs,
+				Deduplicated:   out.Result.Deduplicated,
+			},
+		}
+	}
+
+	return &messagev1.SendMessageBatchResponse{Results: results}, nil
+}
+
+func batchItemContext(parent context.Context, traceparent, requestID string) context.Context {
+	out := parent
+	if traceparent != "" {
+		out = obs.ExtractTraceparent(out, traceparent)
+	}
+	if requestID != "" {
+		out = obs.WithTraceID(out, requestID)
+	}
+	return out
+}
+
 // RecallMessage recalls a message subject to aggregate authorization and recall window invariants.
 func (s *Server) RecallMessage(ctx context.Context, req *messagev1.RecallMessageRequest) (*messagev1.RecallMessageResponse, error) {
 	if req == nil {

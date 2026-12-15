@@ -328,3 +328,232 @@ func TestSequenceIntegration_RedisReservation(t *testing.T) {
 		}
 	}
 }
+
+func TestSequenceIntegration_TxMode(t *testing.T) {
+	f := newSequenceFixture(t)
+	const workers, perWorker = 4, 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var results [workers * perWorker]*inbound.SendMessageResult
+	var errs [workers * perWorker]error
+	for worker := range workers {
+		h := command.NewSendMessageHandler(f.repo, nil, nil, nil, nil, &f.ids, f.clock, nil)
+		wg.Go(func() {
+			<-start
+			for i := range perWorker {
+				idx := worker*perWorker + i
+				results[idx], errs[idx] = h.Execute(f.ctx, sequenceCommand(fmt.Sprintf("tx-%d", idx)))
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	acks := make(sequenceAcks)
+	for i, ack := range results {
+		if errs[i] != nil || ack == nil {
+			t.Fatalf("tx send %d: ack=%+v err=%v", i, ack, errs[i])
+		}
+		acks[fmt.Sprintf("tx-%d", i)] = *ack
+	}
+	f.checkTimeline(t, acks)
+}
+
+func TestSequenceIntegration_BatchCommitAndConflicts(t *testing.T) {
+	f := newSequenceFixture(t)
+	h := command.NewSendMessageHandler(f.repo, nil, nil, nil, nil, &f.ids, f.clock, nil)
+
+	// 1. Atomic batch commit of 10 messages -> contiguous 1..10 with per-item traceparent preserved.
+	items := make([]inbound.BatchSendItem, 10)
+	for i := range items {
+		id := fmt.Sprintf("batch-%d", i+1)
+		items[i] = inbound.BatchSendItem{
+			Cmd:         sequenceCommand(id),
+			Traceparent: fmt.Sprintf("00-4bf92f3577b34da6a3ce929d0e0e47%02x-00f067aa0ba902%02x-01", i+1, i+1),
+			RequestID:   id,
+		}
+	}
+	outcomes := h.ExecuteBatch(f.ctx, items)
+	acks := make(sequenceAcks)
+	for i, out := range outcomes {
+		if out.Err != nil || out.Result == nil || out.Result.Seq != uint64(i+1) || out.Result.Deduplicated {
+			t.Fatalf("batch item %d: got %+v, want seq=%d", i, out, i+1)
+		}
+		acks[fmt.Sprintf("batch-%d", i+1)] = *out.Result
+	}
+	f.checkTimeline(t, acks)
+
+	// Verify each outbox document preserved its exact W3C traceparent (not a RequestID fallback).
+	wantTraces := make(map[string]bool, len(items))
+	for _, it := range items {
+		wantTraces[it.Traceparent] = true
+	}
+	cur, err := f.db.Collection("outbox_events").Find(f.ctx, bson.D{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outboxDocs []struct {
+		TraceID string `bson:"trace_id"`
+	}
+	if err := cur.All(f.ctx, &outboxDocs); err != nil {
+		t.Fatal(err)
+	}
+	seenTraces := make(map[string]bool, len(outboxDocs))
+	for _, d := range outboxDocs {
+		if !wantTraces[d.TraceID] {
+			t.Fatalf("unexpected outbox trace_id=%q (expected exact W3C traceparent)", d.TraceID)
+		}
+		seenTraces[d.TraceID] = true
+	}
+	if len(seenTraces) != len(wantTraces) {
+		t.Fatalf("expected %d distinct traceparents in outbox_events, got %d", len(wantTraces), len(seenTraces))
+	}
+
+	// 2. Batch mixing new messages with an already-committed uncached duplicate ->
+	// batch tx rolls back cleanly and falls back per-item with zero holes.
+	mixed := []inbound.BatchSendItem{
+		{Cmd: sequenceCommand("batch-new-11"), RequestID: "batch-new-11"},
+		{Cmd: sequenceCommand("batch-5"), RequestID: "batch-5"},
+		{Cmd: sequenceCommand("batch-new-12"), RequestID: "batch-new-12"},
+	}
+	mixedOut := h.ExecuteBatch(f.ctx, mixed)
+	if mixedOut[0].Err != nil || mixedOut[0].Result.Seq != 11 || mixedOut[0].Result.Deduplicated {
+		t.Fatalf("mixed[0] failed: %+v", mixedOut[0])
+	}
+	if mixedOut[1].Err != nil || !mixedOut[1].Result.Deduplicated || mixedOut[1].Result.Seq != 5 || mixedOut[1].Result.MsgID != acks["batch-5"].MsgID {
+		t.Fatalf("mixed[1] duplicate mismatch: %+v", mixedOut[1])
+	}
+	if mixedOut[2].Err != nil || mixedOut[2].Result.Seq != 12 || mixedOut[2].Result.Deduplicated {
+		t.Fatalf("mixed[2] failed: %+v", mixedOut[2])
+	}
+	acks["batch-new-11"] = *mixedOut[0].Result
+	acks["batch-new-12"] = *mixedOut[2].Result
+	f.checkTimeline(t, acks)
+
+	// 3. Concurrent batch writers racing on uk_conv_seq converge cleanly to 13..28.
+	const concurrentBatches, batchLen = 4, 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var batchResults [concurrentBatches][]inbound.BatchSendOutcome
+	for w := range concurrentBatches {
+		hw := command.NewSendMessageHandler(f.repo, nil, nil, nil, nil, &f.ids, f.clock, nil)
+		wg.Go(func() {
+			<-start
+			req := make([]inbound.BatchSendItem, batchLen)
+			for i := range batchLen {
+				id := fmt.Sprintf("race-w%d-m%d", w, i)
+				req[i] = inbound.BatchSendItem{Cmd: sequenceCommand(id), RequestID: id}
+			}
+			batchResults[w] = hw.ExecuteBatch(f.ctx, req)
+		})
+	}
+	close(start)
+	wg.Wait()
+	for w := range concurrentBatches {
+		for i, out := range batchResults[w] {
+			if out.Err != nil || out.Result == nil {
+				t.Fatalf("concurrent batch w%d m%d failed: %+v", w, i, out)
+			}
+			if i > 0 && out.Result.Seq != batchResults[w][i-1].Result.Seq+1 {
+				t.Fatalf("within batch w%d seqs not contiguous: %d then %d", w, batchResults[w][i-1].Result.Seq, out.Result.Seq)
+			}
+			acks[fmt.Sprintf("race-w%d-m%d", w, i)] = *out.Result
+		}
+	}
+	f.checkTimeline(t, acks)
+}
+
+func TestSequenceIntegration_BatchOutboxRollback(t *testing.T) {
+	f := newSequenceFixture(t)
+	h := command.NewSendMessageHandler(f.repo, nil, nil, nil, nil, &f.ids, f.clock, nil)
+	first := f.send(t, h, "first", 1)
+
+	indexes := f.db.Collection("outbox_events").Indexes()
+	name, err := indexes.CreateOne(f.ctx, mongodrv.IndexModel{
+		Keys:    bson.D{{Key: "partition_key", Value: 1}},
+		Options: options.Index().SetUnique(true).SetName("test_reject_batch_outbox"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := h.ExecuteBatch(f.ctx, []inbound.BatchSendItem{
+		{Cmd: sequenceCommand("rollback-a"), RequestID: "rollback-a"},
+		{Cmd: sequenceCommand("rollback-b"), RequestID: "rollback-b"},
+	})
+	for i, out := range failed {
+		if out.Result != nil || !mongodrv.IsDuplicateKeyError(out.Err) || !strings.Contains(out.Err.Error(), name) {
+			t.Fatalf("expected outbox index %q rollback on item %d, got %+v", name, i, out)
+		}
+	}
+	f.checkTimeline(t, sequenceAcks{"first": first})
+
+	if err := indexes.DropOne(f.ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	recovered := h.ExecuteBatch(f.ctx, []inbound.BatchSendItem{
+		{Cmd: sequenceCommand("rollback-a"), RequestID: "rollback-a"},
+		{Cmd: sequenceCommand("rollback-b"), RequestID: "rollback-b"},
+	})
+	if recovered[0].Err != nil || recovered[0].Result.Seq != 2 || recovered[1].Err != nil || recovered[1].Result.Seq != 3 {
+		t.Fatalf("expected clean recovery at seq 2,3, got %+v", recovered)
+	}
+	f.checkTimeline(t, sequenceAcks{
+		"first":      first,
+		"rollback-a": *recovered[0].Result,
+		"rollback-b": *recovered[1].Result,
+	})
+}
+
+func TestSequenceIntegration_ConcurrentBatchDuplicate(t *testing.T) {
+	f := newSequenceFixture(t)
+	const workers, batchLen = 4, 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var results [workers][]inbound.BatchSendOutcome
+	for w := range workers {
+		hw := command.NewSendMessageHandler(f.repo, nil, nil, nil, nil, &f.ids, f.clock, nil)
+		wg.Go(func() {
+			<-start
+			req := make([]inbound.BatchSendItem, batchLen)
+			for i := range batchLen {
+				// All workers submit overlapping client_msg_ids ("shared-0".."shared-3").
+				id := fmt.Sprintf("shared-%d", i)
+				req[i] = inbound.BatchSendItem{Cmd: sequenceCommand(id), RequestID: id}
+			}
+			results[w] = hw.ExecuteBatch(f.ctx, req)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	originals := make(map[string]inbound.SendMessageResult, batchLen)
+	origCount := make(map[string]int, batchLen)
+	for w := range workers {
+		if len(results[w]) != batchLen {
+			t.Fatalf("worker %d: got %d outcomes, want %d", w, len(results[w]), batchLen)
+		}
+		for i, out := range results[w] {
+			id := fmt.Sprintf("shared-%d", i)
+			if out.Err != nil || out.Result == nil {
+				t.Fatalf("worker %d item %s failed: %+v", w, id, out)
+			}
+			if !out.Result.Deduplicated {
+				origCount[id]++
+				originals[id] = *out.Result
+			}
+		}
+	}
+	for i := range batchLen {
+		id := fmt.Sprintf("shared-%d", i)
+		if origCount[id] != 1 {
+			t.Fatalf("item %s: got %d originals, want 1", id, origCount[id])
+		}
+		want := originals[id]
+		for w := range workers {
+			got := results[w][i].Result
+			if got.MsgID != want.MsgID || got.Seq != want.Seq || got.ServerTsMs != want.ServerTsMs {
+				t.Fatalf("worker %d item %s inconsistent ACK: got %+v, want %+v", w, id, got, want)
+			}
+		}
+	}
+	f.checkTimeline(t, originals)
+}

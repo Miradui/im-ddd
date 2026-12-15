@@ -75,24 +75,17 @@ func NewSendMessageHandler(
 	return h
 }
 
+// Compile-time port conformance assertions.
+var (
+	_ inbound.SendMessageUseCase      = (*SendMessageHandler)(nil)
+	_ inbound.SendMessageBatchUseCase = (*SendMessageHandler)(nil)
+)
+
 // Execute validates inputs, checks idempotency and send policy, allocates a monotonic per-conversation
 // sequence number, persists the Message aggregate atomically with its outbox event, and wakes the relay.
 func (h *SendMessageHandler) Execute(ctx context.Context, cmd inbound.SendMessageCommand) (*inbound.SendMessageResult, error) {
-	if cmd.SenderID == 0 {
-		return nil, model.ErrInvalidMessage.WithMessage("sender_id must be greater than zero")
-	}
-	clientMsgID := strings.TrimSpace(cmd.ClientMsgID)
-	if len(clientMsgID) == 0 || len(clientMsgID) > model.MaxClientMsgIDBytes {
-		return nil, model.ErrInvalidClientMsgID
-	}
-
-	resolved, err := service.ResolveConversation(cmd.SenderID, cmd.ConvType, cmd.TargetID, cmd.ConversationID)
+	clientMsgID, resolved, err := validateSendCommand(cmd)
 	if err != nil {
-		return nil, err
-	}
-
-	// Validate payload before allocating seq so invalid requests never create sequence holes.
-	if err := cmd.Payload.Validate(cmd.MsgType); err != nil {
 		return nil, err
 	}
 
@@ -116,15 +109,263 @@ func (h *SendMessageHandler) Execute(ctx context.Context, cmd inbound.SendMessag
 		}
 	}
 
-	// A committed retry is a read, even if permissions or media availability
-	// changed after the original ACK. The unique index still arbitrates concurrent sends.
-	if ack, lookupErr := h.loadCommittedAck(ctx, cmd.SenderID, clientMsgID); !errors.Is(lookupErr, model.ErrMessageNotFound) {
-		return ack, lookupErr
+	// 2. ACL send policy validation (blocklist / group membership / mute / fanout mode).
+	// On cache miss we skip an upfront MongoDB read on the new-message hot path; if policy
+	// or media verification rejects the request we still check MongoDB so a committed retry
+	// recovers its original ACK even after permissions or media readiness changed.
+	fanoutMode, err := h.checkPolicyAndMedia(ctx, cmd, resolved)
+	if err != nil {
+		return h.fallbackOrError(ctx, cmd.SenderID, clientMsgID, err)
 	}
 
-	// 2. ACL send policy validation (blocklist / group membership / mute / fanout mode).
+	return h.persistSingle(ctx, cmd, clientMsgID, resolved, fanoutMode)
+}
+
+type preparedBatchEntry struct {
+	index       int
+	item        inbound.BatchSendItem
+	clientMsgID string
+	resolved    service.ResolvedConversation
+	fanoutMode  model.FanoutMode
+}
+
+type dedupKey struct {
+	senderID    uint64
+	clientMsgID string
+}
+
+// ExecuteBatch persists an ordered batch of messages while preserving per-message validation,
+// per-message ACL and media verification, idempotency (including intra-batch duplicates and
+// post-policy-change retries), and atomic contiguous sequences per conversation.
+//
+// When an intra-batch duplicate (sender_id, client_msg_id) appears at index j, the prefix before j
+// is executed first so its outcome is finalized at causal position j: if the earlier attempt
+// succeeded, item j receives a deduplicated copy; if it failed, item j begins the next segment and
+// runs strictly before items[j+1:]. Batches with unique keys execute in a single pass with zero splits.
+func (h *SendMessageHandler) ExecuteBatch(ctx context.Context, items []inbound.BatchSendItem) []inbound.BatchSendOutcome {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		itemCtx := itemContext(ctx, items[0].Traceparent, items[0].RequestID)
+		res, err := h.Execute(itemCtx, items[0].Cmd)
+		return []inbound.BatchSendOutcome{{Result: res, Err: err}}
+	}
+
+	outcomes := make([]inbound.BatchSendOutcome, len(items))
+	resolvedByKey := make(map[dedupKey]*inbound.SendMessageResult, len(items))
+
+	for segStart := 0; segStart < len(items); {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			for i := segStart; i < len(items); i++ {
+				outcomes[i].Err = ctxErr
+			}
+			break
+		}
+
+		seenInSeg := make(map[dedupKey]bool, len(items)-segStart)
+		segEnd := segStart
+		for segEnd < len(items) {
+			key, hasKey := batchDedupKey(items[segEnd].Cmd)
+			if hasKey {
+				if _, alreadyResolved := resolvedByKey[key]; alreadyResolved || seenInSeg[key] {
+					break
+				}
+				seenInSeg[key] = true
+			}
+			segEnd++
+		}
+
+		if segEnd > segStart {
+			h.executeUniqueSegment(ctx, items[segStart:segEnd], outcomes[segStart:segEnd])
+			for i := segStart; i < segEnd; i++ {
+				if outcomes[i].Err == nil && outcomes[i].Result != nil {
+					if key, ok := batchDedupKey(items[i].Cmd); ok {
+						resolvedByKey[key] = outcomes[i].Result
+					}
+				}
+			}
+		}
+
+		if segEnd >= len(items) {
+			break
+		}
+
+		// Item at segEnd shares a (sender_id, client_msg_id) with an earlier item.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			for i := segEnd; i < len(items); i++ {
+				outcomes[i].Err = ctxErr
+			}
+			break
+		}
+		if _, _, err := validateSendCommand(items[segEnd].Cmd); err != nil {
+			outcomes[segEnd].Err = err
+			segStart = segEnd + 1
+			continue
+		}
+		key, _ := batchDedupKey(items[segEnd].Cmd)
+		if prev, ok := resolvedByKey[key]; ok {
+			cp := *prev
+			cp.Deduplicated = true
+			outcomes[segEnd] = inbound.BatchSendOutcome{Result: &cp}
+			segStart = segEnd + 1
+			continue
+		}
+		// Earlier occurrence failed; run segEnd as the head of the next segment before items[segEnd+1:].
+		segStart = segEnd
+	}
+
+	return outcomes
+}
+
+func batchDedupKey(cmd inbound.SendMessageCommand) (dedupKey, bool) {
+	if cmd.SenderID == 0 {
+		return dedupKey{}, false
+	}
+	cid := strings.TrimSpace(cmd.ClientMsgID)
+	if len(cid) == 0 || len(cid) > model.MaxClientMsgIDBytes {
+		return dedupKey{}, false
+	}
+	return dedupKey{senderID: cmd.SenderID, clientMsgID: cid}, true
+}
+
+func (h *SendMessageHandler) executeUniqueSegment(
+	ctx context.Context,
+	items []inbound.BatchSendItem,
+	outcomes []inbound.BatchSendOutcome,
+) {
+	if len(items) == 1 {
+		itemCtx := itemContext(ctx, items[0].Traceparent, items[0].RequestID)
+		res, err := h.Execute(itemCtx, items[0].Cmd)
+		outcomes[0] = inbound.BatchSendOutcome{Result: res, Err: err}
+		return
+	}
+
+	entries := make([]*preparedBatchEntry, len(items))
+	validIndices := make([]int, 0, len(items))
+
+	// 1. Per-item input validation.
+	for i, item := range items {
+		clientMsgID, resolved, err := validateSendCommand(item.Cmd)
+		if err != nil {
+			outcomes[i].Err = err
+			continue
+		}
+		entries[i] = &preparedBatchEntry{
+			index:       i,
+			item:        item,
+			clientMsgID: clientMsgID,
+			resolved:    resolved,
+		}
+		validIndices = append(validIndices, i)
+	}
+
+	// 2. Fast-path Redis idempotency lookup in a single batch round-trip when supported.
+	unresolved := make([]int, 0, len(validIndices))
+	if h.idempStore != nil && len(validIndices) > 0 {
+		hits := h.lookupIdempotencyBatch(ctx, entries, validIndices)
+		for pos, idx := range validIndices {
+			if rec := hits[pos]; rec != nil {
+				outcomes[idx].Result = &inbound.SendMessageResult{
+					MsgID:          rec.MsgID,
+					ConversationID: rec.ConversationID,
+					Seq:            rec.Seq,
+					ServerTsMs:     rec.ServerTsMs,
+					Deduplicated:   true,
+				}
+				continue
+			}
+			unresolved = append(unresolved, idx)
+		}
+	} else {
+		unresolved = append(unresolved, validIndices...)
+	}
+
+	// 3. Per-message ACL & media verification in arrival order with per-item trace context.
+	ready := make([]*preparedBatchEntry, 0, len(unresolved))
+	for i, idx := range unresolved {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			for _, remIdx := range unresolved[i:] {
+				outcomes[remIdx].Err = ctxErr
+			}
+			break
+		}
+		e := entries[idx]
+		itemCtx := itemContext(ctx, e.item.Traceparent, e.item.RequestID)
+		fanoutMode, err := h.checkPolicyAndMedia(itemCtx, e.item.Cmd, e.resolved)
+		if err != nil {
+			res, fbErr := h.fallbackOrError(itemCtx, e.item.Cmd.SenderID, e.clientMsgID, err)
+			outcomes[idx] = inbound.BatchSendOutcome{Result: res, Err: fbErr}
+			continue
+		}
+		e.fanoutMode = fanoutMode
+		ready = append(ready, e)
+	}
+
+	// 4. Commit ready items in contiguous same-conversation runs to preserve causal order.
+	batchRepo, hasBatchRepo := h.repo.(outbound.BatchMessageRepository)
+	for runStart := 0; runStart < len(ready); {
+		convID := ready[runStart].resolved.ConversationID
+		runEnd := runStart + 1
+		for runEnd < len(ready) && ready[runEnd].resolved.ConversationID == convID {
+			runEnd++
+		}
+		run := ready[runStart:runEnd]
+		runStart = runEnd
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			for _, e := range run {
+				outcomes[e.index].Err = ctxErr
+			}
+			continue
+		}
+
+		if len(run) == 1 || !hasBatchRepo {
+			for _, e := range run {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					outcomes[e.index].Err = ctxErr
+					continue
+				}
+				itemCtx := itemContext(ctx, e.item.Traceparent, e.item.RequestID)
+				res, err := h.persistSingle(itemCtx, e.item.Cmd, e.clientMsgID, e.resolved, e.fanoutMode)
+				outcomes[e.index] = inbound.BatchSendOutcome{Result: res, Err: err}
+			}
+			continue
+		}
+
+		h.persistBatchRun(ctx, batchRepo, convID, run, outcomes)
+	}
+}
+
+func validateSendCommand(cmd inbound.SendMessageCommand) (string, service.ResolvedConversation, error) {
+	if cmd.SenderID == 0 {
+		return "", service.ResolvedConversation{}, model.ErrInvalidMessage.WithMessage("sender_id must be greater than zero")
+	}
+	clientMsgID := strings.TrimSpace(cmd.ClientMsgID)
+	if len(clientMsgID) == 0 || len(clientMsgID) > model.MaxClientMsgIDBytes {
+		return "", service.ResolvedConversation{}, model.ErrInvalidClientMsgID
+	}
+
+	resolved, err := service.ResolveConversation(cmd.SenderID, cmd.ConvType, cmd.TargetID, cmd.ConversationID)
+	if err != nil {
+		return "", service.ResolvedConversation{}, err
+	}
+
+	// Validate payload before allocating seq so invalid requests never create sequence holes.
+	if err := cmd.Payload.Validate(cmd.MsgType); err != nil {
+		return "", service.ResolvedConversation{}, err
+	}
+	return clientMsgID, resolved, nil
+}
+
+func (h *SendMessageHandler) checkPolicyAndMedia(
+	ctx context.Context,
+	cmd inbound.SendMessageCommand,
+	resolved service.ResolvedConversation,
+) (model.FanoutMode, error) {
 	fanoutMode := model.FanoutModeWrite
 	if h.policyChecker != nil {
+		var err error
 		fanoutMode, err = h.policyChecker.CanSend(
 			ctx,
 			cmd.SenderID,
@@ -133,33 +374,61 @@ func (h *SendMessageHandler) Execute(ctx context.Context, cmd inbound.SendMessag
 			resolved.TargetID,
 		)
 		if err != nil {
-			return nil, err
+			return model.FanoutModeUnspecified, err
 		}
 	}
 
-	// 2.5. Rich-media asset readiness ACL verification BEFORE allocating seq so unready
-	// media requests never waste sequence numbers.
 	if h.mediaVerifier != nil {
 		if mediaID := cmd.Payload.MediaID(); mediaID != "" {
 			if verifyErr := h.mediaVerifier.VerifyMediaReady(ctx, mediaID); verifyErr != nil {
 				if errors.Is(verifyErr, model.ErrInvalidPayload) {
-					return nil, model.ErrInvalidPayload.WithMessage("media asset not ready")
+					return model.FanoutModeUnspecified, model.ErrInvalidPayload.WithMessage("media asset not ready")
 				}
-				return nil, verifyErr
+				return model.FanoutModeUnspecified, verifyErr
 			}
 		}
 	}
+	return fanoutMode, nil
+}
 
+func (h *SendMessageHandler) fallbackOrError(
+	ctx context.Context,
+	senderID uint64,
+	clientMsgID string,
+	origErr error,
+) (*inbound.SendMessageResult, error) {
+	ack, lookupErr := h.loadCommittedAck(ctx, senderID, clientMsgID)
+	if lookupErr == nil {
+		return ack, nil
+	}
+	if errors.Is(lookupErr, model.ErrMessageNotFound) {
+		return nil, origErr
+	}
+	return nil, lookupErr
+}
+
+func (h *SendMessageHandler) persistSingle(
+	ctx context.Context,
+	cmd inbound.SendMessageCommand,
+	clientMsgID string,
+	resolved service.ResolvedConversation,
+	fanoutMode model.FanoutMode,
+) (*inbound.SendMessageResult, error) {
 	// 3. Allocate snowflake msg_id.
 	msgID, err := h.idGen.NextID()
 	if err != nil {
 		return nil, fmt.Errorf("send message: allocate msg_id: %w", err)
 	}
 
-	// 4. Reserve once. Only the transaction's committed seq may reach the ACK or cache.
-	candidate, err := h.seqAllocator.NextSeq(ctx, resolved.ConversationID)
-	if err != nil {
-		return nil, fmt.Errorf("send message: allocate seq: %w", err)
+	// 4. Reserve once when an external allocator is configured. Only the transaction's
+	// committed seq may reach the ACK or cache. If an external allocator (e.g. Redis)
+	// fails on a cache miss, still check MongoDB so committed retries recover their ACK.
+	var candidate uint64
+	if h.seqAllocator != nil {
+		candidate, err = h.seqAllocator.NextSeq(ctx, resolved.ConversationID)
+		if err != nil {
+			return h.fallbackOrError(ctx, cmd.SenderID, clientMsgID, fmt.Errorf("send message: allocate seq: %w", err))
+		}
 	}
 	persisted, err := h.repo.AppendWithOutbox(ctx, model.NewMessageParams{
 		MsgID:          msgID,
@@ -204,6 +473,180 @@ func (h *SendMessageHandler) Execute(ctx context.Context, cmd inbound.SendMessag
 		ServerTsMs:     serverTsMs,
 		Deduplicated:   false,
 	}, nil
+}
+
+func (h *SendMessageHandler) persistBatchRun(
+	ctx context.Context,
+	batchRepo outbound.BatchMessageRepository,
+	convID model.ConversationID,
+	run []*preparedBatchEntry,
+	outcomes []inbound.BatchSendOutcome,
+) {
+	appendItems := make([]outbound.BatchAppendItem, len(run))
+	for i, e := range run {
+		msgID, err := h.idGen.NextID()
+		if err != nil {
+			err = fmt.Errorf("send message batch: allocate msg_id: %w", err)
+			for _, rem := range run {
+				outcomes[rem.index].Err = err
+			}
+			return
+		}
+		appendItems[i] = outbound.BatchAppendItem{
+			Params: model.NewMessageParams{
+				MsgID:          msgID,
+				ConversationID: e.resolved.ConversationID,
+				ConvType:       e.resolved.ConvType,
+				TargetID:       e.resolved.TargetID,
+				SenderID:       e.item.Cmd.SenderID,
+				ClientMsgID:    e.clientMsgID,
+				MsgType:        e.item.Cmd.MsgType,
+				Payload:        e.item.Cmd.Payload,
+				PayloadBytes:   e.item.Cmd.PayloadBytes,
+				TextContent:    e.item.Cmd.Payload.TextContent(),
+				FanoutMode:     e.fanoutMode,
+				SourceDeviceID: e.item.Cmd.SourceDeviceID,
+				CreatedAt:      h.clock.Now(),
+			},
+			Traceparent: e.item.Traceparent,
+			TraceID:     e.item.RequestID,
+		}
+	}
+
+	persistedMsgs, err := batchRepo.AppendBatchWithOutbox(ctx, convID, appendItems)
+	if errors.Is(err, model.ErrDuplicateMessage) {
+		// Batch transaction aborted cleanly with zero partial commits. Fall back to
+		// sequential per-item persistence so duplicates return their original ACK and
+		// non-duplicates still commit in arrival order.
+		for _, e := range run {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				outcomes[e.index].Err = ctxErr
+				continue
+			}
+			itemCtx := itemContext(ctx, e.item.Traceparent, e.item.RequestID)
+			res, singleErr := h.persistSingle(itemCtx, e.item.Cmd, e.clientMsgID, e.resolved, e.fanoutMode)
+			outcomes[e.index] = inbound.BatchSendOutcome{Result: res, Err: singleErr}
+		}
+		return
+	}
+	if err != nil {
+		for _, e := range run {
+			outcomes[e.index].Err = err
+		}
+		return
+	}
+	if len(persistedMsgs) != len(run) {
+		mismatchErr := fmt.Errorf("send message batch: persisted count %d != expected %d", len(persistedMsgs), len(run))
+		for _, e := range run {
+			outcomes[e.index].Err = mismatchErr
+		}
+		return
+	}
+
+	if h.notifier != nil {
+		h.notifier.Notify()
+	}
+
+	cacheEntries := make([]outbound.IdempotencyEntry, 0, len(run))
+	for i, e := range run {
+		persisted := persistedMsgs[i]
+		serverTsMs := persisted.CreatedAt().UnixMilli()
+		outcomes[e.index].Result = &inbound.SendMessageResult{
+			MsgID:          persisted.MsgID(),
+			ConversationID: persisted.ConversationID().String(),
+			Seq:            persisted.Seq(),
+			ServerTsMs:     serverTsMs,
+			Deduplicated:   false,
+		}
+		cacheEntries = append(cacheEntries, outbound.IdempotencyEntry{
+			SenderID:    e.item.Cmd.SenderID,
+			ClientMsgID: e.clientMsgID,
+			Record: outbound.IdempotencyRecord{
+				MsgID:          persisted.MsgID(),
+				ConversationID: persisted.ConversationID().String(),
+				Seq:            persisted.Seq(),
+				ServerTsMs:     serverTsMs,
+			},
+		})
+	}
+	h.cacheIdempotencyBatchBestEffort(ctx, cacheEntries)
+}
+
+func (h *SendMessageHandler) lookupIdempotencyBatch(
+	ctx context.Context,
+	entries []*preparedBatchEntry,
+	indices []int,
+) []*outbound.IdempotencyRecord {
+	if bs, ok := h.idempStore.(outbound.BatchIdempotencyStore); ok {
+		keys := make([]outbound.IdempotencyKey, len(indices))
+		for i, idx := range indices {
+			keys[i] = outbound.IdempotencyKey{
+				SenderID:    entries[idx].item.Cmd.SenderID,
+				ClientMsgID: entries[idx].clientMsgID,
+			}
+		}
+		recs, err := bs.GetMany(ctx, keys)
+		if err != nil {
+			h.log(ctx).Warn("idempotency batch cache get failed, falling back to storage",
+				slog.Int("batch_size", len(keys)),
+				slog.Any("error", err),
+			)
+			return make([]*outbound.IdempotencyRecord, len(indices))
+		}
+		if len(recs) < len(indices) {
+			padded := make([]*outbound.IdempotencyRecord, len(indices))
+			copy(padded, recs)
+			return padded
+		}
+		return recs
+	}
+
+	out := make([]*outbound.IdempotencyRecord, len(indices))
+	for i, idx := range indices {
+		e := entries[idx]
+		rec, hit, err := h.idempStore.Get(ctx, e.item.Cmd.SenderID, e.clientMsgID)
+		if err != nil {
+			h.log(ctx).Warn("idempotency cache get failed, falling back to storage",
+				slog.Uint64("sender_id", e.item.Cmd.SenderID),
+				slog.String("client_msg_id", e.clientMsgID),
+				slog.Any("error", err),
+			)
+			continue
+		}
+		if hit && rec != nil {
+			out[i] = rec
+		}
+	}
+	return out
+}
+
+func (h *SendMessageHandler) cacheIdempotencyBatchBestEffort(ctx context.Context, entries []outbound.IdempotencyEntry) {
+	if h.idempStore == nil || len(entries) == 0 {
+		return
+	}
+	if bs, ok := h.idempStore.(outbound.BatchIdempotencyStore); ok {
+		if err := bs.SetMany(ctx, entries); err != nil {
+			h.log(ctx).Warn("idempotency batch cache set failed",
+				slog.Int("batch_size", len(entries)),
+				slog.Any("error", err),
+			)
+		}
+		return
+	}
+	for _, entry := range entries {
+		h.cacheIdempotencyBestEffort(ctx, entry.SenderID, entry.ClientMsgID, entry.Record)
+	}
+}
+
+func itemContext(parent context.Context, traceparent, requestID string) context.Context {
+	out := parent
+	if traceparent != "" {
+		out = obs.ExtractTraceparent(out, traceparent)
+	}
+	if requestID != "" {
+		out = obs.WithTraceID(out, requestID)
+	}
+	return out
 }
 
 func (h *SendMessageHandler) loadCommittedAck(

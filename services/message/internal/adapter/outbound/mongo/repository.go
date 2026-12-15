@@ -12,7 +12,9 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	mongodrv "go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/hxf/im-ddd/pkg/ddd"
 	"github.com/hxf/im-ddd/pkg/obs"
@@ -22,8 +24,11 @@ import (
 	"github.com/hxf/im-ddd/services/message/internal/usecase/port/outbound"
 )
 
-// Compile-time port conformance assertion.
-var _ outbound.MessageRepository = (*MessageRepository)(nil)
+// Compile-time port conformance assertions.
+var (
+	_ outbound.MessageRepository      = (*MessageRepository)(nil)
+	_ outbound.BatchMessageRepository = (*MessageRepository)(nil)
+)
 
 // MessageRepository implements outbound.MessageRepository and redis.MaxSeqLoader against MongoDB
 // using replica-set multi-document ACID transactions for atomic Message + Outbox persistence.
@@ -114,10 +119,18 @@ func prepareAppend(ctx context.Context, params model.NewMessageParams) (*prepare
 
 // AppendWithOutbox serializes competing appends through uk_conv_seq. Two transactions
 // reading the same tail must try the same key. The loser retries with a fresh snapshot.
+// When params.Seq is zero (e.g. SEQ_ALLOCATOR_MODE=tx), the aggregate and outbox record
+// are built inside the transaction directly from tail+1 without an upfront reservation.
 func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.NewMessageParams) (*model.Message, error) {
-	prepared, err := prepareAppend(ctx, params)
-	if err != nil {
-		return nil, err
+	var (
+		prepared *preparedAppend
+		err      error
+	)
+	if params.Seq > 0 {
+		prepared, err = prepareAppend(ctx, params)
+		if err != nil {
+			return nil, err
+		}
 	}
 	const maxAttempts = 32
 	for attempt := 0; ; attempt++ {
@@ -131,9 +144,10 @@ func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.N
 				return model.ErrInvalidSeq.WithMessage("conversation sequence exhausted")
 			}
 			span.AddEvent("mongo.tail_read")
-			if prepared.msg.Seq() != tail+1 {
-				params.Seq = tail + 1
-				next, err := prepareAppend(txCtx, params)
+			if prepared == nil || prepared.msg.Seq() != tail+1 {
+				p := params
+				p.Seq = tail + 1
+				next, err := prepareAppend(txCtx, p)
 				if err != nil {
 					return err
 				}
@@ -172,6 +186,133 @@ func (r *MessageRepository) AppendWithOutbox(ctx context.Context, params model.N
 		case <-time.After(delay):
 		}
 	}
+}
+
+// AppendBatchWithOutbox atomically persists a contiguous sequence of messages for convID
+// alongside their outbox events inside a single MongoDB replica-set transaction.
+// On uk_conv_seq conflict it retries with a fresh tail; on uk_sender_client_msg conflict
+// the transaction aborts with zero partial commits and returns model.ErrDuplicateMessage.
+func (r *MessageRepository) AppendBatchWithOutbox(
+	ctx context.Context,
+	convID model.ConversationID,
+	items []outbound.BatchAppendItem,
+) ([]*model.Message, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	for i, item := range items {
+		if item.Params.ConversationID != convID {
+			return nil, model.ErrInvalidConversationID.WithMessage(
+				fmt.Sprintf("batch item %d conversation %q does not match %q", i, item.Params.ConversationID, convID),
+			)
+		}
+	}
+	if len(items) == 1 {
+		itemCtx := buildItemTraceContext(ctx, items[0].Traceparent, items[0].TraceID)
+		msg, err := r.AppendWithOutbox(itemCtx, items[0].Params)
+		if err != nil {
+			return nil, err
+		}
+		return []*model.Message{msg}, nil
+	}
+
+	itemTraceCtxs := make([]context.Context, len(items))
+	links := make([]trace.Link, 0, len(items))
+	for i, item := range items {
+		itemCtx := buildItemTraceContext(ctx, item.Traceparent, item.TraceID)
+		itemTraceCtxs[i] = itemCtx
+		if item.Traceparent != "" {
+			if sc := trace.SpanContextFromContext(itemCtx); sc.IsValid() {
+				links = append(links, trace.Link{SpanContext: sc})
+			}
+		}
+	}
+
+	const maxAttempts = 32
+	convKey := convID.String()
+	for attempt := 0; ; attempt++ {
+		spanOpts := []trace.SpanStartOption{
+			trace.WithAttributes(
+				attribute.String("im.conversation_id", convKey),
+				attribute.Int("im.mongo.batch_size", len(items)),
+			),
+		}
+		if len(links) > 0 {
+			spanOpts = append(spanOpts, trace.WithLinks(links...))
+		}
+		attemptCtx, span := obs.Tracer("message-mongo").Start(ctx, "mongo.append_batch_with_outbox", spanOpts...)
+
+		var committed []*model.Message
+		err := r.txManager.WithTransaction(attemptCtx, func(txCtx context.Context) error {
+			tail, err := r.MaxSeq(txCtx, convKey)
+			if err != nil {
+				return err
+			}
+			if tail > uint64(math.MaxInt64)-uint64(len(items)) {
+				return model.ErrInvalidSeq.WithMessage("conversation sequence exhausted")
+			}
+			span.AddEvent("mongo.tail_read")
+
+			msgs := make([]*model.Message, len(items))
+			docs := make([]any, len(items))
+			outboxRecs := make([]outbox.Record, 0, len(items))
+			for i, item := range items {
+				p := item.Params
+				p.Seq = tail + uint64(i) + 1
+				prep, err := prepareAppend(itemTraceCtxs[i], p)
+				if err != nil {
+					return err
+				}
+				msgs[i] = prep.msg
+				docs[i] = prep.doc
+				outboxRecs = append(outboxRecs, prep.records...)
+			}
+
+			if _, err := r.coll.InsertMany(txCtx, docs, options.InsertMany().SetOrdered(true)); err != nil {
+				if mongodrv.IsDuplicateKeyError(err) {
+					return classifyDuplicateKeyError(err)
+				}
+				return fmt.Errorf("mongo/message: insert batch (%d msgs) for %s: %w", len(items), convKey, err)
+			}
+			span.AddEvent("mongo.messages_inserted")
+
+			if len(outboxRecs) > 0 {
+				if err := r.outboxStore.InsertMany(txCtx, outboxRecs); err != nil {
+					return fmt.Errorf("mongo/message: insert batch outbox (%d records) for %s: %w", len(outboxRecs), convKey, err)
+				}
+			}
+			span.AddEvent("mongo.outbox_inserted")
+			committed = msgs
+			return nil
+		})
+		if err != nil {
+			span.SetStatus(codes.Error, "append batch transaction failed")
+		}
+		span.End()
+		if err == nil {
+			return committed, nil
+		}
+		if !errors.Is(err, model.ErrSeqConflict) || attempt+1 >= maxAttempts {
+			return nil, err
+		}
+		delay := rand.N(time.Millisecond << min(attempt, 4))
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func buildItemTraceContext(fallback context.Context, traceparent, traceID string) context.Context {
+	itemCtx := fallback
+	if traceparent != "" {
+		itemCtx = obs.ExtractTraceparent(fallback, traceparent)
+	}
+	if traceID != "" {
+		itemCtx = obs.WithTraceID(itemCtx, traceID)
+	}
+	return itemCtx
 }
 
 // UpdateWithOutbox updates an existing Message (e.g. recall state transition) and writes

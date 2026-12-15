@@ -27,10 +27,14 @@ func (g *fakeIDGen) NextID() (uint64, error) {
 type fakeSeqAllocator struct {
 	seqs  map[string]uint64
 	calls int
+	err   error
 }
 
 func (s *fakeSeqAllocator) NextSeq(_ context.Context, convID model.ConversationID) (uint64, error) {
 	s.calls++
+	if s.err != nil {
+		return 0, s.err
+	}
 	if s.seqs == nil {
 		s.seqs = make(map[string]uint64)
 	}
@@ -39,7 +43,10 @@ func (s *fakeSeqAllocator) NextSeq(_ context.Context, convID model.ConversationI
 }
 
 type fakeIdempStore struct {
-	data map[string]outbound.IdempotencyRecord
+	data         map[string]outbound.IdempotencyRecord
+	getManyCalls int
+	setManyCalls int
+	getManyErr   error
 }
 
 func (s *fakeIdempStore) key(uid uint64, cid string) string {
@@ -66,12 +73,47 @@ func (s *fakeIdempStore) Set(_ context.Context, senderID uint64, clientMsgID str
 	return nil
 }
 
-type fakePolicy struct {
-	mode model.FanoutMode
-	err  error
+func (s *fakeIdempStore) GetMany(_ context.Context, keys []outbound.IdempotencyKey) ([]*outbound.IdempotencyRecord, error) {
+	s.getManyCalls++
+	if s.getManyErr != nil {
+		return nil, s.getManyErr
+	}
+	out := make([]*outbound.IdempotencyRecord, len(keys))
+	for i, k := range keys {
+		if s.data == nil {
+			continue
+		}
+		if rec, ok := s.data[s.key(k.SenderID, k.ClientMsgID)]; ok {
+			cp := rec
+			out[i] = &cp
+		}
+	}
+	return out, nil
 }
 
-func (p *fakePolicy) CanSend(_ context.Context, _ uint64, _ model.ConversationID, _ model.ConversationType, _ uint64) (model.FanoutMode, error) {
+func (s *fakeIdempStore) SetMany(_ context.Context, entries []outbound.IdempotencyEntry) error {
+	s.setManyCalls++
+	if s.data == nil {
+		s.data = make(map[string]outbound.IdempotencyRecord)
+	}
+	for _, e := range entries {
+		s.data[s.key(e.SenderID, e.ClientMsgID)] = e.Record
+	}
+	return nil
+}
+
+type fakePolicy struct {
+	mode      model.FanoutMode
+	err       error
+	canSendFn func(senderID uint64, convID model.ConversationID, convType model.ConversationType, targetID uint64) (model.FanoutMode, error)
+	calls     int
+}
+
+func (p *fakePolicy) CanSend(_ context.Context, senderID uint64, convID model.ConversationID, convType model.ConversationType, targetID uint64) (model.FanoutMode, error) {
+	p.calls++
+	if p.canSendFn != nil {
+		return p.canSendFn(senderID, convID, convType, targetID)
+	}
 	if p.err != nil {
 		return model.FanoutModeUnspecified, p.err
 	}
@@ -90,16 +132,21 @@ func (n *fakeNotifier) Notify() {
 }
 
 type fakeRepo struct {
-	byID         map[uint64]*model.Message
-	byClientKey  map[string]*model.Message
-	savedEvents  []ddd.DomainEvent
-	committedSeq uint64
+	byID            map[uint64]*model.Message
+	byClientKey     map[string]*model.Message
+	savedEvents     []ddd.DomainEvent
+	committedSeq    uint64
+	seqByConv       map[string]uint64
+	findClientCalls int
+	batchCalls      int
+	batchRuns       []string
 }
 
 func newFakeRepo() *fakeRepo {
 	return &fakeRepo{
 		byID:        make(map[uint64]*model.Message),
 		byClientKey: make(map[string]*model.Message),
+		seqByConv:   make(map[string]uint64),
 	}
 }
 
@@ -107,7 +154,18 @@ func (r *fakeRepo) clientKey(uid uint64, cid string) string {
 	return cid + "|" + string(rune(uid))
 }
 
+func (r *fakeRepo) nextConvSeq(convID string) uint64 {
+	cur := r.seqByConv[convID]
+	if cur == 0 && len(r.seqByConv) == 0 && r.committedSeq > 0 {
+		cur = r.committedSeq
+	}
+	cur++
+	r.seqByConv[convID] = cur
+	return cur
+}
+
 func (r *fakeRepo) FindByClientMsgID(_ context.Context, senderID uint64, clientMsgID string) (*model.Message, error) {
+	r.findClientCalls++
 	m, ok := r.byClientKey[r.clientKey(senderID, clientMsgID)]
 	if !ok {
 		return nil, model.ErrMessageNotFound
@@ -128,16 +186,43 @@ func (r *fakeRepo) AppendWithOutbox(_ context.Context, params model.NewMessagePa
 	if _, exists := r.byClientKey[ck]; exists {
 		return nil, model.ErrDuplicateMessage
 	}
-	params.Seq = r.committedSeq + 1
+	params.Seq = r.nextConvSeq(params.ConversationID.String())
 	msg, err := model.NewMessage(params)
 	if err != nil {
 		return nil, err
 	}
-	r.committedSeq = params.Seq
 	r.byID[msg.MsgID()] = msg
 	r.byClientKey[ck] = msg
 	r.savedEvents = append(r.savedEvents, msg.PullEvents()...)
 	return msg, nil
+}
+
+func (r *fakeRepo) AppendBatchWithOutbox(_ context.Context, convID model.ConversationID, items []outbound.BatchAppendItem) ([]*model.Message, error) {
+	r.batchCalls++
+	r.batchRuns = append(r.batchRuns, convID.String())
+	// Atomic duplicate check before mutating state (mirrors MongoDB tx rollback).
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		ck := r.clientKey(it.Params.SenderID, it.Params.ClientMsgID)
+		if _, exists := r.byClientKey[ck]; exists || seen[ck] {
+			return nil, model.ErrDuplicateMessage
+		}
+		seen[ck] = true
+	}
+	out := make([]*model.Message, len(items))
+	for i, it := range items {
+		p := it.Params
+		p.Seq = r.nextConvSeq(convID.String())
+		msg, err := model.NewMessage(p)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = msg
+		r.byID[msg.MsgID()] = msg
+		r.byClientKey[r.clientKey(p.SenderID, p.ClientMsgID)] = msg
+		r.savedEvents = append(r.savedEvents, msg.PullEvents()...)
+	}
+	return out, nil
 }
 
 func (r *fakeRepo) UpdateWithOutbox(_ context.Context, msg *model.Message, events []ddd.DomainEvent) error {
@@ -574,5 +659,306 @@ func TestSendMessageHandler_RichMediaVerification(t *testing.T) {
 	}
 	if len(verifier.calls) != callsBeforeText {
 		t.Fatalf("text message should not invoke MediaVerifier, calls grew from %d to %d", callsBeforeText, len(verifier.calls))
+	}
+}
+
+func TestSendMessageHandler_SkipsUpfrontFindOnNewMessageAndTxMode(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeRepo()
+	idemp := &fakeIdempStore{}
+	policy := &fakePolicy{}
+	notifier := &fakeNotifier{}
+	clock := ddd.NewFixedClock(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+
+	// nil seqAllocator exercises SEQ_ALLOCATOR_MODE=tx.
+	uc := command.NewSendMessageHandler(repo, nil, idemp, policy, notifier, &fakeIDGen{}, clock, nil)
+
+	res, err := uc.Execute(ctx, inbound.SendMessageCommand{
+		SenderID:    1001,
+		ClientMsgID: "new-tx-1",
+		ConvType:    model.ConvTypeSingle,
+		TargetID:    1002,
+		MsgType:     model.MsgTypeText,
+		Payload:     model.MessagePayload{Text: &model.TextBody{Content: "hello tx"}},
+	})
+	if err != nil || res.Seq != 1 || res.Deduplicated {
+		t.Fatalf("new tx send failed: res=%+v err=%v", res, err)
+	}
+	if repo.findClientCalls != 0 {
+		t.Fatalf("new allowed send should skip upfront FindByClientMsgID, got %d calls", repo.findClientCalls)
+	}
+
+	// Evict cache and retry while allowed -> unique index triggers fallback lookup.
+	idemp.data = nil
+	dup, err := uc.Execute(ctx, inbound.SendMessageCommand{
+		SenderID:    1001,
+		ClientMsgID: "new-tx-1",
+		ConvType:    model.ConvTypeSingle,
+		TargetID:    1002,
+		MsgType:     model.MsgTypeText,
+		Payload:     model.MessagePayload{Text: &model.TextBody{Content: "hello tx"}},
+	})
+	if err != nil || !dup.Deduplicated || dup.MsgID != res.MsgID || dup.Seq != 1 {
+		t.Fatalf("duplicate retry after cache eviction failed: dup=%+v err=%v", dup, err)
+	}
+	if repo.findClientCalls != 1 {
+		t.Fatalf("expected 1 fallback FindByClientMsgID on duplicate, got %d", repo.findClientCalls)
+	}
+
+	// Evict cache and block sender -> retry of committed message still recovers original ACK.
+	idemp.data = nil
+	policy.err = model.ErrSendForbidden
+	dupBlocked, err := uc.Execute(ctx, inbound.SendMessageCommand{
+		SenderID:    1001,
+		ClientMsgID: "new-tx-1",
+		ConvType:    model.ConvTypeSingle,
+		TargetID:    1002,
+		MsgType:     model.MsgTypeText,
+		Payload:     model.MessagePayload{Text: &model.TextBody{Content: "hello tx"}},
+	})
+	if err != nil || !dupBlocked.Deduplicated || dupBlocked.MsgID != res.MsgID || dupBlocked.Seq != 1 {
+		t.Fatalf("committed retry after policy block failed: res=%+v err=%v", dupBlocked, err)
+	}
+}
+
+func TestSendMessageHandler_ExecuteBatchSemantics(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeRepo()
+	idemp := &fakeIdempStore{}
+	notifier := &fakeNotifier{}
+	clock := ddd.NewFixedClock(time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC))
+
+	// Pre-commit two messages: one cached in Redis, one evicted from Redis (DB-only).
+	policy := &fakePolicy{}
+	uc := command.NewSendMessageHandler(repo, nil, idemp, policy, notifier, &fakeIDGen{}, clock, nil)
+	cachedFirst, err := uc.Execute(ctx, inbound.SendMessageCommand{
+		SenderID: 1001, ClientMsgID: "pre-cached", ConvType: model.ConvTypeSingle, TargetID: 1002,
+		MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: "c1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evictedFirst, err := uc.Execute(ctx, inbound.SendMessageCommand{
+		SenderID: 1001, ClientMsgID: "pre-evicted", ConvType: model.ConvTypeSingle, TargetID: 1002,
+		MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: "c2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(idemp.data, idemp.key(1001, "pre-evicted"))
+
+	// Policy rejects target 1003 but allows 1002 and 1004; pre-evicted is still allowed
+	// so it tests the AppendBatchWithOutbox -> ErrDuplicateMessage per-item fallback too.
+	policy.canSendFn = func(_ uint64, _ model.ConversationID, _ model.ConversationType, targetID uint64) (model.FanoutMode, error) {
+		if targetID == 1003 {
+			return model.FanoutModeUnspecified, model.ErrSendForbidden
+		}
+		return model.FanoutModeWrite, nil
+	}
+
+	makeItem := func(cid string, target uint64, text string) inbound.BatchSendItem {
+		return inbound.BatchSendItem{
+			Cmd: inbound.SendMessageCommand{
+				SenderID: 1001, ClientMsgID: cid, ConvType: model.ConvTypeSingle, TargetID: target,
+				MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: text}},
+			},
+			RequestID: cid,
+		}
+	}
+
+	// 1. Clean single-conversation batch: 3 new messages commit in ONE AppendBatchWithOutbox call.
+	notifierBefore := notifier.count.Load()
+	policyCallsBefore := policy.calls
+	out1 := uc.ExecuteBatch(ctx, []inbound.BatchSendItem{
+		makeItem("b1", 1002, "m1"),
+		makeItem("b2", 1002, "m2"),
+		makeItem("b3", 1002, "m3"),
+	})
+	if len(out1) != 3 || repo.batchCalls != 1 || notifier.count.Load() != notifierBefore+1 {
+		t.Fatalf("expected 1 batch commit & 1 notify: batchCalls=%d notifyDelta=%d", repo.batchCalls, notifier.count.Load()-notifierBefore)
+	}
+	if policy.calls-policyCallsBefore != 3 {
+		t.Fatalf("expected per-message policy check (3 calls), got %d", policy.calls-policyCallsBefore)
+	}
+	if idemp.getManyCalls != 1 || idemp.setManyCalls != 1 {
+		t.Fatalf("expected 1 GetMany and 1 SetMany, got get=%d set=%d", idemp.getManyCalls, idemp.setManyCalls)
+	}
+	for i, wantSeq := range []uint64{3, 4, 5} {
+		if out1[i].Err != nil || out1[i].Result == nil || out1[i].Result.Seq != wantSeq || out1[i].Result.Deduplicated {
+			t.Fatalf("batch1 item %d: got %+v, want seq=%d", i, out1[i], wantSeq)
+		}
+	}
+
+	// 2. Mixed batch: invalid payload, cached hit, forbidden new, DB duplicate triggering batch fallback,
+	// intra-batch duplicate, and cross-conversation causal runs [1002, 1004, 1002].
+	out2 := uc.ExecuteBatch(ctx, []inbound.BatchSendItem{
+		makeItem("bad-empty", 1002, ""),          // 0: invalid payload
+		makeItem("pre-cached", 1002, "c1"),       // 1: Redis cache hit
+		makeItem("blocked-new", 1003, "nope"),    // 2: policy forbidden
+		makeItem("b4", 1002, "m4"),               // 3: new (run 1 -> 1002, triggers fallback due to item 4)
+		makeItem("pre-evicted", 1002, "c2"),      // 4: uncached DB dup in same run
+		makeItem("b4", 1002, "m4-intra-dup"),     // 5: intra-batch dup of item 3
+		makeItem("other-conv", 1004, "m-other"),  // 6: different conv (run 2 -> 1004)
+		makeItem("b5", 1002, "m5"),               // 7: back to 1002 (run 3 -> 1002, seq after b4)
+	})
+	if !errors.Is(out2[0].Err, model.ErrTextEmpty) {
+		t.Fatalf("item 0: expected ErrTextEmpty, got %v", out2[0].Err)
+	}
+	if out2[1].Err != nil || !out2[1].Result.Deduplicated || out2[1].Result.MsgID != cachedFirst.MsgID {
+		t.Fatalf("item 1: expected cached hit, got %+v", out2[1])
+	}
+	if !errors.Is(out2[2].Err, model.ErrSendForbidden) {
+		t.Fatalf("item 2: expected ErrSendForbidden, got %v", out2[2].Err)
+	}
+	if out2[3].Err != nil || out2[3].Result.Seq != 6 || out2[3].Result.Deduplicated {
+		t.Fatalf("item 3: expected new seq=6, got %+v", out2[3])
+	}
+	if out2[4].Err != nil || !out2[4].Result.Deduplicated || out2[4].Result.MsgID != evictedFirst.MsgID || out2[4].Result.Seq != evictedFirst.Seq {
+		t.Fatalf("item 4: expected evicted DB dup fallback, got %+v", out2[4])
+	}
+	if out2[5].Err != nil || !out2[5].Result.Deduplicated || out2[5].Result.MsgID != out2[3].Result.MsgID || out2[5].Result.Seq != 6 {
+		t.Fatalf("item 5: expected intra-batch dup of item 3, got %+v", out2[5])
+	}
+	if out2[6].Err != nil || out2[6].Result.ConversationID != "c2c:1001_1004" || out2[6].Result.Seq != 1 {
+		t.Fatalf("item 6: expected conv 1001_1004 seq=1, got %+v", out2[6])
+	}
+	if out2[7].Err != nil || out2[7].Result.ConversationID != "c2c:1001_1002" || out2[7].Result.Seq != 7 {
+		t.Fatalf("item 7: expected conv 1001_1002 seq=7, got %+v", out2[7])
+	}
+}
+
+func TestSendMessageHandler_FailedFirstIntraBatchDuplicatePreservesOrder(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeRepo()
+	clock := ddd.NewFixedClock(time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC))
+
+	// First attempt on "m1" fails transiently, retry "m1" succeeds, followed by "m2".
+	// Causal order MUST commit m1 at seq=1 and m2 at seq=2.
+	attempts := 0
+	policy := &fakePolicy{
+		canSendFn: func(_ uint64, _ model.ConversationID, _ model.ConversationType, _ uint64) (model.FanoutMode, error) {
+			attempts++
+			if attempts == 1 {
+				return model.FanoutModeUnspecified, errors.New("transient relation timeout")
+			}
+			return model.FanoutModeWrite, nil
+		},
+	}
+	uc := command.NewSendMessageHandler(repo, nil, &fakeIdempStore{}, policy, &fakeNotifier{}, &fakeIDGen{}, clock, nil)
+
+	mk := func(cid, text string) inbound.BatchSendItem {
+		return inbound.BatchSendItem{
+			Cmd: inbound.SendMessageCommand{
+				SenderID: 1001, ClientMsgID: cid, ConvType: model.ConvTypeSingle, TargetID: 1002,
+				MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: text}},
+			},
+			RequestID: cid,
+		}
+	}
+
+	out := uc.ExecuteBatch(ctx, []inbound.BatchSendItem{
+		mk("m1", "first-attempt"),
+		mk("m1", "retry-attempt"),
+		mk("m2", "follow-up"),
+	})
+	if out[0].Err == nil || out[0].Result != nil {
+		t.Fatalf("item 0: expected transient error, got %+v", out[0])
+	}
+	if out[1].Err != nil || out[1].Result == nil || out[1].Result.Seq != 1 || out[1].Result.Deduplicated {
+		t.Fatalf("item 1 (retry m1): expected seq=1 before m2, got %+v", out[1])
+	}
+	if out[2].Err != nil || out[2].Result == nil || out[2].Result.Seq != 2 || out[2].Result.Deduplicated {
+		t.Fatalf("item 2 (m2): expected seq=2 after m1, got %+v", out[2])
+	}
+}
+
+func TestSendMessageHandler_BatchEdgeCasesAndSeqAllocatorFallback(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeRepo()
+	idemp := &fakeIdempStore{}
+	seqAlloc := &fakeSeqAllocator{}
+	policy := &fakePolicy{}
+	notifier := &fakeNotifier{}
+	clock := ddd.NewFixedClock(time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC))
+	verifier := &fakeMediaVerifier{readyIDs: map[string]bool{"med-ok": true}}
+
+	uc := command.NewSendMessageHandler(
+		repo, seqAlloc, idemp, policy, notifier, &fakeIDGen{}, clock, nil,
+		command.WithMediaVerifier(verifier),
+	)
+
+	// Commit one baseline message, then evict Redis cache.
+	committed, err := uc.Execute(ctx, inbound.SendMessageCommand{
+		SenderID: 1001, ClientMsgID: "already-sent", ConvType: model.ConvTypeSingle, TargetID: 1002,
+		MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: "committed"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idemp.data = nil
+
+	// 1. Unary Redis outage on seqAllocator still recovers committed retry from MongoDB.
+	seqAlloc.err = errors.New("redis connection refused")
+	recov, err := uc.Execute(ctx, inbound.SendMessageCommand{
+		SenderID: 1001, ClientMsgID: "already-sent", ConvType: model.ConvTypeSingle, TargetID: 1002,
+		MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: "committed"}},
+	})
+	if err != nil || !recov.Deduplicated || recov.MsgID != committed.MsgID || recov.Seq != committed.Seq {
+		t.Fatalf("expected DB recovery when seqAllocator fails on committed retry: res=%+v err=%v", recov, err)
+	}
+	seqAlloc.err = nil
+
+	// 2. Batch with GetMany error + policy-revoked committed retry + ready/unready media.
+	idemp.data = nil
+	idemp.getManyErr = errors.New("redis mget timeout")
+	policy.canSendFn = func(_ uint64, _ model.ConversationID, _ model.ConversationType, targetID uint64) (model.FanoutMode, error) {
+		if targetID == 1002 {
+			return model.FanoutModeUnspecified, model.ErrSendForbidden
+		}
+		return model.FanoutModeWrite, nil
+	}
+	out := uc.ExecuteBatch(ctx, []inbound.BatchSendItem{
+		{
+			Cmd: inbound.SendMessageCommand{
+				SenderID: 1001, ClientMsgID: "already-sent", ConvType: model.ConvTypeSingle, TargetID: 1002,
+				MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: "committed"}},
+			},
+		},
+		{
+			Cmd: inbound.SendMessageCommand{
+				SenderID: 1001, ClientMsgID: "img-unready", ConvType: model.ConvTypeSingle, TargetID: 1005,
+				MsgType: model.MsgTypeImage,
+				Payload: model.MessagePayload{Image: &model.ImageBody{MediaID: "med-pending", Width: 100, Height: 100, MimeType: "image/png", SizeBytes: 10}},
+			},
+		},
+		{
+			Cmd: inbound.SendMessageCommand{
+				SenderID: 1001, ClientMsgID: "img-ready", ConvType: model.ConvTypeSingle, TargetID: 1005,
+				MsgType: model.MsgTypeImage,
+				Payload: model.MessagePayload{Image: &model.ImageBody{MediaID: "med-ok", Width: 100, Height: 100, MimeType: "image/png", SizeBytes: 10}},
+			},
+		},
+	})
+	if out[0].Err != nil || !out[0].Result.Deduplicated || out[0].Result.MsgID != committed.MsgID {
+		t.Fatalf("batch policy-revoked retry failed: %+v", out[0])
+	}
+	if !errors.Is(out[1].Err, model.ErrInvalidPayload) {
+		t.Fatalf("batch unready media: expected ErrInvalidPayload, got %+v", out[1])
+	}
+	if out[2].Err != nil || out[2].Result == nil || out[2].Result.Seq != 1 {
+		t.Fatalf("batch ready media failed: %+v", out[2])
+	}
+
+	// 3. Canceled context aborts remaining batch items immediately.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	canceledOut := uc.ExecuteBatch(canceledCtx, []inbound.BatchSendItem{
+		{Cmd: inbound.SendMessageCommand{SenderID: 1001, ClientMsgID: "c1", ConvType: model.ConvTypeSingle, TargetID: 1005, MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: "x"}}}},
+		{Cmd: inbound.SendMessageCommand{SenderID: 1001, ClientMsgID: "c2", ConvType: model.ConvTypeSingle, TargetID: 1005, MsgType: model.MsgTypeText, Payload: model.MessagePayload{Text: &model.TextBody{Content: "y"}}}},
+	})
+	for i, o := range canceledOut {
+		if !errors.Is(o.Err, context.Canceled) {
+			t.Fatalf("canceled item %d: got %+v, want context.Canceled", i, o)
+		}
 	}
 }

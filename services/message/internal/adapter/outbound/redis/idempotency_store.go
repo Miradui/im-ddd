@@ -17,8 +17,11 @@ const (
 	defaultIdempTTL = 10 * time.Minute
 )
 
-// Compile-time port conformance assertion.
-var _ outbound.IdempotencyStore = (*IdempotencyStore)(nil)
+// Compile-time port conformance assertions.
+var (
+	_ outbound.IdempotencyStore      = (*IdempotencyStore)(nil)
+	_ outbound.BatchIdempotencyStore = (*IdempotencyStore)(nil)
+)
 
 type idempotencyCacheValue struct {
 	MsgID          uint64 `json:"msg_id"`
@@ -89,6 +92,85 @@ func (s *IdempotencyStore) Set(ctx context.Context, senderID uint64, clientMsgID
 	}
 	if err := s.client.Set(ctx, key, data, s.ttl).Err(); err != nil {
 		return fmt.Errorf("redis idempotency store: set %s: %w", key, err)
+	}
+	return nil
+}
+
+// GetMany fetches cached send acknowledgments for all keys in a single Redis MGET round-trip.
+// Missing or unreadable entries are returned as nil at their corresponding index.
+func (s *IdempotencyStore) GetMany(ctx context.Context, keys []outbound.IdempotencyKey) ([]*outbound.IdempotencyRecord, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if s == nil || s.client == nil {
+		return nil, errors.New("redis idempotency store: nil client")
+	}
+
+	redisKeys := make([]string, len(keys))
+	for i, k := range keys {
+		redisKeys[i] = formatIdempKey(k.SenderID, k.ClientMsgID)
+	}
+	rawVals, err := s.client.MGet(ctx, redisKeys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis idempotency store: mget (%d keys): %w", len(keys), err)
+	}
+
+	out := make([]*outbound.IdempotencyRecord, len(keys))
+	for i, raw := range rawVals {
+		if i >= len(out) || raw == nil {
+			continue
+		}
+		var b []byte
+		switch v := raw.(type) {
+		case string:
+			b = []byte(v)
+		case []byte:
+			b = v
+		default:
+			continue
+		}
+		var val idempotencyCacheValue
+		if err := json.Unmarshal(b, &val); err != nil {
+			continue
+		}
+		out[i] = &outbound.IdempotencyRecord{
+			MsgID:          val.MsgID,
+			ConversationID: val.ConversationID,
+			Seq:            val.Seq,
+			ServerTsMs:     val.ServerTsMs,
+		}
+	}
+	return out, nil
+}
+
+// SetMany stores multiple send acknowledgments in a single Redis pipeline round-trip.
+func (s *IdempotencyStore) SetMany(ctx context.Context, entries []outbound.IdempotencyEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if s == nil || s.client == nil {
+		return errors.New("redis idempotency store: nil client")
+	}
+	if len(entries) == 1 {
+		return s.Set(ctx, entries[0].SenderID, entries[0].ClientMsgID, entries[0].Record)
+	}
+
+	pipe := s.client.Pipeline()
+	for _, entry := range entries {
+		key := formatIdempKey(entry.SenderID, entry.ClientMsgID)
+		data, err := json.Marshal(idempotencyCacheValue{
+			MsgID:          entry.Record.MsgID,
+			ConversationID: entry.Record.ConversationID,
+			Seq:            entry.Record.Seq,
+			ServerTsMs:     entry.Record.ServerTsMs,
+		})
+		if err != nil {
+			return fmt.Errorf("redis idempotency store: marshal %s: %w", key, err)
+		}
+		pipe.Set(ctx, key, data, s.ttl)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("redis idempotency store: pipeline set (%d entries): %w", len(entries), err)
 	}
 	return nil
 }

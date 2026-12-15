@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	MessageService_SendMessage_FullMethodName         = "/im.message.v1.MessageService/SendMessage"
+	MessageService_SendMessageBatch_FullMethodName    = "/im.message.v1.MessageService/SendMessageBatch"
 	MessageService_RecallMessage_FullMethodName       = "/im.message.v1.MessageService/RecallMessage"
 	MessageService_SyncMessagesByRange_FullMethodName = "/im.message.v1.MessageService/SyncMessagesByRange"
 	MessageService_GetMessagesByIDs_FullMethodName    = "/im.message.v1.MessageService/GetMessagesByIDs"
@@ -30,6 +31,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type MessageServiceClient interface {
 	SendMessage(ctx context.Context, in *SendMessageRequest, opts ...grpc.CallOption) (*SendMessageResponse, error)
+	SendMessageBatch(ctx context.Context, in *SendMessageBatchRequest, opts ...grpc.CallOption) (*SendMessageBatchResponse, error)
 	RecallMessage(ctx context.Context, in *RecallMessageRequest, opts ...grpc.CallOption) (*RecallMessageResponse, error)
 	SyncMessagesByRange(ctx context.Context, in *SyncMessagesByRangeRequest, opts ...grpc.CallOption) (*SyncMessagesByRangeResponse, error)
 	GetMessagesByIDs(ctx context.Context, in *GetMessagesByIDsRequest, opts ...grpc.CallOption) (*GetMessagesByIDsResponse, error)
@@ -47,6 +49,16 @@ func (c *messageServiceClient) SendMessage(ctx context.Context, in *SendMessageR
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SendMessageResponse)
 	err := c.cc.Invoke(ctx, MessageService_SendMessage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *messageServiceClient) SendMessageBatch(ctx context.Context, in *SendMessageBatchRequest, opts ...grpc.CallOption) (*SendMessageBatchResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SendMessageBatchResponse)
+	err := c.cc.Invoke(ctx, MessageService_SendMessageBatch_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +100,7 @@ func (c *messageServiceClient) GetMessagesByIDs(ctx context.Context, in *GetMess
 // for forward compatibility.
 type MessageServiceServer interface {
 	SendMessage(context.Context, *SendMessageRequest) (*SendMessageResponse, error)
+	SendMessageBatch(context.Context, *SendMessageBatchRequest) (*SendMessageBatchResponse, error)
 	RecallMessage(context.Context, *RecallMessageRequest) (*RecallMessageResponse, error)
 	SyncMessagesByRange(context.Context, *SyncMessagesByRangeRequest) (*SyncMessagesByRangeResponse, error)
 	GetMessagesByIDs(context.Context, *GetMessagesByIDsRequest) (*GetMessagesByIDsResponse, error)
@@ -103,6 +116,9 @@ type UnimplementedMessageServiceServer struct{}
 
 func (UnimplementedMessageServiceServer) SendMessage(context.Context, *SendMessageRequest) (*SendMessageResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SendMessage not implemented")
+}
+func (UnimplementedMessageServiceServer) SendMessageBatch(context.Context, *SendMessageBatchRequest) (*SendMessageBatchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SendMessageBatch not implemented")
 }
 func (UnimplementedMessageServiceServer) RecallMessage(context.Context, *RecallMessageRequest) (*RecallMessageResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RecallMessage not implemented")
@@ -148,6 +164,24 @@ func _MessageService_SendMessage_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MessageServiceServer).SendMessage(ctx, req.(*SendMessageRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MessageService_SendMessageBatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SendMessageBatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MessageServiceServer).SendMessageBatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MessageService_SendMessageBatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MessageServiceServer).SendMessageBatch(ctx, req.(*SendMessageBatchRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -216,6 +250,10 @@ var MessageService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SendMessage",
 			Handler:    _MessageService_SendMessage_Handler,
+		},
+		{
+			MethodName: "SendMessageBatch",
+			Handler:    _MessageService_SendMessageBatch_Handler,
 		},
 		{
 			MethodName: "RecallMessage",

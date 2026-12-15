@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file message/v1/message.proto.
  */
 export const file_message_v1_message: GenFile = /*@__PURE__*/
-  fileDesc("ChhtZXNzYWdlL3YxL21lc3NhZ2UucHJvdG8SDWltLm1lc3NhZ2UudjEikwIKElNlbmRNZXNzYWdlUmVxdWVzdBIRCglzZW5kZXJfaWQYASABKAQSFQoNY2xpZW50X21zZ19pZBgCIAEoCRIXCg9jb252ZXJzYXRpb25faWQYAyABKAkSMQoJY29udl90eXBlGAQgASgOMh4uaW0uY29tbW9uLnYxLkNvbnZlcnNhdGlvblR5cGUSEQoJdGFyZ2V0X2lkGAUgASgEEisKCG1zZ190eXBlGAYgASgOMhkuaW0uY29tbW9uLnYxLk1lc3NhZ2VUeXBlEi0KB3BheWxvYWQYByABKAsyHC5pbS5jb21tb24udjEuTWVzc2FnZVBheWxvYWQSGAoQc291cmNlX2RldmljZV9pZBgIIAEoCSJ3ChNTZW5kTWVzc2FnZVJlc3BvbnNlEg4KBm1zZ19pZBgBIAEoBBIXCg9jb252ZXJzYXRpb25faWQYAiABKAkSCwoDc2VxGAMgASgEEhQKDHNlcnZlcl90c19tcxgEIAEoAxIUCgxkZWR1cGxpY2F0ZWQYBSABKAgiOwoUUmVjYWxsTWVzc2FnZVJlcXVlc3QSEwoLb3BlcmF0b3JfaWQYASABKAQSDgoGbXNnX2lkGAIgASgEIjsKFVJlY2FsbE1lc3NhZ2VSZXNwb25zZRIKCgJvaxgBIAEoCBIWCg5yZWNhbGxlZF9hdF9tcxgCIAEoAyJ3ChpTeW5jTWVzc2FnZXNCeVJhbmdlUmVxdWVzdBIPCgd1c2VyX2lkGAEgASgEEhcKD2NvbnZlcnNhdGlvbl9pZBgCIAEoCRIQCghmcm9tX3NlcRgDIAEoBBIOCgZ0b19zZXEYBCABKAQSDQoFbGltaXQYBSABKA0iXAobU3luY01lc3NhZ2VzQnlSYW5nZVJlc3BvbnNlEisKCG1lc3NhZ2VzGAEgAygLMhkuaW0uY29tbW9uLnYxLk1lc3NhZ2VJdGVtEhAKCGhhc19tb3JlGAIgASgIIioKF0dldE1lc3NhZ2VzQnlJRHNSZXF1ZXN0Eg8KB21zZ19pZHMYASADKAQiRwoYR2V0TWVzc2FnZXNCeUlEc1Jlc3BvbnNlEisKCG1lc3NhZ2VzGAEgAygLMhkuaW0uY29tbW9uLnYxLk1lc3NhZ2VJdGVtMpUDCg5NZXNzYWdlU2VydmljZRJUCgtTZW5kTWVzc2FnZRIhLmltLm1lc3NhZ2UudjEuU2VuZE1lc3NhZ2VSZXF1ZXN0GiIuaW0ubWVzc2FnZS52MS5TZW5kTWVzc2FnZVJlc3BvbnNlEloKDVJlY2FsbE1lc3NhZ2USIy5pbS5tZXNzYWdlLnYxLlJlY2FsbE1lc3NhZ2VSZXF1ZXN0GiQuaW0ubWVzc2FnZS52MS5SZWNhbGxNZXNzYWdlUmVzcG9uc2USbAoTU3luY01lc3NhZ2VzQnlSYW5nZRIpLmltLm1lc3NhZ2UudjEuU3luY01lc3NhZ2VzQnlSYW5nZVJlcXVlc3QaKi5pbS5tZXNzYWdlLnYxLlN5bmNNZXNzYWdlc0J5UmFuZ2VSZXNwb25zZRJjChBHZXRNZXNzYWdlc0J5SURzEiYuaW0ubWVzc2FnZS52MS5HZXRNZXNzYWdlc0J5SURzUmVxdWVzdBonLmltLm1lc3NhZ2UudjEuR2V0TWVzc2FnZXNCeUlEc1Jlc3BvbnNlQq4BChFjb20uaW0ubWVzc2FnZS52MUIMTWVzc2FnZVByb3RvUAFaNWdpdGh1Yi5jb20vaHhmL2ltLWRkZC9hcGkvZ2VuL2dvL21lc3NhZ2UvdjE7bWVzc2FnZXYxogIDSU1YqgINSW0uTWVzc2FnZS5WMcoCDUltXE1lc3NhZ2VcVjHiAhlJbVxNZXNzYWdlXFYxXEdQQk1ldGFkYXRh6gIPSW06Ok1lc3NhZ2U6OlYxYgZwcm90bzM", [file_common_v1_types]);
+  fileDesc("ChhtZXNzYWdlL3YxL21lc3NhZ2UucHJvdG8SDWltLm1lc3NhZ2UudjEikwIKElNlbmRNZXNzYWdlUmVxdWVzdBIRCglzZW5kZXJfaWQYASABKAQSFQoNY2xpZW50X21zZ19pZBgCIAEoCRIXCg9jb252ZXJzYXRpb25faWQYAyABKAkSMQoJY29udl90eXBlGAQgASgOMh4uaW0uY29tbW9uLnYxLkNvbnZlcnNhdGlvblR5cGUSEQoJdGFyZ2V0X2lkGAUgASgEEisKCG1zZ190eXBlGAYgASgOMhkuaW0uY29tbW9uLnYxLk1lc3NhZ2VUeXBlEi0KB3BheWxvYWQYByABKAsyHC5pbS5jb21tb24udjEuTWVzc2FnZVBheWxvYWQSGAoQc291cmNlX2RldmljZV9pZBgIIAEoCSJ3ChNTZW5kTWVzc2FnZVJlc3BvbnNlEg4KBm1zZ19pZBgBIAEoBBIXCg9jb252ZXJzYXRpb25faWQYAiABKAkSCwoDc2VxGAMgASgEEhQKDHNlcnZlcl90c19tcxgEIAEoAxIUCgxkZWR1cGxpY2F0ZWQYBSABKAgicwoUU2VuZE1lc3NhZ2VCYXRjaEl0ZW0SMgoHcmVxdWVzdBgBIAEoCzIhLmltLm1lc3NhZ2UudjEuU2VuZE1lc3NhZ2VSZXF1ZXN0EhMKC3RyYWNlcGFyZW50GAIgASgJEhIKCnJlcXVlc3RfaWQYAyABKAkiTQoXU2VuZE1lc3NhZ2VCYXRjaFJlcXVlc3QSMgoFaXRlbXMYASADKAsyIy5pbS5tZXNzYWdlLnYxLlNlbmRNZXNzYWdlQmF0Y2hJdGVtIngKGlNlbmRNZXNzYWdlQmF0Y2hJdGVtUmVzdWx0EjQKCHJlc3BvbnNlGAEgASgLMiIuaW0ubWVzc2FnZS52MS5TZW5kTWVzc2FnZVJlc3BvbnNlEhEKCWdycGNfY29kZRgCIAEoDRIRCgllcnJvcl9tc2cYAyABKAkiVgoYU2VuZE1lc3NhZ2VCYXRjaFJlc3BvbnNlEjoKB3Jlc3VsdHMYASADKAsyKS5pbS5tZXNzYWdlLnYxLlNlbmRNZXNzYWdlQmF0Y2hJdGVtUmVzdWx0IjsKFFJlY2FsbE1lc3NhZ2VSZXF1ZXN0EhMKC29wZXJhdG9yX2lkGAEgASgEEg4KBm1zZ19pZBgCIAEoBCI7ChVSZWNhbGxNZXNzYWdlUmVzcG9uc2USCgoCb2sYASABKAgSFgoOcmVjYWxsZWRfYXRfbXMYAiABKAMidwoaU3luY01lc3NhZ2VzQnlSYW5nZVJlcXVlc3QSDwoHdXNlcl9pZBgBIAEoBBIXCg9jb252ZXJzYXRpb25faWQYAiABKAkSEAoIZnJvbV9zZXEYAyABKAQSDgoGdG9fc2VxGAQgASgEEg0KBWxpbWl0GAUgASgNIlwKG1N5bmNNZXNzYWdlc0J5UmFuZ2VSZXNwb25zZRIrCghtZXNzYWdlcxgBIAMoCzIZLmltLmNvbW1vbi52MS5NZXNzYWdlSXRlbRIQCghoYXNfbW9yZRgCIAEoCCIqChdHZXRNZXNzYWdlc0J5SURzUmVxdWVzdBIPCgdtc2dfaWRzGAEgAygEIkcKGEdldE1lc3NhZ2VzQnlJRHNSZXNwb25zZRIrCghtZXNzYWdlcxgBIAMoCzIZLmltLmNvbW1vbi52MS5NZXNzYWdlSXRlbTL6AwoOTWVzc2FnZVNlcnZpY2USVAoLU2VuZE1lc3NhZ2USIS5pbS5tZXNzYWdlLnYxLlNlbmRNZXNzYWdlUmVxdWVzdBoiLmltLm1lc3NhZ2UudjEuU2VuZE1lc3NhZ2VSZXNwb25zZRJjChBTZW5kTWVzc2FnZUJhdGNoEiYuaW0ubWVzc2FnZS52MS5TZW5kTWVzc2FnZUJhdGNoUmVxdWVzdBonLmltLm1lc3NhZ2UudjEuU2VuZE1lc3NhZ2VCYXRjaFJlc3BvbnNlEloKDVJlY2FsbE1lc3NhZ2USIy5pbS5tZXNzYWdlLnYxLlJlY2FsbE1lc3NhZ2VSZXF1ZXN0GiQuaW0ubWVzc2FnZS52MS5SZWNhbGxNZXNzYWdlUmVzcG9uc2USbAoTU3luY01lc3NhZ2VzQnlSYW5nZRIpLmltLm1lc3NhZ2UudjEuU3luY01lc3NhZ2VzQnlSYW5nZVJlcXVlc3QaKi5pbS5tZXNzYWdlLnYxLlN5bmNNZXNzYWdlc0J5UmFuZ2VSZXNwb25zZRJjChBHZXRNZXNzYWdlc0J5SURzEiYuaW0ubWVzc2FnZS52MS5HZXRNZXNzYWdlc0J5SURzUmVxdWVzdBonLmltLm1lc3NhZ2UudjEuR2V0TWVzc2FnZXNCeUlEc1Jlc3BvbnNlQq4BChFjb20uaW0ubWVzc2FnZS52MUIMTWVzc2FnZVByb3RvUAFaNWdpdGh1Yi5jb20vaHhmL2ltLWRkZC9hcGkvZ2VuL2dvL21lc3NhZ2UvdjE7bWVzc2FnZXYxogIDSU1YqgINSW0uTWVzc2FnZS5WMcoCDUltXE1lc3NhZ2VcVjHiAhlJbVxNZXNzYWdlXFYxXEdQQk1ldGFkYXRh6gIPSW06Ok1lc3NhZ2U6OlYxYgZwcm90bzM", [file_common_v1_types]);
 
 /**
  * @generated from message im.message.v1.SendMessageRequest
@@ -104,6 +104,94 @@ export const SendMessageResponseSchema: GenMessage<SendMessageResponse> = /*@__P
   messageDesc(file_message_v1_message, 1);
 
 /**
+ * @generated from message im.message.v1.SendMessageBatchItem
+ */
+export type SendMessageBatchItem = Message<"im.message.v1.SendMessageBatchItem"> & {
+  /**
+   * @generated from field: im.message.v1.SendMessageRequest request = 1;
+   */
+  request?: SendMessageRequest | undefined;
+
+  /**
+   * @generated from field: string traceparent = 2;
+   */
+  traceparent: string;
+
+  /**
+   * @generated from field: string request_id = 3;
+   */
+  requestId: string;
+};
+
+/**
+ * Describes the message im.message.v1.SendMessageBatchItem.
+ * Use `create(SendMessageBatchItemSchema)` to create a new message.
+ */
+export const SendMessageBatchItemSchema: GenMessage<SendMessageBatchItem> = /*@__PURE__*/
+  messageDesc(file_message_v1_message, 2);
+
+/**
+ * @generated from message im.message.v1.SendMessageBatchRequest
+ */
+export type SendMessageBatchRequest = Message<"im.message.v1.SendMessageBatchRequest"> & {
+  /**
+   * @generated from field: repeated im.message.v1.SendMessageBatchItem items = 1;
+   */
+  items: SendMessageBatchItem[];
+};
+
+/**
+ * Describes the message im.message.v1.SendMessageBatchRequest.
+ * Use `create(SendMessageBatchRequestSchema)` to create a new message.
+ */
+export const SendMessageBatchRequestSchema: GenMessage<SendMessageBatchRequest> = /*@__PURE__*/
+  messageDesc(file_message_v1_message, 3);
+
+/**
+ * @generated from message im.message.v1.SendMessageBatchItemResult
+ */
+export type SendMessageBatchItemResult = Message<"im.message.v1.SendMessageBatchItemResult"> & {
+  /**
+   * @generated from field: im.message.v1.SendMessageResponse response = 1;
+   */
+  response?: SendMessageResponse | undefined;
+
+  /**
+   * @generated from field: uint32 grpc_code = 2;
+   */
+  grpcCode: number;
+
+  /**
+   * @generated from field: string error_msg = 3;
+   */
+  errorMsg: string;
+};
+
+/**
+ * Describes the message im.message.v1.SendMessageBatchItemResult.
+ * Use `create(SendMessageBatchItemResultSchema)` to create a new message.
+ */
+export const SendMessageBatchItemResultSchema: GenMessage<SendMessageBatchItemResult> = /*@__PURE__*/
+  messageDesc(file_message_v1_message, 4);
+
+/**
+ * @generated from message im.message.v1.SendMessageBatchResponse
+ */
+export type SendMessageBatchResponse = Message<"im.message.v1.SendMessageBatchResponse"> & {
+  /**
+   * @generated from field: repeated im.message.v1.SendMessageBatchItemResult results = 1;
+   */
+  results: SendMessageBatchItemResult[];
+};
+
+/**
+ * Describes the message im.message.v1.SendMessageBatchResponse.
+ * Use `create(SendMessageBatchResponseSchema)` to create a new message.
+ */
+export const SendMessageBatchResponseSchema: GenMessage<SendMessageBatchResponse> = /*@__PURE__*/
+  messageDesc(file_message_v1_message, 5);
+
+/**
  * @generated from message im.message.v1.RecallMessageRequest
  */
 export type RecallMessageRequest = Message<"im.message.v1.RecallMessageRequest"> & {
@@ -123,7 +211,7 @@ export type RecallMessageRequest = Message<"im.message.v1.RecallMessageRequest">
  * Use `create(RecallMessageRequestSchema)` to create a new message.
  */
 export const RecallMessageRequestSchema: GenMessage<RecallMessageRequest> = /*@__PURE__*/
-  messageDesc(file_message_v1_message, 2);
+  messageDesc(file_message_v1_message, 6);
 
 /**
  * @generated from message im.message.v1.RecallMessageResponse
@@ -145,7 +233,7 @@ export type RecallMessageResponse = Message<"im.message.v1.RecallMessageResponse
  * Use `create(RecallMessageResponseSchema)` to create a new message.
  */
 export const RecallMessageResponseSchema: GenMessage<RecallMessageResponse> = /*@__PURE__*/
-  messageDesc(file_message_v1_message, 3);
+  messageDesc(file_message_v1_message, 7);
 
 /**
  * @generated from message im.message.v1.SyncMessagesByRangeRequest
@@ -188,7 +276,7 @@ export type SyncMessagesByRangeRequest = Message<"im.message.v1.SyncMessagesByRa
  * Use `create(SyncMessagesByRangeRequestSchema)` to create a new message.
  */
 export const SyncMessagesByRangeRequestSchema: GenMessage<SyncMessagesByRangeRequest> = /*@__PURE__*/
-  messageDesc(file_message_v1_message, 4);
+  messageDesc(file_message_v1_message, 8);
 
 /**
  * @generated from message im.message.v1.SyncMessagesByRangeResponse
@@ -210,7 +298,7 @@ export type SyncMessagesByRangeResponse = Message<"im.message.v1.SyncMessagesByR
  * Use `create(SyncMessagesByRangeResponseSchema)` to create a new message.
  */
 export const SyncMessagesByRangeResponseSchema: GenMessage<SyncMessagesByRangeResponse> = /*@__PURE__*/
-  messageDesc(file_message_v1_message, 5);
+  messageDesc(file_message_v1_message, 9);
 
 /**
  * @generated from message im.message.v1.GetMessagesByIDsRequest
@@ -227,7 +315,7 @@ export type GetMessagesByIDsRequest = Message<"im.message.v1.GetMessagesByIDsReq
  * Use `create(GetMessagesByIDsRequestSchema)` to create a new message.
  */
 export const GetMessagesByIDsRequestSchema: GenMessage<GetMessagesByIDsRequest> = /*@__PURE__*/
-  messageDesc(file_message_v1_message, 6);
+  messageDesc(file_message_v1_message, 10);
 
 /**
  * @generated from message im.message.v1.GetMessagesByIDsResponse
@@ -244,7 +332,7 @@ export type GetMessagesByIDsResponse = Message<"im.message.v1.GetMessagesByIDsRe
  * Use `create(GetMessagesByIDsResponseSchema)` to create a new message.
  */
 export const GetMessagesByIDsResponseSchema: GenMessage<GetMessagesByIDsResponse> = /*@__PURE__*/
-  messageDesc(file_message_v1_message, 7);
+  messageDesc(file_message_v1_message, 11);
 
 /**
  * @generated from service im.message.v1.MessageService
@@ -257,6 +345,14 @@ export const MessageService: GenService<{
     methodKind: "unary";
     input: typeof SendMessageRequestSchema;
     output: typeof SendMessageResponseSchema;
+  },
+  /**
+   * @generated from rpc im.message.v1.MessageService.SendMessageBatch
+   */
+  sendMessageBatch: {
+    methodKind: "unary";
+    input: typeof SendMessageBatchRequestSchema;
+    output: typeof SendMessageBatchResponseSchema;
   },
   /**
    * @generated from rpc im.message.v1.MessageService.RecallMessage

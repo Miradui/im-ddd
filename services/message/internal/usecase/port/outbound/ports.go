@@ -49,10 +49,37 @@ type IdempotencyRecord struct {
 	ServerTsMs     int64
 }
 
+// IdempotencyKey identifies a cached acknowledgment entry by sender and client message ID.
+type IdempotencyKey struct {
+	SenderID    uint64
+	ClientMsgID string
+}
+
+// IdempotencyEntry pairs an IdempotencyKey with its committed IdempotencyRecord.
+type IdempotencyEntry struct {
+	SenderID    uint64
+	ClientMsgID string
+	Record      IdempotencyRecord
+}
+
 // IdempotencyStore caches recent (sender_id, client_msg_id) send acknowledgments for fast deduplication.
 type IdempotencyStore interface {
 	Get(ctx context.Context, senderID uint64, clientMsgID string) (*IdempotencyRecord, bool, error)
 	Set(ctx context.Context, senderID uint64, clientMsgID string, rec IdempotencyRecord) error
+}
+
+// BatchIdempotencyStore is an optional batch extension for IdempotencyStore implementations.
+type BatchIdempotencyStore interface {
+	GetMany(ctx context.Context, keys []IdempotencyKey) ([]*IdempotencyRecord, error)
+	SetMany(ctx context.Context, entries []IdempotencyEntry) error
+}
+
+// BatchAppendItem bundles one message's persistence parameters with per-item trace metadata
+// so each outbox record keeps its own W3C traceparent when committed in a batch transaction.
+type BatchAppendItem struct {
+	Params      model.NewMessageParams
+	Traceparent string
+	TraceID     string
 }
 
 // MessageRepository persists Message aggregates atomically alongside their outbox events.
@@ -62,6 +89,11 @@ type MessageRepository interface {
 	// AppendWithOutbox commits the next contiguous seq and returns the resulting aggregate.
 	AppendWithOutbox(ctx context.Context, params model.NewMessageParams) (*model.Message, error)
 	UpdateWithOutbox(ctx context.Context, msg *model.Message, events []ddd.DomainEvent) error
+}
+
+// BatchMessageRepository is an optional batch extension for atomic same-conversation appends.
+type BatchMessageRepository interface {
+	AppendBatchWithOutbox(ctx context.Context, convID model.ConversationID, items []BatchAppendItem) ([]*model.Message, error)
 }
 
 // MessageRecord is the CQRS read-side storage record returned by MessageQueryStore.
