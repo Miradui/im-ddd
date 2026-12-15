@@ -100,7 +100,7 @@ For cross-service flows, gateway routing, fanout, or recovery changes, also run 
 # Three members must retain the previous mode in both directions.
 SEQ_ALLOCATOR_MODE=segment SEQ_SEGMENT_STEP=20 \
 GROUP_READ_FANOUT_THRESHOLD=3 GROUP_WRITE_FANOUT_HYSTERESIS=3 \
-GATEWAY_CHAOS_ENABLED=true make m1-up
+GATEWAY_CHAOS_ENABLED=true DELIVERY_PARTITION_WORKERS=4 make m1-up
 
 # End-to-end M1–M5 suite, including two group fanout round trips
 make e2e
@@ -116,7 +116,9 @@ M5_KAFKA_BROKER=127.0.0.1:19092 go test -race -tags=integration -count=1 -v -run
 make chaos
 ```
 
-The [Kafka recovery runbook](docs/architecture/10-kafka-recovery.md) covers offset commits, failure injection and safe per-group replay. A missing `M5_KAFKA_BROKER` skips the Kafka integration tests locally; Reliability CI treats skips as failures.
+The distributed suite uses four delivery workers, matching Reliability CI. Check `partition_workers` in `.run/logs/delivery-svc.log` after startup. The default is one; changing it requires restarting `delivery-svc`. See the [delivery benchmark](docs/architecture/12-delivery-performance.md) for the comparison and downstream concurrency costs.
+
+The [Kafka recovery runbook](docs/architecture/10-kafka-recovery.md) covers offset commits, failure injection and safe per-group replay. A missing `M5_KAFKA_BROKER` skips the Kafka integration tests locally; Reliability CI requires all four scenarios and rejects skips.
 
 ## Commit & Pull Request Conventions
 

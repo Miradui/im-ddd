@@ -223,7 +223,7 @@ npm run test:e2e
 ```bash
 SEQ_ALLOCATOR_MODE=segment SEQ_SEGMENT_STEP=20 \
 GROUP_READ_FANOUT_THRESHOLD=3 GROUP_WRITE_FANOUT_HYSTERESIS=3 \
-GATEWAY_CHAOS_ENABLED=true ./scripts/dev-m1.sh up
+GATEWAY_CHAOS_ENABLED=true DELIVERY_PARTITION_WORKERS=4 ./scripts/dev-m1.sh up
 
 make e2e      # 6 项，含群扩散往返切换、SIGKILL gateway-1、etcd 摘除与 gw-2 补拉
 make chaos    # CLI 4 项分布式混沌演练清单（跨网关 / 并发幂等 / 服务端丢包补拉 / 断线切换）
@@ -231,7 +231,7 @@ make chaos    # CLI 4 项分布式混沌演练清单（跨网关 / 并发幂等 
 
 ### 4. 本地实机压测基准（`cli-bench`，M5 调整前的历史样本）
 
-当前版本的结果见 [M6.1 跨网关性能报告](docs/architecture/11-outbox-performance.md)。压测分别报告 ACK 和接收完成吞吐、重复帧与异常帧。升级消息服务前先停旧版 Relay，避免两版同时处理同一批租约。
+当前结果见 [M6.2 投递分区并发与 ACK 诊断](docs/architecture/12-delivery-performance.md)。投递服务默认串行；上面的测试集群显式开启四路并发。压测分别报告 ACK 和接收完成吞吐、重复帧与异常帧。升级消息服务前先停旧版 Relay，避免两版同时处理同一批[批量发布租约](docs/architecture/11-outbox-performance.md)。
 
 ```bash
 go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
@@ -260,6 +260,7 @@ go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 9. [09. Web 消息重试与离线恢复](docs/architecture/09-web-recovery.md)
 10. [10. Kafka 消费失败、死信与定向重放](docs/architecture/10-kafka-recovery.md)
 11. [11. 跨网关性能复测与 Outbox 批量发布](docs/architecture/11-outbox-performance.md)
+12. [12. 投递分区并发与 ACK 等待诊断](docs/architecture/12-delivery-performance.md)
 
 ---
 

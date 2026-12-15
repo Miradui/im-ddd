@@ -4,6 +4,8 @@
 
 [消费循环](../../pkg/mq/kafka/consumer.go)关闭自动提交。每个分区只能提交连续完成的前缀，完成指业务处理成功，或死信写入已收到 Kafka `acks=all` 确认。例：位点 7 成功、8 失败，下一次应从 8 开始。即使 9 已取回也不能提交到 10。等待 8 重试时，其他分区可以继续处理。
 
+`delivery-svc` 可用 `DELIVERY_PARTITION_WORKERS` 设置每实例的并行上限，默认 1。大于 1 时，每批按物理 `(topic, partition)` 合并拉取片段，分区内串行，分区间并行。全部处理器返回后，由轮询线程统一提交各分区的连续前缀，暂停失败分区并回退未完成的后缀，最后释放再均衡屏障。慢分区仍会拖延整批提交和下次拉取。其他服务保持串行。配置、资源开销和回退见 [M6.2 报告](12-delivery-performance.md)。
+
 | 情况 | 处理 | 恢复方式 |
 | --- | --- | --- |
 | 信封或已知载荷无法解码、关键字段非法 | 分别标记 `invalid_envelope`、`invalid_payload`、`invalid_event`，直接隔离。群主题中将来的未知事件类型仍忽略 | 先处理契约或数据问题；原样重放坏数据只会再次隔离 |
@@ -48,7 +50,7 @@ go run ./clients/cli-dlq -brokers 127.0.0.1:19092 \
 
 ## 本地复验
 
-在独立的 Kafka 集群执行，允许创建随机测试主题和消费组，默认分区数至少为 2。未提供地址时测试跳过，[Reliability CI](../../.github/workflows/reliability.yml) 会检查三个场景都实际通过。
+在独立的 Kafka 集群执行，允许创建随机测试主题和消费组，默认分区数至少为 2。未提供地址时测试跳过，[Reliability CI](../../.github/workflows/reliability.yml) 会检查四个场景都实际通过。
 
 ```bash
 M5_KAFKA_BROKER=127.0.0.1:19092 go test -tags=integration -race -count=1 -v -run '^TestKafka' ./pkg/mq/kafka
@@ -56,6 +58,7 @@ M5_KAFKA_BROKER=127.0.0.1:19092 go test -tags=integration -race -count=1 -v -run
 
 - `TestKafkaRecovery` 注入一次死信写入失败，检查成功前缀与健康分区位点。关闭消费者并重建同组实例，核对退避、真实死信、同分区后续消息和两次重放的原始身份。测试缩短了退避时间。
 - `TestKafkaCancelInFlight` 在 Produce 请求写出时取消，核对调用返回。取消与确认可能竞速，不能据此判断 broker 是否已保存。
-- `TestKafkaLargeRecordAndRebalance` 在处理途中加入第二个实例，验证 999,900 字节记录进入死信，两个分区各 12 条记录的后缀没有丢失。
+- `TestKafkaPartitionWorkers` 让两个分区的处理器同时进入，核对同分区多个拉取片段按序处理。一个分区暂时失败时，提交位点分别为 1 和 3；只暂停失败分区，重试后均为 3。
+- `TestKafkaLargeRecordAndRebalance` 显式创建两个分区，分别以单路和双路运行。先确认 999,900 字节记录进入死信、两个分区均提交到 1。写入后缀后，旧实例在位点 1 暂时失败，第二个实例加入并从位点 1 接管。逐条检查处理顺序，要求两个实例各自把所持分区提交到 12，不能仅靠分到空分区通过。
 - 2026-12-15 在临时双网关集群验证正式退避：只对一条测试事件阻止 PostgreSQL `consumed_events` 写入，观察 3 次重试、1 条死信、0 条残留会话。解除故障后预览，错误组执行被拒绝。正确组连续重放两次，重启服务后再重放一次；去重表始终只有 1 行，收件人未读为 1，后两次没有推进双方同步版本。
 - 同一集群验证搜索降级：预先写入撤回标记，令搜索服务启动时无法连接 OpenSearch。内存后端只订阅实时主题，定向重放的接受事件留在队列中。恢复 OpenSearch 并重启搜索服务后，重放分区提交位点从未提交变为 1，积压归零，文档仍只有 `{"recalled":true}`。

@@ -177,7 +177,7 @@ go test -tags=integration -race -count=1 -v -run '^Test(Recall|Fanout)' \
 
 ### 6.2 背压与过载保护
 - **Gateway 层**：单连接令牌桶限流（如 20 msg/s 防恶意刷屏）、下行写队列有界缓冲（每连接默认 256 帧，满载则丢弃可补拉帧或断开慢消费者连接，防止 OOM）。
-- **业务与 MQ 层**：消息接受事件以 `conversation_id` 为分区键。单个消费者实例按顺序调用处理器，失败分区[暂停退避](10-kafka-recovery.md#提交条件与顺序)时可处理其他分区；同组多实例可分担分区。`delivery-svc` 按 `gateway_id` 合并推送目标，每次 `BatchPush` 最多 200 个目标，超时 2 秒。
+- **业务与 MQ 层**：消息接受事件以 `conversation_id` 为分区键。消费者在同一物理分区内顺序调用处理器，失败分区[暂停退避](10-kafka-recovery.md#提交条件与顺序)时可处理其他分区；同组多实例可分担分区。`delivery-svc` 默认串行，可[并发处理不同分区](12-delivery-performance.md)，不保证跨分区或跨主题顺序。投递按 `gateway_id` 合并推送目标，每次 `BatchPush` 最多 200 个目标，超时 2 秒。
 
 ### 6.3 本地多节点分布式故障演练清单（验收基准）
 架构落地后，我们在 Docker Compose 环境中通过自动化集成测试验证以下 4 个核心故障场景：
