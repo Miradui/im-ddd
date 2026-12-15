@@ -125,26 +125,31 @@ func round3(v float64) float64 {
 
 // BenchReport captures the full outcome of a distributed benchmark run.
 type BenchReport struct {
-	APIURL                  string       `json:"api_url"`
-	Gateways                []string     `json:"gateways"`
-	Pairs                   int          `json:"pairs"`
-	ActiveConnections       int          `json:"active_connections"`
-	MsgsPerPair             int          `json:"msgs_per_pair"`
-	TotalTargetMsgs         int          `json:"total_target_msgs"`
-	RatePerSender           float64      `json:"rate_per_sender"`
-	DurationMs              float64      `json:"duration_ms"`
-	ConnectAuth             LatencyStats `json:"connect_auth_ms"`
-	SendAckRTT              LatencyStats `json:"send_ack_rtt_ms"`
-	E2ELatency              LatencyStats `json:"e2e_delivery_latency_ms"`
-	SentCount               int64        `json:"sent_count"`
-	AckedCount              int64        `json:"acked_count"`
-	DeliveredCount          int64        `json:"delivered_count"`
-	AckFailedCount          int64        `json:"ack_failed_count"`
-	RateLimitedCount        int64        `json:"rate_limited_count"`
-	ErrorCount              int64        `json:"error_count"`
-	UplinkThroughputMsgSec  float64      `json:"uplink_throughput_msg_per_sec"`
-	DeliveryCompletenessPct float64      `json:"delivery_completeness_pct"`
-	Passed                  bool         `json:"passed"`
+	APIURL                   string       `json:"api_url"`
+	Gateways                 []string     `json:"gateways"`
+	Pairs                    int          `json:"pairs"`
+	ActiveConnections        int          `json:"active_connections"`
+	MsgsPerPair              int          `json:"msgs_per_pair"`
+	TotalTargetMsgs          int          `json:"total_target_msgs"`
+	RatePerSender            float64      `json:"rate_per_sender"`
+	DurationMs               float64      `json:"duration_ms"`
+	ConnectAuth              LatencyStats `json:"connect_auth_ms"`
+	SendAckRTT               LatencyStats `json:"send_ack_rtt_ms"`
+	E2ELatency               LatencyStats `json:"e2e_delivery_latency_ms"`
+	SentCount                int64        `json:"sent_count"`
+	AckedCount               int64        `json:"acked_count"`
+	DeliveredCount           int64        `json:"delivered_count"`
+	DuplicateAckCount        int64        `json:"duplicate_ack_count"`
+	DuplicatePushCount       int64        `json:"duplicate_push_count"`
+	InvalidAckCount          int64        `json:"invalid_ack_count"`
+	InvalidPushCount         int64        `json:"invalid_push_count"`
+	AckFailedCount           int64        `json:"ack_failed_count"`
+	RateLimitedCount         int64        `json:"rate_limited_count"`
+	ErrorCount               int64        `json:"error_count"`
+	UplinkThroughputMsgSec   float64      `json:"uplink_throughput_msg_per_sec"`
+	DeliveryThroughputMsgSec float64      `json:"delivery_throughput_msg_per_sec"`
+	DeliveryCompletenessPct  float64      `json:"delivery_completeness_pct"`
+	Passed                   bool         `json:"passed"`
 }
 
 // Render formats the BenchReport as "table", "markdown", or "json".
@@ -195,9 +200,14 @@ func (r *BenchReport) RenderTable() string {
 	tw2 := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw2, "SUMMARY\tVALUE")
 	fmt.Fprintln(tw2, "-------\t-----")
-	fmt.Fprintf(tw2, "Uplink Throughput\t%.2f msg/s\n", r.UplinkThroughputMsgSec)
+	fmt.Fprintf(tw2, "Uplink Throughput (ACK)\t%.2f msg/s\n", r.UplinkThroughputMsgSec)
+	fmt.Fprintf(tw2, "Delivery Throughput\t%.2f msg/s\n", r.DeliveryThroughputMsgSec)
 	fmt.Fprintf(tw2, "Sent / Acked / Delivered\t%d / %d / %d\n", r.SentCount, r.AckedCount, r.DeliveredCount)
 	fmt.Fprintf(tw2, "Delivery Completeness\t%.2f%% (%d/%d)\n", r.DeliveryCompletenessPct, r.DeliveredCount, r.AckedCount)
+	fmt.Fprintf(tw2, "Duplicate ACKs\t%d\n", r.DuplicateAckCount)
+	fmt.Fprintf(tw2, "Duplicate Pushes\t%d\n", r.DuplicatePushCount)
+	fmt.Fprintf(tw2, "Invalid ACKs\t%d\n", r.InvalidAckCount)
+	fmt.Fprintf(tw2, "Invalid Pushes\t%d\n", r.InvalidPushCount)
 	fmt.Fprintf(tw2, "Ack Failures\t%d\n", r.AckFailedCount)
 	fmt.Fprintf(tw2, "Rate Limited (429)\t%d\n", r.RateLimitedCount)
 	fmt.Fprintf(tw2, "Total Errors\t%d\n", r.ErrorCount)
@@ -236,9 +246,14 @@ func (r *BenchReport) RenderMarkdown() string {
 	fmt.Fprintln(&buf)
 	fmt.Fprintln(&buf, "| Summary | Value |")
 	fmt.Fprintln(&buf, "| --- | --- |")
-	fmt.Fprintf(&buf, "| Uplink Throughput | %.2f msg/s |\n", r.UplinkThroughputMsgSec)
+	fmt.Fprintf(&buf, "| Uplink Throughput (ACK) | %.2f msg/s |\n", r.UplinkThroughputMsgSec)
+	fmt.Fprintf(&buf, "| Delivery Throughput | %.2f msg/s |\n", r.DeliveryThroughputMsgSec)
 	fmt.Fprintf(&buf, "| Sent / Acked / Delivered | %d / %d / %d |\n", r.SentCount, r.AckedCount, r.DeliveredCount)
 	fmt.Fprintf(&buf, "| Delivery Completeness | %.2f%% (%d/%d) |\n", r.DeliveryCompletenessPct, r.DeliveredCount, r.AckedCount)
+	fmt.Fprintf(&buf, "| Duplicate ACKs | %d |\n", r.DuplicateAckCount)
+	fmt.Fprintf(&buf, "| Duplicate Pushes | %d |\n", r.DuplicatePushCount)
+	fmt.Fprintf(&buf, "| Invalid ACKs | %d |\n", r.InvalidAckCount)
+	fmt.Fprintf(&buf, "| Invalid Pushes | %d |\n", r.InvalidPushCount)
 	fmt.Fprintf(&buf, "| Ack Failures | %d |\n", r.AckFailedCount)
 	fmt.Fprintf(&buf, "| Rate Limited (429) | %d |\n", r.RateLimitedCount)
 	fmt.Fprintf(&buf, "| Total Errors | %d |\n", r.ErrorCount)

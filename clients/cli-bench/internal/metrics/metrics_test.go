@@ -118,26 +118,29 @@ func TestRecorder_ConcurrentAndNegativeClamp(t *testing.T) {
 
 func TestBenchReport_RenderFormats(t *testing.T) {
 	rep := &BenchReport{
-		APIURL:            "http://127.0.0.1:8080",
-		Gateways:          []string{"ws://127.0.0.1:8881/ws", "ws://127.0.0.1:8882/ws"},
-		Pairs:             10,
-		ActiveConnections: 20,
-		MsgsPerPair:       20,
-		TotalTargetMsgs:   200,
-		RatePerSender:     0,
-		DurationMs:        1250.5,
-		ConnectAuth:       LatencyStats{Count: 20, P50Ms: 8.1, P95Ms: 14.2, P99Ms: 18.9, AvgMs: 9.0, MaxMs: 19.5},
-		SendAckRTT:        LatencyStats{Count: 200, P50Ms: 3.4, P95Ms: 7.8, P99Ms: 11.2, AvgMs: 4.1, MaxMs: 13.0},
-		E2ELatency:        LatencyStats{Count: 200, P50Ms: 6.2, P95Ms: 12.5, P99Ms: 17.4, AvgMs: 7.0, MaxMs: 21.1},
-		SentCount:         200,
-		AckedCount:        200,
-		DeliveredCount:    200,
-		AckFailedCount:    0,
-		RateLimitedCount:  0,
-		ErrorCount:        0,
-		UplinkThroughputMsgSec:  159.94,
-		DeliveryCompletenessPct: 100.0,
-		Passed:            true,
+		APIURL:                   "http://127.0.0.1:8080",
+		Gateways:                 []string{"ws://127.0.0.1:8881/ws", "ws://127.0.0.1:8882/ws"},
+		Pairs:                    10,
+		ActiveConnections:        20,
+		MsgsPerPair:              20,
+		TotalTargetMsgs:          200,
+		RatePerSender:            0,
+		DurationMs:               1250.5,
+		ConnectAuth:              LatencyStats{Count: 20, P50Ms: 8.1, P95Ms: 14.2, P99Ms: 18.9, AvgMs: 9.0, MaxMs: 19.5},
+		SendAckRTT:               LatencyStats{Count: 200, P50Ms: 3.4, P95Ms: 7.8, P99Ms: 11.2, AvgMs: 4.1, MaxMs: 13.0},
+		E2ELatency:               LatencyStats{Count: 200, P50Ms: 6.2, P95Ms: 12.5, P99Ms: 17.4, AvgMs: 7.0, MaxMs: 21.1},
+		SentCount:                200,
+		AckedCount:               200,
+		DeliveredCount:           200,
+		DuplicateAckCount:        3,
+		DuplicatePushCount:       4,
+		AckFailedCount:           0,
+		RateLimitedCount:         0,
+		ErrorCount:               0,
+		UplinkThroughputMsgSec:   159.94,
+		DeliveryThroughputMsgSec: 155.52,
+		DeliveryCompletenessPct:  100.0,
+		Passed:                   true,
 	}
 
 	// Table
@@ -145,7 +148,10 @@ func TestBenchReport_RenderFormats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render(table) error: %v", err)
 	}
-	for _, want := range []string{"PASS", "WS Connect+Auth", "SendAck RTT", "E2E Cross-GW Delivery", "100.00%", "159.94 msg/s"} {
+	for _, want := range []string{
+		"PASS", "WS Connect+Auth", "SendAck RTT", "E2E Cross-GW Delivery", "100.00%", "159.94 msg/s",
+		"Delivery Throughput", "155.52 msg/s", "Duplicate ACKs", "Duplicate Pushes", "Invalid ACKs", "Invalid Pushes",
+	} {
 		if !strings.Contains(tableOut, want) {
 			t.Fatalf("table output missing %q:\n%s", want, tableOut)
 		}
@@ -156,7 +162,11 @@ func TestBenchReport_RenderFormats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render(markdown) error: %v", err)
 	}
-	for _, want := range []string{"## im-ddd Distributed Benchmark Report (PASS)", "| Metric | Count | P50 (ms)", "| SendAck RTT | 200 |", "**PASS**"} {
+	for _, want := range []string{
+		"## im-ddd Distributed Benchmark Report (PASS)", "| Metric | Count | P50 (ms)", "| SendAck RTT | 200 |", "**PASS**",
+		"| Delivery Throughput | 155.52 msg/s |", "| Duplicate ACKs | 3 |", "| Duplicate Pushes | 4 |",
+		"| Invalid ACKs | 0 |", "| Invalid Pushes | 0 |",
+	} {
 		if !strings.Contains(mdOut, want) {
 			t.Fatalf("markdown output missing %q:\n%s", want, mdOut)
 		}
@@ -173,6 +183,14 @@ func TestBenchReport_RenderFormats(t *testing.T) {
 	}
 	if !decoded.Passed || decoded.AckedCount != 200 || decoded.DeliveredCount != 200 || decoded.E2ELatency.P99Ms != 17.4 {
 		t.Fatalf("JSON round-trip mismatch: %+v", decoded)
+	}
+	for _, want := range []string{
+		`"uplink_throughput_msg_per_sec": 159.94`, `"delivery_throughput_msg_per_sec": 155.52`,
+		`"duplicate_ack_count": 3`, `"duplicate_push_count": 4`, `"invalid_ack_count": 0`, `"invalid_push_count": 0`,
+	} {
+		if !strings.Contains(jsonOut, want) {
+			t.Fatalf("json output missing %q:\n%s", want, jsonOut)
+		}
 	}
 
 	// Invalid format

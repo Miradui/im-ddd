@@ -4,15 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
-	"google.golang.org/protobuf/proto"
-
-	gatewayv1 "github.com/hxf/im-ddd/api/gen/go/gateway/v1"
 	"github.com/hxf/im-ddd/clients/cli-bench/internal/client"
 	"github.com/hxf/im-ddd/clients/cli-bench/internal/metrics"
 )
@@ -32,8 +27,8 @@ type userPair struct {
 	index    int
 	sender   *client.AuthSession
 	receiver *client.AuthSession
-	senderWS *client.WSClient
-	recvWS   *client.WSClient
+	senderWS benchSocket
+	recvWS   benchSocket
 	convID   string
 }
 
@@ -69,17 +64,11 @@ func Run(parentCtx context.Context, cfg Config) (*metrics.BenchReport, error) {
 	totalTargetMsgs := cfg.Pairs * cfg.MsgsPerPair
 
 	var (
-		sentCount        atomic.Int64
-		ackedCount       atomic.Int64
-		deliveredCount   atomic.Int64
-		ackFailedCount   atomic.Int64
 		rateLimitedCount atomic.Int64
 		errorCount       atomic.Int64
 	)
 
 	connectRec := metrics.NewRecorder(totalUsers)
-	ackRec := metrics.NewRecorder(totalTargetMsgs)
-	e2eRec := metrics.NewRecorder(totalTargetMsgs)
 
 	// Phase 1: Register and login 2*Pairs unique users concurrently via bounded worker pool.
 	sessions, authErr := provisionUsers(ctx, httpCli, totalUsers, cfg.AuthWorkers, &rateLimitedCount, &errorCount)
@@ -116,265 +105,20 @@ func Run(parentCtx context.Context, cfg Config) (*metrics.BenchReport, error) {
 		return nil, fmt.Errorf("ws connect/auth failed: %w", err)
 	}
 
-	// Phase 3: Concurrent message sending, ACK tracking, and cross-gateway Push E2E measurement.
-	benchStart := time.Now()
-	var uplinkDoneTime atomic.Int64
-	var sendersWG sync.WaitGroup
-	var receiversWG sync.WaitGroup
-
-	for _, p := range pairs {
-		p := p
-		var stateMu sync.Mutex
-		sentTimes := make(map[string]time.Time, cfg.MsgsPerPair)
-		msgIDToClientID := make(map[uint64]string, cfg.MsgsPerPair)
-		deliveredIDs := make(map[string]struct{}, cfg.MsgsPerPair)
-		var pairAcked int
-		var pairDelivered int
-		var senderFinished bool
-		var expectedAcks int = cfg.MsgsPerPair
-		recvNotify := make(chan struct{}, 1)
-		ackNotify := make(chan struct{}, 1)
-
-		notify := func(ch chan struct{}) {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
-
-		// Receiver goroutine: measures E2E delivery latency and completeness.
-		receiversWG.Add(1)
-		go func() {
-			defer receiversWG.Done()
-			for {
-				stateMu.Lock()
-				done := senderFinished && pairDelivered >= pairAcked
-				stateMu.Unlock()
-				if done {
-					return
-				}
-
-				select {
-				case f := <-p.recvWS.Inbox():
-					if f.Command != gatewayv1.Command_COMMAND_PUSH_MSG {
-						continue
-					}
-					var push gatewayv1.PushMsg
-					if err := proto.Unmarshal(f.Payload, &push); err != nil {
-						errorCount.Add(1)
-						continue
-					}
-					if push.IsSelfSync || push.Message == nil || push.Message.ConversationId != p.convID {
-						continue
-					}
-					now := time.Now()
-					cMsgID := push.Message.ClientMsgId
-					stateMu.Lock()
-					if cMsgID == "" {
-						cMsgID = msgIDToClientID[push.Message.MsgId]
-					}
-					if _, dup := deliveredIDs[cMsgID]; !dup && cMsgID != "" {
-						deliveredIDs[cMsgID] = struct{}{}
-						pairDelivered++
-						if sentAt, ok := sentTimes[cMsgID]; ok {
-							e2eRec.Record(now.Sub(sentAt))
-						}
-						deliveredCount.Add(1)
-					}
-					stateMu.Unlock()
-				case <-recvNotify:
-					// Re-check termination predicate on next loop iteration.
-				case <-p.recvWS.Closed():
-					return
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
-
-		// Sender + ACK reader goroutine.
-		sendersWG.Add(1)
-		go func() {
-			defer sendersWG.Done()
-			defer func() {
-				stateMu.Lock()
-				senderFinished = true
-				stateMu.Unlock()
-				notify(recvNotify)
-			}()
-
-			var ackWG sync.WaitGroup
-			ackWG.Add(1)
-			go func() {
-				defer ackWG.Done()
-				resolved := 0
-				for {
-					stateMu.Lock()
-					target := expectedAcks
-					stateMu.Unlock()
-					if resolved >= target {
-						return
-					}
-
-					select {
-					case f := <-p.senderWS.Inbox():
-						switch f.Command {
-						case gatewayv1.Command_COMMAND_SEND_MSG_ACK:
-							var ack gatewayv1.SendMsgAck
-							if err := proto.Unmarshal(f.Payload, &ack); err != nil {
-								errorCount.Add(1)
-								ackFailedCount.Add(1)
-								resolved++
-								continue
-							}
-							now := time.Now()
-							stateMu.Lock()
-							if sentAt, ok := sentTimes[ack.ClientMsgId]; ok {
-								ackRec.Record(now.Sub(sentAt))
-							}
-							if ack.MsgId != 0 && ack.ClientMsgId != "" {
-								msgIDToClientID[ack.MsgId] = ack.ClientMsgId
-							}
-							pairAcked++
-							stateMu.Unlock()
-							ackedCount.Add(1)
-							resolved++
-						case gatewayv1.Command_COMMAND_ERROR:
-							var ep gatewayv1.ErrorPayload
-							_ = proto.Unmarshal(f.Payload, &ep)
-							if ep.Code == 429 {
-								rateLimitedCount.Add(1)
-							}
-							ackFailedCount.Add(1)
-							errorCount.Add(1)
-							resolved++
-						}
-					case <-ackNotify:
-						// Re-check resolved >= expectedAcks.
-					case <-p.senderWS.Closed():
-						stateMu.Lock()
-						remaining := expectedAcks - resolved
-						stateMu.Unlock()
-						if remaining > 0 {
-							ackFailedCount.Add(int64(remaining))
-							errorCount.Add(int64(remaining))
-						}
-						return
-					case <-ctx.Done():
-						stateMu.Lock()
-						remaining := expectedAcks - resolved
-						stateMu.Unlock()
-						if remaining > 0 {
-							ackFailedCount.Add(int64(remaining))
-							errorCount.Add(int64(remaining))
-						}
-						return
-					}
-				}
-			}()
-
-			var ticker *time.Ticker
-			if cfg.RatePerSender > 0 {
-				interval := time.Duration(float64(time.Second) / cfg.RatePerSender)
-				if interval < time.Microsecond {
-					interval = time.Microsecond
-				}
-				ticker = time.NewTicker(interval)
-				defer ticker.Stop()
-			}
-
-			for m := 0; m < cfg.MsgsPerPair; m++ {
-				if ticker != nil && m > 0 {
-					select {
-					case <-ticker.C:
-					case <-ctx.Done():
-						stateMu.Lock()
-						unsent := cfg.MsgsPerPair - m
-						expectedAcks -= unsent
-						stateMu.Unlock()
-						ackFailedCount.Add(int64(unsent))
-						errorCount.Add(int64(unsent))
-						notify(ackNotify)
-						ackWG.Wait()
-						return
-					}
-				}
-
-				cMsgID := fmt.Sprintf("bench-p%d-m%d-%s", p.index, m, uuid.NewString()[:8])
-				now := time.Now()
-				stateMu.Lock()
-				sentTimes[cMsgID] = now
-				stateMu.Unlock()
-
-				ext := map[string]string{
-					"client_send_ns": strconv.FormatInt(now.UnixNano(), 10),
-				}
-				body := fmt.Sprintf("bench pair=%d seq=%d", p.index, m+1)
-				if err := p.senderWS.SendTextMessage(cMsgID, cMsgID, p.convID, p.receiver.UserID, body, ext); err != nil {
-					stateMu.Lock()
-					expectedAcks--
-					stateMu.Unlock()
-					ackFailedCount.Add(1)
-					errorCount.Add(1)
-					notify(ackNotify)
-					continue
-				}
-				sentCount.Add(1)
-			}
-
-			ackWG.Wait()
-		}()
+	report := &metrics.BenchReport{
+		APIURL:            cfg.APIURL,
+		Gateways:          wsURLs,
+		Pairs:             cfg.Pairs,
+		ActiveConnections: 2 * cfg.Pairs,
+		MsgsPerPair:       cfg.MsgsPerPair,
+		TotalTargetMsgs:   totalTargetMsgs,
+		RatePerSender:     cfg.RatePerSender,
+		ConnectAuth:       connectRec.Summary(),
+		RateLimitedCount:  rateLimitedCount.Load(),
+		ErrorCount:        errorCount.Load(),
 	}
-
-	sendersWG.Wait()
-	uplinkDoneTime.Store(time.Since(benchStart).Nanoseconds())
-	receiversWG.Wait()
-	totalElapsed := time.Since(benchStart)
-
-	uplinkSec := float64(uplinkDoneTime.Load()) / 1e9
-	if uplinkSec <= 0 {
-		uplinkSec = totalElapsed.Seconds()
-	}
-
-	acked := ackedCount.Load()
-	delivered := deliveredCount.Load()
-	ackFailed := ackFailedCount.Load()
-	errTotal := errorCount.Load()
-
-	var throughput float64
-	if uplinkSec > 0 {
-		throughput = float64(acked) / uplinkSec
-	}
-
-	var completeness float64
-	if acked > 0 {
-		completeness = 100.0 * float64(delivered) / float64(acked)
-	}
-
-	passed := ackFailed == 0 && errTotal == 0 && acked == int64(totalTargetMsgs) && delivered == acked
-
-	return &metrics.BenchReport{
-		APIURL:                  cfg.APIURL,
-		Gateways:                wsURLs,
-		Pairs:                   cfg.Pairs,
-		ActiveConnections:       2 * cfg.Pairs,
-		MsgsPerPair:             cfg.MsgsPerPair,
-		TotalTargetMsgs:         totalTargetMsgs,
-		RatePerSender:           cfg.RatePerSender,
-		DurationMs:              float64(totalElapsed.Nanoseconds()) / 1e6,
-		ConnectAuth:             connectRec.Summary(),
-		SendAckRTT:              ackRec.Summary(),
-		E2ELatency:              e2eRec.Summary(),
-		SentCount:               sentCount.Load(),
-		AckedCount:              acked,
-		DeliveredCount:          delivered,
-		AckFailedCount:          ackFailed,
-		RateLimitedCount:        rateLimitedCount.Load(),
-		ErrorCount:              errTotal,
-		UplinkThroughputMsgSec:  throughput,
-		DeliveryCompletenessPct: completeness,
-		Passed:                  passed,
-	}, nil
+	measure(ctx, pairs, report)
+	return report, nil
 }
 
 func provisionUsers(
@@ -432,7 +176,7 @@ func provisionUsers(
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	return sessions, nil
+	return sessions, ctx.Err()
 }
 
 func connectPairs(
@@ -496,5 +240,8 @@ func connectPairs(
 		}()
 	}
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }

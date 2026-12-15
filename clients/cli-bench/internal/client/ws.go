@@ -73,6 +73,8 @@ func DialAndAuth(ctx context.Context, wsURL string, sess *AuthSession) (*WSClien
 		userID: sess.UserID,
 	}
 	go c.readLoop()
+	stopAbort := context.AfterFunc(ctx, c.Abort)
+	defer stopAbort()
 
 	err = c.SendFrame(gatewayv1.Command_COMMAND_AUTH_REQ, uuid.NewString(), &gatewayv1.AuthReq{
 		AccessToken: sess.AccessToken,
@@ -324,6 +326,13 @@ func (c *WSClient) UserID() uint64 { return c.userID }
 
 // WSURL returns the dialed WebSocket URL.
 func (c *WSClient) WSURL() string { return c.wsURL }
+
+// Abort interrupts a blocked writer on cancellation. Do not take writeMu:
+// WriteMessage may hold it until the underlying connection is closed.
+func (c *WSClient) Abort() {
+	_ = c.conn.Close()
+	c.closeOnce.Do(func() { close(c.closed) })
+}
 
 // Close closes the underlying WebSocket connection cleanly.
 func (c *WSClient) Close() error {
