@@ -30,6 +30,7 @@ import { MessageStatus } from '@/gen/proto/common/v1/types_pb';
 import { useAuthStore } from '@/stores/authStore';
 import { useConnectionStore } from '@/stores/connectionStore';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useExperienceStore } from '@/stores/experienceStore';
 import { useMessageStore } from '@/stores/messageStore';
 import { useSocialStore } from '@/stores/socialStore';
 
@@ -253,6 +254,12 @@ function handleSystemNotifyEvent(event: SystemNotifyEvent, selfUserId: string): 
       useConversationStore
         .getState()
         .updateGroupFanoutMode(groupId, numericMode === 2 ? 'read' : 'write');
+      useExperienceStore.getState().pushGroupNotice(groupId, {
+        id: `${event.occurredAtMs}-${event.eventType}`,
+        eventType: event.eventType,
+        text: numericMode === 2 ? '群扩散模式已切换为 ReadFanout（大群读扩散）' : '群扩散模式已切回 WriteFanout（写扩散）',
+        occurredAtMs: event.occurredAtMs || Date.now(),
+      });
     }
     void refreshGroups();
     if (groupId) {
@@ -264,6 +271,14 @@ function handleSystemNotifyEvent(event: SystemNotifyEvent, selfUserId: string): 
   // 3. 群成员 / 建群 / 禁言 / 踢人 / 退群 / 转让群主事件
   if (typeUpper.includes('GROUP')) {
     const action = String(params.action ?? '').toUpperCase();
+    if (groupId) {
+      useExperienceStore.getState().pushGroupNotice(groupId, {
+        id: `${event.occurredAtMs}-${action || event.eventType}`,
+        eventType: action || event.eventType,
+        text: `群管理动态：${action || event.eventType}`,
+        occurredAtMs: event.occurredAtMs || Date.now(),
+      });
+    }
     const memberIds = Array.isArray(params.member_ids)
       ? params.member_ids.map(String)
       : Array.isArray(params.memberIds)
@@ -388,6 +403,39 @@ function bindClientToStores(selfUserId: string): void {
       }
 
       reconcile(message.conversationId);
+
+      // 桌面通知（当开启通知且非本人发送、非免打扰，且页面隐藏或非当前会话时触发）
+      if (
+        message.senderId !== selfUserId &&
+        message.status === 'sent' &&
+        useExperienceStore.getState().desktopNotifications &&
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        window.Notification.permission === 'granted'
+      ) {
+        const convState = useConversationStore.getState();
+        const conv = convState.conversations[message.conversationId];
+        const isDifferentConv = convState.activeConversationId !== message.conversationId;
+        const isPageHidden = typeof document !== 'undefined' && document.hidden;
+        if (!conv?.isMuted && (isDifferentConv || isPageHidden)) {
+          const sender = convState.userProfiles[message.senderId];
+          const title = conv?.title || sender?.nickname || sender?.username || '新消息';
+          const body = message.text || (message.msgType === 'image' ? '[图片]' : '[新消息]');
+          try {
+            const n = new window.Notification(title, {
+              body,
+              tag: message.conversationId,
+            });
+            n.onclick = () => {
+              window.focus();
+              void selectConversation(message.conversationId);
+              n.close();
+            };
+          } catch {
+            // 忽略浏览器通知限制
+          }
+        }
+      }
     }),
 
     imClient.on('messageAck', (ack) => {
@@ -524,6 +572,7 @@ export async function bootstrapSession(
   readsInFlight.clear();
 
   const run = async (): Promise<void> => {
+    useExperienceStore.getState().hydrateForAccount(profile.user_id);
     bindClientToStores(profile.user_id);
 
     let resolvedEndpoints: GatewayEndpoint[];
@@ -633,6 +682,7 @@ export async function teardownSession(expired = false): Promise<void> {
   useConversationStore.getState().reset();
   useMessageStore.getState().reset();
   useSocialStore.getState().reset();
+  useExperienceStore.getState().resetAccountState();
   useConnectionStore.getState().reset();
   useAuthStore.getState().clearSession();
 
@@ -910,13 +960,18 @@ export async function sendChatTextMessage(
   convType: 'single' | 'group',
   targetId: string,
   text: string,
-  options?: { mentionedUserIds?: readonly string[]; mentionAll?: boolean },
+  options?: {
+    mentionedUserIds?: readonly string[];
+    mentionAll?: boolean;
+    ext?: Record<string, string>;
+  },
 ): Promise<ChatMessage> {
   return imClient.sendTextMessage(targetId, text, {
     conversationId,
     convType,
     mentionedUserIds: options?.mentionedUserIds,
     mentionAll: options?.mentionAll,
+    ext: options?.ext,
   });
 }
 
@@ -925,11 +980,13 @@ export async function retryFailedMessage(
   targetId: string,
   failedMsg: ChatMessage,
 ): Promise<ChatMessage> {
+  const ext = failedMsg.ext ? { ...failedMsg.ext } : undefined;
   if (failedMsg.msgType === 'image' && failedMsg.image) {
     return imClient.sendImageMessage(targetId, failedMsg.image, {
       conversationId,
       convType: failedMsg.convType,
       retryClientMsgId: failedMsg.clientMsgId,
+      ext,
     });
   }
   if (failedMsg.msgType === 'file' && failedMsg.file) {
@@ -937,6 +994,7 @@ export async function retryFailedMessage(
       conversationId,
       convType: failedMsg.convType,
       retryClientMsgId: failedMsg.clientMsgId,
+      ext,
     });
   }
   return imClient.sendTextMessage(targetId, failedMsg.text, {
@@ -945,6 +1003,7 @@ export async function retryFailedMessage(
     retryClientMsgId: failedMsg.clientMsgId,
     mentionedUserIds: failedMsg.mentionedUserIds,
     mentionAll: failedMsg.mentionAll,
+    ext,
   });
 }
 
@@ -963,11 +1022,14 @@ export async function sendChatImageMessage(
   targetId: string,
   file: File,
   onProgress?: (stage: MediaUploadStage) => void,
+  onPercent?: (percent: number) => void,
+  ext?: Record<string, string>,
 ): Promise<{ message: ChatMessage; instantHit: boolean }> {
   const owner = imClient;
   const uploaded = await uploadMediaFile(httpClient, file, {
     kind: 'image',
     onProgress,
+    onPercent,
   });
   assertCurrentSession(owner);
   const message = await owner.sendImageMessage(
@@ -979,7 +1041,7 @@ export async function sendChatImageMessage(
       mimeType: uploaded.mimeType,
       sizeBytes: uploaded.sizeBytes,
     },
-    { conversationId, convType },
+    { conversationId, convType, ext },
   );
   return { message, instantHit: uploaded.instantHit };
 }
@@ -990,11 +1052,14 @@ export async function sendChatFileMessage(
   targetId: string,
   file: File,
   onProgress?: (stage: MediaUploadStage) => void,
+  onPercent?: (percent: number) => void,
+  ext?: Record<string, string>,
 ): Promise<{ message: ChatMessage; instantHit: boolean }> {
   const owner = imClient;
   const uploaded = await uploadMediaFile(httpClient, file, {
     kind: 'file',
     onProgress,
+    onPercent,
   });
   assertCurrentSession(owner);
   const message = await owner.sendFileMessage(
@@ -1005,9 +1070,107 @@ export async function sendChatFileMessage(
       mimeType: uploaded.mimeType,
       sizeBytes: uploaded.sizeBytes,
     },
-    { conversationId, convType },
+    { conversationId, convType, ext },
   );
   return { message, instantHit: uploaded.instantHit };
+}
+
+export async function forwardExistingMessage(
+  targetConvId: string,
+  targetConvType: 'single' | 'group',
+  targetPeerId: string,
+  sourceMsg: ChatMessage,
+): Promise<ChatMessage> {
+  if (sourceMsg.msgType === 'image' && sourceMsg.image) {
+    return imClient.sendImageMessage(targetPeerId, sourceMsg.image, {
+      conversationId: targetConvId,
+      convType: targetConvType,
+    });
+  }
+  if (sourceMsg.msgType === 'file' && sourceMsg.file) {
+    return imClient.sendFileMessage(targetPeerId, sourceMsg.file, {
+      conversationId: targetConvId,
+      convType: targetConvType,
+    });
+  }
+  return imClient.sendTextMessage(targetPeerId, sourceMsg.text || '[消息]', {
+    conversationId: targetConvId,
+    convType: targetConvType,
+    ext: sourceMsg.ext ? { ...sourceMsg.ext } : undefined,
+  });
+}
+
+export async function loadOlderConversationMessages(
+  conversationId: string,
+  beforeSeq: number,
+  limit = 50,
+): Promise<{ loaded: number; hasMore: boolean }> {
+  const owner = imClient;
+  const conv = useConversationStore.getState().conversations[conversationId];
+  const res = await imClient.loadOlderMessages(
+    conversationId,
+    beforeSeq,
+    conv?.minVisibleSeq ?? 0,
+    limit,
+  );
+  if (owner !== imClient) return { loaded: 0, hasMore: false };
+  if (res.messages.length > 0) {
+    useMessageStore.getState().upsertMessages(conversationId, res.messages);
+    if (conversationId.startsWith('grp:')) {
+      const selfId = useAuthStore.getState().profile?.user_id ?? '';
+      void ensureUserProfilesLoaded(
+        res.messages.map((m) => m.senderId).filter((id) => id && id !== selfId),
+      );
+    }
+  }
+  return { loaded: res.messages.length, hasMore: res.hasMore };
+}
+
+export function saveConversationDraft(conversationId: string, draft: string): void {
+  useConversationStore.getState().setConversationDraft(conversationId, draft);
+  void imClient.saveLocalDraft(conversationId, draft);
+}
+
+export interface LocalCacheStats {
+  conversations: number;
+  messages: number;
+  pendingOutbox: number;
+  recalls: number;
+  approxBytes: number;
+}
+
+export async function getLocalCacheStats(): Promise<LocalCacheStats> {
+  const db = imClient.getDatabase();
+  if (!db) {
+    return { conversations: 0, messages: 0, pendingOutbox: 0, recalls: 0, approxBytes: 0 };
+  }
+  return db.getCacheStats();
+}
+
+export async function pruneInactiveLocalCache(): Promise<number> {
+  const db = imClient.getDatabase();
+  if (!db) return 0;
+  const activeId = useConversationStore.getState().activeConversationId;
+  const deleted = await db.pruneInactiveMessages(activeId);
+  const msgState = useMessageStore.getState();
+  for (const convId of Object.keys(msgState.byConversation)) {
+    if (convId !== activeId) {
+      msgState.evictConversation(convId);
+    }
+  }
+  return deleted;
+}
+
+export async function resetAndResyncLocalCache(): Promise<void> {
+  const db = imClient.getDatabase();
+  if (!db) return;
+  await db.clearAllCachedMessages();
+  useMessageStore.getState().reset();
+  await imClient.syncAll('manual');
+  const activeId = useConversationStore.getState().activeConversationId;
+  if (activeId) {
+    await selectConversation(activeId);
+  }
 }
 
 /**

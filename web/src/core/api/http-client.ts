@@ -913,6 +913,7 @@ export interface UploadMediaFileOptions {
   dimensions?: { width: number; height: number };
   fetchImpl?: typeof fetch;
   onProgress?: (stage: MediaUploadStage) => void;
+  onPercent?: (percent: number) => void;
 }
 
 export interface UploadMediaResult {
@@ -1045,19 +1046,50 @@ export async function uploadMediaFile(
     }
 
     options.onProgress?.('uploading');
-    const fetchImpl = options.fetchImpl ?? httpClient.getFetchImpl();
-    const putResp = await fetchImpl(presign.upload_url, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': mimeType,
-      },
-      body: file,
-    });
-    if (!putResp.ok) {
-      throw new ApiError(
-        putResp.status,
-        `对象存储直传失败 (HTTP ${putResp.status} ${putResp.statusText})`,
-      );
+    options.onPercent?.(0);
+    if (!options.fetchImpl && options.onPercent && typeof XMLHttpRequest !== 'undefined') {
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', presign.upload_url, true);
+        xhr.setRequestHeader('Content-Type', mimeType);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            options.onPercent?.(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            options.onPercent?.(100);
+            resolve();
+          } else {
+            reject(
+              new ApiError(
+                xhr.status || 500,
+                `对象存储直传失败 (HTTP ${xhr.status} ${xhr.statusText})`,
+              ),
+            );
+          }
+        };
+        xhr.onerror = () => reject(new ApiError(0, '对象存储直传网络错误'));
+        xhr.onabort = () => reject(new DOMException('上传已取消', 'AbortError'));
+        xhr.send(file);
+      });
+    } else {
+      const fetchImpl = options.fetchImpl ?? httpClient.getFetchImpl();
+      const putResp = await fetchImpl(presign.upload_url, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': mimeType,
+        },
+        body: file,
+      });
+      if (!putResp.ok) {
+        throw new ApiError(
+          putResp.status,
+          `对象存储直传失败 (HTTP ${putResp.status} ${putResp.statusText})`,
+        );
+      }
+      options.onPercent?.(100);
     }
 
     options.onProgress?.('completing');

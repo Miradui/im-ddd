@@ -12,6 +12,7 @@ import {
   PinOff,
   Radio,
   Search,
+  Settings,
   Sun,
   UserPlus,
   Users,
@@ -29,6 +30,7 @@ import {
 } from '@/core/runtime';
 import { ContactsPanel } from '@/features/contacts/ContactsPanel';
 import { GroupsPanel } from '@/features/groups/GroupsPanel';
+import { useI18n } from '@/features/shared/i18n';
 import {
   formatConversationTime,
   getAvatarGradient,
@@ -36,30 +38,90 @@ import {
 } from '@/features/shared/ui-utils';
 import { useAuthStore } from '@/stores/authStore';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useExperienceStore } from '@/stores/experienceStore';
 import { useMessageStore } from '@/stores/messageStore';
 import { useSocialStore } from '@/stores/socialStore';
 
 type SidebarTab = 'chats' | 'contacts' | 'groups';
 
-function ConversationPreview({ id, preview }: { id: string; preview: string }) {
+function ConversationPreview({
+  id,
+  preview,
+  draft,
+  isActive,
+  selfUserId,
+  readSeq,
+  isGroup,
+}: {
+  id: string;
+  preview: string;
+  draft: string;
+  isActive: boolean;
+  selfUserId: string;
+  readSeq: number;
+  isGroup: boolean;
+}) {
   const pendingText = useMessageStore((state) => {
     const latest = state.byConversation[id]?.at(-1);
     return latest?.seq === 0 ? latest.text : '';
   });
-  return pendingText || preview || '点击开始发送消息...';
+  const hasUnreadMention = useMessageStore((state) => {
+    if (!isGroup || isActive) return false;
+    const list = state.byConversation[id];
+    if (!list || list.length === 0) return false;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      if (m.seq > 0 && m.seq <= readSeq) break;
+      if (
+        m.status !== 'recalled' &&
+        m.senderId !== selfUserId &&
+        (m.mentionAll || m.mentionedUserIds?.includes(selfUserId))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  if (!isActive && draft.trim()) {
+    return (
+      <>
+        <span className="mr-1 font-semibold text-rose-500">[草稿]</span>
+        <span>{draft.trim()}</span>
+      </>
+    );
+  }
+
+  return (
+    <>
+      {hasUnreadMention && (
+        <span className="mr-1 font-semibold text-amber-600 dark:text-amber-400">[有人@我]</span>
+      )}
+      <span>{pendingText || preview || '点击开始发送消息...'}</span>
+    </>
+  );
 }
 
 interface ConversationSidebarProps {
   darkMode: boolean;
   onToggleDarkMode: () => void;
   onOpenSearch: () => void;
+  onOpenSettings: () => void;
+  onOpenUserProfile: (userId: string) => void;
+  onConversationPicked?: () => void;
+  className?: string;
 }
 
 export function ConversationSidebar({
   darkMode,
   onToggleDarkMode,
   onOpenSearch,
+  onOpenSettings,
+  onOpenUserProfile,
+  onConversationPicked,
+  className = '',
 }: ConversationSidebarProps) {
+  const { t } = useI18n();
   const profile = useAuthStore((s) => s.profile);
   const deviceId = useAuthStore((s) => s.deviceId);
   const conversations = useConversationStore((s) => s.conversations);
@@ -69,6 +131,7 @@ export function ConversationSidebar({
   const friendRequests = useSocialStore((s) => s.friendRequests);
   const groupsById = useSocialStore((s) => s.groupsById);
   const groupCount = useSocialStore((s) => s.groups.length);
+  const friendMetaByUid = useExperienceStore((s) => s.friendMetaByUid);
 
   const [activeTab, setActiveTab] = useState<SidebarTab>('chats');
   const [targetUsername, setTargetUsername] = useState('');
@@ -132,6 +195,7 @@ export function ConversationSidebar({
     try {
       await lookupAndOpenDirectChat(trimmed);
       setTargetUsername('');
+      onConversationPicked?.();
     } catch (err) {
       if (err instanceof ApiError) {
         setLookupError(err.message);
@@ -143,6 +207,11 @@ export function ConversationSidebar({
     } finally {
       setLookingUp(false);
     }
+  };
+
+  const handlePickConversation = async (id: string) => {
+    await selectConversation(id);
+    onConversationPicked?.();
   };
 
   const handleLogout = async () => {
@@ -157,15 +226,20 @@ export function ConversationSidebar({
   const selfName = profile?.nickname || profile?.username || '用户';
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-r border-slate-200/85 bg-white dark:border-slate-800/85 dark:bg-slate-900/95">
+    <aside
+      className={`flex h-full w-full shrink-0 flex-col border-r border-slate-200/85 bg-white md:w-80 dark:border-slate-800/85 dark:bg-slate-900/95 ${className}`}
+    >
       {/* 当前用户信息栏 */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3.5 dark:border-slate-800/80">
         <div className="flex min-w-0 items-center gap-3">
-          <div
-            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br text-sm font-bold text-white shadow-xs ${getAvatarGradient(profile?.user_id ?? selfName)}`}
+          <button
+            type="button"
+            onClick={() => selfUserId && onOpenUserProfile(selfUserId)}
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br text-sm font-bold text-white shadow-xs transition hover:opacity-90 ${getAvatarGradient(profile?.user_id ?? selfName)}`}
+            title="查看个人资料"
           >
             {getAvatarInitial(selfName)}
-          </div>
+          </button>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <p className="truncate text-sm font-semibold">{selfName}</p>
@@ -181,7 +255,15 @@ export function ConversationSidebar({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-indigo-600 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-indigo-300"
+            title="偏好设置、缓存管理与快捷键 (⌘/)"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
           <button
             type="button"
             onClick={onToggleDarkMode}
@@ -216,7 +298,7 @@ export function ConversationSidebar({
         >
           <span className="inline-flex items-center gap-2 truncate">
             <Search className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
-            <span className="truncate">搜索历史消息...</span>
+            <span className="truncate">{t('searchPlaceholder')}</span>
           </span>
           <kbd className="shrink-0 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-400 shadow-2xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
             ⌘K
@@ -237,7 +319,7 @@ export function ConversationSidebar({
             }`}
           >
             <MessageSquare className="h-3.5 w-3.5" />
-            <span>消息</span>
+            <span>{t('tabChats')}</span>
             {totalUnread > 0 && (
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold leading-none text-white">
                 {totalUnread > 99 ? '99+' : totalUnread}
@@ -255,7 +337,7 @@ export function ConversationSidebar({
             }`}
           >
             <Users className="h-3.5 w-3.5" />
-            <span>联系人</span>
+            <span>{t('tabContacts')}</span>
             {pendingRequestCount > 0 && (
               <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold leading-none text-white">
                 {pendingRequestCount > 99 ? '99+' : pendingRequestCount}
@@ -273,7 +355,7 @@ export function ConversationSidebar({
             }`}
           >
             <UsersRound className="h-3.5 w-3.5" />
-            <span>群组</span>
+            <span>{t('tabGroups')}</span>
             {groupCount > 0 && (
               <span className="font-mono text-[10px] opacity-60">{groupCount}</span>
             )}
@@ -283,9 +365,20 @@ export function ConversationSidebar({
 
       {/* Tab 内容体 */}
       {activeTab === 'contacts' ? (
-        <ContactsPanel onOpenChat={() => setActiveTab('chats')} />
+        <ContactsPanel
+          onOpenChat={() => {
+            setActiveTab('chats');
+            onConversationPicked?.();
+          }}
+          onOpenUserProfile={onOpenUserProfile}
+        />
       ) : activeTab === 'groups' ? (
-        <GroupsPanel onOpenChat={() => setActiveTab('chats')} />
+        <GroupsPanel
+          onOpenChat={() => {
+            setActiveTab('chats');
+            onConversationPicked?.();
+          }}
+        />
       ) : (
         <>
           {/* 新建单聊输入框 */}
@@ -351,7 +444,9 @@ export function ConversationSidebar({
                   const groupMeta = isGroup ? groupsById[conv.peerId] : undefined;
                   const isReadFanout =
                     isGroup && (conv.fanoutMode === 'read' || groupMeta?.fanout_mode === 2);
+                  const remark = !isGroup ? friendMetaByUid[conv.peerId]?.remark : undefined;
                   const displayTitle =
+                    remark ||
                     (isGroup ? groupMeta?.name : undefined) ||
                     conv.title ||
                     conv.username ||
@@ -362,11 +457,11 @@ export function ConversationSidebar({
                       <div
                         role="button"
                         tabIndex={0}
-                        onClick={() => void selectConversation(id)}
+                        onClick={() => void handlePickConversation(id)}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
-                            void selectConversation(id);
+                            void handlePickConversation(id);
                           }
                         }}
                         className={`flex w-full cursor-pointer items-center gap-3 rounded-2xl px-3 py-2.5 text-left transition ${
@@ -467,7 +562,15 @@ export function ConversationSidebar({
 
                           <div className="mt-0.5 flex items-center justify-between gap-2">
                             <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                              <ConversationPreview id={id} preview={conv.lastMessagePreview} />
+                              <ConversationPreview
+                                id={id}
+                                preview={conv.lastMessagePreview}
+                                draft={conv.draft}
+                                isActive={active}
+                                selfUserId={selfUserId}
+                                readSeq={conv.readSeq}
+                                isGroup={isGroup}
+                              />
                             </p>
                             {conv.unreadCount > 0 && (
                               <span

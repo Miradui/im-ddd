@@ -155,6 +155,7 @@ export interface ChatMessage {
   readonly createdAtMs: number;
   readonly mentionedUserIds?: readonly string[];
   readonly mentionAll?: boolean;
+  readonly ext?: Readonly<Record<string, string>>;
   readonly errorReason?: string;
   readonly errorMessage?: string;
 }
@@ -260,12 +261,14 @@ export interface SendTextMessageOptions {
   convType?: ConversationTypeValue;
   mentionedUserIds?: readonly string[];
   mentionAll?: boolean;
+  ext?: Record<string, string>;
 }
 
 export interface SendMediaMessageOptions {
   retryClientMsgId?: string;
   conversationId?: string;
   convType?: ConversationTypeValue;
+  ext?: Record<string, string>;
 }
 
 export interface IMClientConfig {
@@ -466,6 +469,9 @@ export function protoMessageToChatMessage(item: MessageItem): ChatMessage {
 
   const recalledBy = item.recalledBy > 0n ? item.recalledBy.toString() : undefined;
   const recalledAtMs = Number(item.recalledAtMs) > 0 ? Number(item.recalledAtMs) : undefined;
+  const rawExt = item.payload?.ext;
+  const ext = rawExt && Object.keys(rawExt).length > 0 ? { ...rawExt } : undefined;
+  const mentionAll = item.payload?.body.case === 'text' && item.payload.body.value.mentionAll;
 
   return sanitizeMessage({
     localKey: clientMsgId,
@@ -484,7 +490,9 @@ export function protoMessageToChatMessage(item: MessageItem): ChatMessage {
     ...(recalledBy ? { recalledBy } : {}),
     ...(recalledAtMs ? { recalledAtMs } : {}),
     createdAtMs: Number(item.createdAtMs) || Date.now(),
+    ...(mentionAll ? { mentionAll: true } : {}),
     ...(mentionedUserIds ? { mentionedUserIds } : {}),
+    ...(ext ? { ext } : {}),
   });
 }
 
@@ -533,6 +541,9 @@ export function dtoToChatMessage(dto: MessageDTO): ChatMessage {
     dto.recalled_by && dto.recalled_by !== '0' ? String(dto.recalled_by) : undefined;
   const recalledAtMs =
     dto.recalled_at_ms && Number(dto.recalled_at_ms) > 0 ? Number(dto.recalled_at_ms) : undefined;
+  const rawExt = dto.payload?.ext;
+  const ext = rawExt && Object.keys(rawExt).length > 0 ? { ...rawExt } : undefined;
+  const mentionAll = dto.payload?.text?.mention_all === true;
 
   return sanitizeMessage({
     localKey: clientMsgId,
@@ -551,7 +562,9 @@ export function dtoToChatMessage(dto: MessageDTO): ChatMessage {
     ...(recalledBy ? { recalledBy } : {}),
     ...(recalledAtMs ? { recalledAtMs } : {}),
     createdAtMs: Number(dto.created_at_ms) || Date.now(),
+    ...(mentionAll ? { mentionAll: true } : {}),
     ...(mentionedUserIds ? { mentionedUserIds } : {}),
+    ...(ext ? { ext } : {}),
   });
 }
 
@@ -562,6 +575,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
   let voice: VoiceMediaPayload | undefined;
   let mentionedUserIds: string[] | undefined;
   let mentionAll = false;
+  let ext: Record<string, string> | undefined;
   let errorReason: string | undefined;
   try {
     const parsed = JSON.parse(stored.payloadJson) as {
@@ -572,10 +586,14 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
       voice?: VoiceMediaPayload;
       mentionedUserIds?: string[];
       mentionAll?: boolean;
+      ext?: Record<string, string>;
       errorReason?: string;
     };
     text = parsed.text ?? parsed.content ?? '';
     mentionAll = parsed.mentionAll === true;
+    if (parsed.ext && typeof parsed.ext === 'object' && Object.keys(parsed.ext).length > 0) {
+      ext = { ...parsed.ext };
+    }
     if (parsed.image && typeof parsed.image.mediaId === 'string') {
       image = {
         mediaId: parsed.image.mediaId,
@@ -628,6 +646,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
     createdAtMs: stored.createdAtMs,
     ...(mentionAll ? { mentionAll } : {}),
     ...(mentionedUserIds ? { mentionedUserIds } : {}),
+    ...(ext ? { ext } : {}),
     ...(errorReason ? { errorReason, errorMessage: errorReason } : {}),
   });
 }
@@ -635,6 +654,7 @@ export function storedMessageToChatMessage(stored: StoredMessage): ChatMessage {
 export function chatMessageToStoredMessage(msg: ChatMessage): StoredMessage {
   const payloadObj: Record<string, unknown> = { text: msg.text };
   if (msg.mentionAll) payloadObj.mentionAll = true;
+  if (msg.ext && Object.keys(msg.ext).length > 0) payloadObj.ext = msg.ext;
   if (msg.image) {
     payloadObj.image = msg.image;
   }
@@ -1028,6 +1048,7 @@ export class IMClient {
       new Set((options?.mentionedUserIds ?? []).filter((id) => /^\d+$/.test(id.trim()))),
     );
 
+    const ext = options?.ext && Object.keys(options.ext).length > 0 ? { ...options.ext } : {};
     const payload = create(MessagePayloadSchema, {
       body: {
         case: 'text',
@@ -1037,7 +1058,7 @@ export class IMClient {
           mentionAll: Boolean(options?.mentionAll),
         }),
       },
-      ext: {},
+      ext,
     });
 
     return this.dispatchOutgoingMessage({
@@ -1071,6 +1092,7 @@ export class IMClient {
       sizeBytes: Math.max(0, Math.round(image.sizeBytes || 0)),
     };
 
+    const ext = options?.ext && Object.keys(options.ext).length > 0 ? { ...options.ext } : {};
     const payload = create(MessagePayloadSchema, {
       body: {
         case: 'image',
@@ -1082,7 +1104,7 @@ export class IMClient {
           sizeBytes: BigInt(normalizedImage.sizeBytes),
         }),
       },
-      ext: {},
+      ext,
     });
 
     return this.dispatchOutgoingMessage({
@@ -1115,6 +1137,7 @@ export class IMClient {
       sizeBytes: Math.max(0, Math.round(file.sizeBytes || 0)),
     };
 
+    const ext = options?.ext && Object.keys(options.ext).length > 0 ? { ...options.ext } : {};
     const payload = create(MessagePayloadSchema, {
       body: {
         case: 'file',
@@ -1125,7 +1148,7 @@ export class IMClient {
           sizeBytes: BigInt(normalizedFile.sizeBytes),
         }),
       },
-      ext: {},
+      ext,
     });
 
     return this.dispatchOutgoingMessage({
@@ -1279,6 +1302,7 @@ export class IMClient {
     const clientMsgId = options?.retryClientMsgId?.trim() || generateId('cli');
     const createdAtMs = Date.now();
 
+    const payloadExt = payload.ext && Object.keys(payload.ext).length > 0 ? { ...payload.ext } : undefined;
     const optimistic: ChatMessage = {
       localKey: clientMsgId,
       msgId: '',
@@ -1295,6 +1319,7 @@ export class IMClient {
       createdAtMs,
       ...(payload.body.case === 'text' && payload.body.value.mentionAll ? { mentionAll: true } : {}),
       ...(mentionedUserIds && mentionedUserIds.length > 0 ? { mentionedUserIds } : {}),
+      ...(payloadExt ? { ext: payloadExt } : {}),
     };
 
     const req = create(SendMsgReqSchema, {
@@ -1384,6 +1409,71 @@ export class IMClient {
 
     const floor = Math.max(minVisibleSeq, this.visibilityFloors.get(conversationId) ?? 0);
     return cached.filter((msg) => !msg.seq || msg.seq > floor).map((msg) => this.applyRecall(msg));
+  }
+
+  /**
+   * 向上分页加载更早的历史消息（先读本地 IndexedDB，缺段时按 [fromSeq, beforeSeq-1] 补拉远端）。
+   */
+  async loadOlderMessages(
+    conversationId: string,
+    beforeSeq: number,
+    minVisibleSeq = 0,
+    limit = 50,
+  ): Promise<{ messages: ChatMessage[]; hasMore: boolean }> {
+    const floor = Math.max(minVisibleSeq, this.visibilityFloors.get(conversationId) ?? 0);
+    const wantTo = beforeSeq - 1;
+    if (wantTo <= floor) {
+      return { messages: [], hasMore: false };
+    }
+    const wantFrom = Math.max(floor + 1, beforeSeq - limit);
+    const expectedCount = wantTo - wantFrom + 1;
+
+    let rows: ChatMessage[] = [];
+    if (this.db) {
+      const stored = await this.db.getMessagesBeforeSeq(conversationId, beforeSeq, limit);
+      rows = stored.map(storedMessageToChatMessage).filter((m) => m.seq >= wantFrom && m.seq <= wantTo);
+    }
+
+    if (rows.length < expectedCount && this.session) {
+      try {
+        const resp = await this.httpClient.syncMessages(conversationId, wantFrom, wantTo, limit);
+        const fetched = (resp.messages ?? [])
+          .map(dtoToChatMessage)
+          .filter((m) => m.conversationId === conversationId && m.seq >= wantFrom && m.seq <= wantTo && m.seq > floor)
+          .map((m) => this.applyRecall(m));
+        if (fetched.length > 0 && this.db) {
+          await this.db.upsertMessages(fetched.map(chatMessageToStoredMessage));
+          const merged = await this.db.getMessagesBeforeSeq(conversationId, beforeSeq, limit);
+          rows = merged.map(storedMessageToChatMessage).filter((m) => m.seq > floor);
+        } else if (fetched.length > 0) {
+          rows = fetched;
+        }
+      } catch (err) {
+        this.log(
+          'warn',
+          'sync',
+          `向上分页加载历史失败 conv=${conversationId} range=[${wantFrom}..${wantTo}]: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const visible = rows
+      .filter((m) => m.seq > floor)
+      .map((m) => this.applyRecall(m))
+      .sort((a, b) => a.seq - b.seq);
+    const oldestSeq = visible.length > 0 ? visible[0].seq : wantFrom;
+    return {
+      messages: visible,
+      hasMore: oldestSeq > floor + 1,
+    };
+  }
+
+  /**
+   * 仅本地落盘当前会话草稿，切换会话与刷新页面后独立恢复。
+   */
+  async saveLocalDraft(conversationId: string, draft: string): Promise<void> {
+    if (!this.db) return;
+    await this.db.updateConversationSettings(conversationId, { draft });
   }
 
   /**

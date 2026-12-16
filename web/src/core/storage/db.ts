@@ -434,6 +434,78 @@ export class IMDatabase extends Dexie {
     return [...committed.reverse(), ...pending];
   }
 
+  async getMessagesBeforeSeq(
+    conversationId: string,
+    beforeSeq: number,
+    limit = 50,
+  ): Promise<StoredMessage[]> {
+    if (beforeSeq <= 1) {
+      return [];
+    }
+    const conv = await this.conversations.get(conversationId);
+    const minSeq = Math.max(1, (conv?.minVisibleSeq ?? 0) + 1);
+    if (beforeSeq <= minSeq) {
+      return [];
+    }
+    const rows = await this.messages
+      .where('[conversationId+seq]')
+      .between([conversationId, minSeq], [conversationId, beforeSeq], true, false)
+      .reverse()
+      .limit(limit)
+      .toArray();
+    return rows.reverse();
+  }
+
+  async getCacheStats(): Promise<{
+    conversations: number;
+    messages: number;
+    pendingOutbox: number;
+    recalls: number;
+    approxBytes: number;
+  }> {
+    const [conversations, allMsgs, pendingOutbox, recalls] = await Promise.all([
+      this.conversations.count(),
+      this.messages.toArray(),
+      this.pendingOutbox.count(),
+      this.recalledMessages.count(),
+    ]);
+    let approxBytes = conversations * 320 + pendingOutbox * 512 + recalls * 128;
+    for (const m of allMsgs) {
+      approxBytes += 180 + (m.payloadJson?.length ?? 0) * 2;
+    }
+    return {
+      conversations,
+      messages: allMsgs.length,
+      pendingOutbox,
+      recalls,
+      approxBytes,
+    };
+  }
+
+  async pruneInactiveMessages(keepConversationId: string | null): Promise<number> {
+    return this.transaction('rw', this.messages, async () => {
+      const toDelete = await this.messages
+        .filter((m) => m.seq > 0 && m.conversationId !== keepConversationId)
+        .primaryKeys();
+      if (toDelete.length > 0) {
+        await this.messages.bulkDelete(toDelete);
+      }
+      return toDelete.length;
+    });
+  }
+
+  async clearAllCachedMessages(): Promise<void> {
+    await this.transaction('rw', this.messages, this.conversations, async () => {
+      const keys = await this.messages.filter((m) => m.seq > 0).primaryKeys();
+      if (keys.length > 0) {
+        await this.messages.bulkDelete(keys);
+      }
+      await this.conversations.toCollection().modify((conv) => {
+        conv.localSeq = conv.minVisibleSeq ?? 0;
+      });
+    });
+  }
+
   async queueOutgoing(message: StoredMessage, item: PendingOutboxItem): Promise<boolean> {
     return this.transaction('rw', this.messages, this.pendingOutbox, this.conversations, async () => {
       const current = await this.messages.get(message.localKey);

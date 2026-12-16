@@ -1,0 +1,102 @@
+import { useExperienceStore, type LocalePreference } from '@/stores/experienceStore';
+
+const DICT = {
+  'zh-CN': {
+    searchPlaceholder: '搜索历史消息...',
+    tabChats: '会话',
+    tabContacts: '联系人',
+    tabGroups: '群聊',
+    settings: '偏好与缓存',
+    themeLight: '浅色',
+    themeDark: '深色',
+    themeSystem: '跟随系统',
+    reply: '引用',
+    forward: '转发',
+    multiSelect: '多选',
+    recall: '撤回',
+    pinMsg: '置顶消息',
+    unpinMsg: '取消置顶',
+    react: '回应',
+    loadOlder: '加载更早消息',
+    loadingOlder: '正在加载更早历史...',
+    noMoreHistory: '已到最早可见记录',
+    unreadDivider: '以下为新消息',
+    jumpBottom: '回到底部',
+    newMessagesBelow: '条新消息',
+    recalledOriginal: '原消息已撤回',
+    clearedOriginal: '原消息已被清空，不可见',
+    unavailableOriginal: '原消息暂不可见',
+    draftTag: '[草稿]',
+    atMeTag: '[有人@我]',
+    forwardSingle: '逐条转发',
+    forwardMerged: '合并转发',
+    copySelected: '复制文本',
+    cancelSelect: '取消多选',
+    selectedCount: '已选',
+    mediaGallery: '聊天媒体',
+    devTools: 'DevTools',
+    groupManage: '群管理',
+    normalMode: '普通聊天模式',
+    debugMode: 'DevTools 调试模式',
+    shortcutsTitle: '快捷键与偏好设置',
+    cacheTitle: '本地 IndexedDB 缓存管理',
+    notificationsTitle: '桌面消息通知',
+  },
+  'en-US': {
+    searchPlaceholder: 'Search history...',
+    tabChats: 'Chats',
+    tabContacts: 'Contacts',
+    tabGroups: 'Groups',
+    settings: 'Settings & Cache',
+    themeLight: 'Light',
+    themeDark: 'Dark',
+    themeSystem: 'System',
+    reply: 'Reply',
+    forward: 'Forward',
+    multiSelect: 'Select',
+    recall: 'Recall',
+    pinMsg: 'Pin',
+    unpinMsg: 'Unpin',
+    react: 'React',
+    loadOlder: 'Load older messages',
+    loadingOlder: 'Loading older history...',
+    noMoreHistory: 'Beginning of visible history',
+    unreadDivider: 'New messages below',
+    jumpBottom: 'Jump to bottom',
+    newMessagesBelow: 'new messages',
+    recalledOriginal: 'Original message recalled',
+    clearedOriginal: 'Original message cleared',
+    unavailableOriginal: 'Original message unavailable',
+    draftTag: '[Draft]',
+    atMeTag: '[@You]',
+    forwardSingle: 'Forward One-by-One',
+    forwardMerged: 'Merge & Forward',
+    copySelected: 'Copy Text',
+    cancelSelect: 'Cancel',
+    selectedCount: 'Selected',
+    mediaGallery: 'Media',
+    devTools: 'DevTools',
+    groupManage: 'Group',
+    normalMode: 'Standard Chat Mode',
+    debugMode: 'DevTools Debug Mode',
+    shortcutsTitle: 'Preferences & Shortcuts',
+    cacheTitle: 'Local IndexedDB Cache',
+    notificationsTitle: 'Desktop Notifications',
+  },
+} as const;
+
+export type I18nKey = keyof (typeof DICT)['zh-CN'];
+
+export function translate(locale: LocalePreference, key: I18nKey): string {
+  return DICT[locale]?.[key] ?? DICT['zh-CN'][key];
+}
+
+export function useI18n() {
+  const locale = useExperienceStore((s) => s.locale);
+  const setLocale = useExperienceStore((s) => s.setLocale);
+  return {
+    locale,
+    setLocale,
+    t: (key: I18nKey) => translate(locale, key),
+  };
+}

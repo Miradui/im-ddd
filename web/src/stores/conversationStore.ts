@@ -53,9 +53,13 @@ export interface ConversationState {
   orderedIds: string[];
   activeConversationId: string | null;
   userProfiles: Record<string, UserProfileDTO>;
+  memberReadSeqs: Record<string, Record<string, number>>;
+  unreadAnchorByConv: Record<string, { readSeq: number; unreadCount: number }>;
   syncVersion: number;
 
   setActiveConversation: (conversationId: string | null) => void;
+  clearUnreadAnchor: (conversationId: string) => void;
+  setConversationDraft: (conversationId: string, draft: string) => void;
   upsertProfiles: (profiles: readonly UserProfileDTO[]) => void;
   openDirectChat: (selfUserId: string, peer: UserProfileDTO) => string;
   openGroupChat: (group: GroupInfoDTO) => string;
@@ -97,9 +101,53 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
   orderedIds: [],
   activeConversationId: null,
   userProfiles: {},
+  memberReadSeqs: {},
+  unreadAnchorByConv: {},
   syncVersion: 0,
 
-  setActiveConversation: (conversationId) => set({ activeConversationId: conversationId }),
+  setActiveConversation: (conversationId) =>
+    set((state) => {
+      const nextAnchors = { ...state.unreadAnchorByConv };
+      if (state.activeConversationId && state.activeConversationId !== conversationId) {
+        delete nextAnchors[state.activeConversationId];
+      }
+      if (conversationId) {
+        const conv = state.conversations[conversationId];
+        if (conv && conv.unreadCount > 0 && !nextAnchors[conversationId]) {
+          nextAnchors[conversationId] = {
+            readSeq: conv.readSeq,
+            unreadCount: conv.unreadCount,
+          };
+        }
+      }
+      return {
+        activeConversationId: conversationId,
+        unreadAnchorByConv: nextAnchors,
+      };
+    }),
+
+  clearUnreadAnchor: (conversationId) =>
+    set((state) => {
+      if (!state.unreadAnchorByConv[conversationId]) return state;
+      const next = { ...state.unreadAnchorByConv };
+      delete next[conversationId];
+      return { unreadAnchorByConv: next };
+    }),
+
+  setConversationDraft: (conversationId, draft) =>
+    set((state) => {
+      const conv = state.conversations[conversationId];
+      if (!conv || conv.draft === draft) return state;
+      return {
+        conversations: {
+          ...state.conversations,
+          [conversationId]: {
+            ...conv,
+            draft,
+          },
+        },
+      };
+    }),
 
   upsertProfiles: (profiles) => {
     if (profiles.length === 0) {
@@ -592,12 +640,21 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
         };
       }
 
+      const prevMembers = state.memberReadSeqs[event.conversationId] ?? {};
+      const nextMemberRead = Math.max(prevMembers[event.readerUserId] ?? 0, event.readSeq);
       return {
         conversations: {
           ...state.conversations,
           [event.conversationId]: {
             ...conv,
             peerReadSeq: Math.max(conv.peerReadSeq, event.readSeq),
+          },
+        },
+        memberReadSeqs: {
+          ...state.memberReadSeqs,
+          [event.conversationId]: {
+            ...prevMembers,
+            [event.readerUserId]: nextMemberRead,
           },
         },
       };
@@ -674,6 +731,8 @@ export const useConversationStore = create<ConversationState>((set, get) => ({
       orderedIds: [],
       activeConversationId: null,
       userProfiles: {},
+      memberReadSeqs: {},
+      unreadAnchorByConv: {},
       syncVersion: 0,
     }),
 }));

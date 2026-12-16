@@ -4,10 +4,12 @@ import {
   Ban,
   Check,
   CheckCircle2,
+  FolderPlus,
   Loader2,
   MessageSquare,
   RefreshCw,
   ShieldCheck,
+  Tag,
   UserPlus,
   Users,
   UserX,
@@ -27,10 +29,12 @@ import {
 import { getAvatarGradient, getAvatarInitial } from '@/features/shared/ui-utils';
 import { useAuthStore } from '@/stores/authStore';
 import { useConversationStore } from '@/stores/conversationStore';
+import { useExperienceStore } from '@/stores/experienceStore';
 import { useSocialStore } from '@/stores/socialStore';
 
 interface ContactsPanelProps {
   onOpenChat: () => void;
+  onOpenUserProfile?: (userId: string) => void;
 }
 
 function getErrorMessage(err: unknown, fallback: string): string {
@@ -40,19 +44,25 @@ function getErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-export function ContactsPanel({ onOpenChat }: ContactsPanelProps) {
+export function ContactsPanel({ onOpenChat, onOpenUserProfile }: ContactsPanelProps) {
   const selfUserId = useAuthStore((s) => s.profile?.user_id ?? '');
   const friends = useSocialStore((s) => s.friends);
   const friendRequests = useSocialStore((s) => s.friendRequests);
   const loadingFriends = useSocialStore((s) => s.loadingFriends);
   const loadingRequests = useSocialStore((s) => s.loadingRequests);
   const userProfiles = useConversationStore((s) => s.userProfiles);
+  const friendMetaByUid = useExperienceStore((s) => s.friendMetaByUid);
+  const friendGroups = useExperienceStore((s) => s.friendGroups);
+  const addFriendGroup = useExperienceStore((s) => s.addFriendGroup);
 
   const [targetUsername, setTargetUsername] = useState('');
   const [greeting, setGreeting] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [activeGroup, setActiveGroup] = useState<string>('ALL');
+  const [addingGroup, setAddingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
 
   const pendingIncoming = friendRequests.filter(
     (r) => r.status === 'PENDING' && r.to_user_id === selfUserId,
@@ -60,6 +70,13 @@ export function ContactsPanel({ onOpenChat }: ContactsPanelProps) {
   const pendingOutgoing = friendRequests.filter(
     (r) => r.status === 'PENDING' && r.from_user_id === selfUserId,
   );
+
+  const filteredFriends = friends.filter((f) => {
+    if (activeGroup === 'ALL') return true;
+    const g = friendMetaByUid[f.user_id]?.group || '';
+    if (activeGroup === 'UNGROUPED') return !g;
+    return g === activeGroup;
+  });
 
   const handleSendRequest = async (e: FormEvent) => {
     e.preventDefault();
@@ -150,6 +167,16 @@ export function ContactsPanel({ onOpenChat }: ContactsPanelProps) {
 
   const handleRefresh = () => {
     void Promise.all([refreshFriendRequests(), refreshFriends()]);
+  };
+
+  const handleCreateGroup = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newGroupName.trim();
+    if (!trimmed) return;
+    addFriendGroup(trimmed);
+    setActiveGroup(trimmed);
+    setNewGroupName('');
+    setAddingGroup(false);
   };
 
   return (
@@ -309,11 +336,62 @@ export function ContactsPanel({ onOpenChat }: ContactsPanelProps) {
           </section>
         )}
 
+        {/* 好友分组筛选条 */}
+        <section className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1 px-1">
+            {[
+              { key: 'ALL', label: `全部 (${friends.length})` },
+              ...friendGroups.map((g) => ({ key: g, label: g })),
+              { key: 'UNGROUPED', label: '未分组' },
+            ].map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setActiveGroup(tab.key)}
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium transition ${
+                  activeGroup === tab.key
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setAddingGroup((v) => !v)}
+              className="inline-flex items-center gap-0.5 rounded-full border border-dashed border-slate-300 px-2 py-0.5 text-[10px] text-slate-500 hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-400"
+              title="新建好友分组"
+            >
+              <FolderPlus className="h-2.5 w-2.5" />
+              分组
+            </button>
+          </div>
+
+          {addingGroup && (
+            <form onSubmit={handleCreateGroup} className="flex items-center gap-1.5 px-1">
+              <input
+                type="text"
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                placeholder="新分组名称..."
+                className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white"
+              >
+                添加
+              </button>
+            </form>
+          )}
+        </section>
+
         {/* 好友列表 */}
         <section className="space-y-1.5">
           <div className="flex items-center justify-between px-1.5">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              好友列表 ({friends.length})
+              好友列表 ({filteredFriends.length})
             </span>
             <button
               type="button"
@@ -329,21 +407,25 @@ export function ContactsPanel({ onOpenChat }: ContactsPanelProps) {
             </button>
           </div>
 
-          {friends.length === 0 ? (
+          {filteredFriends.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200/80 px-4 py-8 text-center dark:border-slate-800">
               <Users className="h-6 w-6 text-slate-400" />
               <p className="mt-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-                暂无好友
+                {friends.length === 0 ? '暂无好友' : '该分组下暂无好友'}
               </p>
               <p className="mt-1 text-[11px] text-slate-400">
-                在上方输入用户名发送好友申请
+                {friends.length === 0
+                  ? '在上方输入用户名发送好友申请'
+                  : '点击好友资料卡即可设置备注与分组'}
               </p>
             </div>
           ) : (
             <ul className="space-y-1.5">
-              {friends.map((friend) => {
+              {filteredFriends.map((friend) => {
                 const profile = userProfiles[friend.user_id];
+                const meta = friendMetaByUid[friend.user_id];
                 const displayName =
+                  meta?.remark ||
                   friend.remark ||
                   profile?.nickname ||
                   profile?.username ||
@@ -357,16 +439,28 @@ export function ContactsPanel({ onOpenChat }: ContactsPanelProps) {
                     className="rounded-2xl border border-slate-200/75 bg-white p-2.5 transition hover:border-indigo-300/60 dark:border-slate-800/80 dark:bg-slate-900/70 dark:hover:border-indigo-500/40"
                   >
                     <div className="flex items-center gap-2.5">
-                      <div
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br text-xs font-bold text-white shadow-2xs ${getAvatarGradient(friend.user_id)}`}
+                      <button
+                        type="button"
+                        onClick={() => onOpenUserProfile?.(friend.user_id)}
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br text-xs font-bold text-white shadow-2xs transition hover:scale-105 ${getAvatarGradient(friend.user_id)}`}
+                        title="查看资料卡并编辑备注/分组"
                       >
                         {getAvatarInitial(displayName)}
-                      </div>
+                      </button>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          <button
+                            type="button"
+                            onClick={() => onOpenUserProfile?.(friend.user_id)}
+                            className="truncate text-left text-xs font-semibold text-slate-800 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400"
+                          >
                             {displayName}
-                          </span>
+                          </button>
+                          {meta?.group && (
+                            <span className="shrink-0 rounded-md bg-indigo-50 px-1.5 py-0.2 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300">
+                              {meta.group}
+                            </span>
+                          )}
                           {friend.is_blocked && (
                             <span className="shrink-0 rounded-md bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 dark:bg-rose-950/70 dark:text-rose-300">
                               已拉黑
@@ -380,6 +474,17 @@ export function ContactsPanel({ onOpenChat }: ContactsPanelProps) {
                     </div>
 
                     <div className="mt-2 flex items-center justify-end gap-1.5">
+                      {onOpenUserProfile && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenUserProfile(friend.user_id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-indigo-50 hover:text-indigo-600 dark:bg-slate-800 dark:text-slate-300"
+                          title="编辑备注与分组"
+                        >
+                          <Tag className="h-3 w-3" />
+                          备注
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleOpenDirectChat(friend.user_id)}

@@ -41,6 +41,8 @@ export function mergeAndSortMessages(
       image: msg.image ?? prev.image,
       file: msg.file ?? prev.file,
       voice: msg.voice ?? prev.voice,
+      ext: msg.ext ?? prev.ext,
+      mentionAll: msg.mentionAll || prev.mentionAll,
       status: isRecalled ? 'recalled' : nextSeq > 0 ? 'sent' : msg.status,
       recalledBy: isRecalled ? (msg.recalledBy ?? prev.recalledBy) : undefined,
       recalledAtMs: isRecalled ? (msg.recalledAtMs ?? prev.recalledAtMs) : undefined,
@@ -91,6 +93,7 @@ export interface MessageState {
   markMessageFailed: (conversationId: string, clientMsgId: string, reason: string) => void;
   markMessageRecalled: (event: MessageRecalledEvent) => void;
   clearConversation: (conversationId: string, minVisibleSeq: number, pendingIds: ReadonlySet<string>) => void;
+  evictConversation: (conversationId: string) => void;
   hideHistoryThrough: (conversationId: string, floor: number) => void;
   setHighlightedMsgId: (msgId: string | null) => void;
   setLoading: (conversationId: string, loading: boolean) => void;
@@ -204,6 +207,14 @@ export const useMessageStore = create<MessageState>((set) => ({
           [event.conversationId]: copy,
         },
       };
+    }),
+
+  evictConversation: (conversationId) =>
+    set((state) => {
+      if (!(conversationId in state.byConversation)) return state;
+      const next = { ...state.byConversation };
+      delete next[conversationId];
+      return { byConversation: next };
     }),
 
   hideHistoryThrough: (conversationId, floor) => set((state) => {
