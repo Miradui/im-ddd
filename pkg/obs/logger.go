@@ -16,8 +16,13 @@ type ctxKey int
 
 const (
 	traceIDCtxKey ctxKey = iota + 1
+	requestIDCtxKey
 	loggerCtxKey
 )
+
+// MaxTraceIDBytes bounds internal trace IDs and logged request correlation IDs
+// so untrusted client metadata cannot inflate logs, envelopes, or Kafka headers.
+const MaxTraceIDBytes = 128
 
 // WithTraceID returns a child context carrying traceID for automatic structured log injection.
 func WithTraceID(ctx context.Context, traceID string) context.Context {
@@ -29,6 +34,28 @@ func WithTraceID(ctx context.Context, traceID string) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, traceIDCtxKey, traceID)
+}
+
+// WithRequestID returns a child context carrying a client/request correlation ID
+// separately from internal distributed trace IDs.
+func WithRequestID(ctx context.Context, requestID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requestIDCtxKey, requestID)
+}
+
+// RequestIDFromContext extracts the request correlation ID stored in ctx, if any.
+func RequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(requestIDCtxKey).(string)
+	return v
 }
 
 // TraceIDFromContext extracts the trace ID stored in ctx, falling back to the active
@@ -120,9 +147,22 @@ func (h *traceContextHandler) Enabled(ctx context.Context, level slog.Level) boo
 }
 
 func (h *traceContextHandler) Handle(ctx context.Context, r slog.Record) error {
-	if traceID := TraceIDFromContext(ctx); traceID != "" {
+	traceID := TraceIDFromContext(ctx)
+	requestID := RequestIDFromContext(ctx)
+	if traceID != "" || requestID != "" {
 		r = r.Clone()
-		r.AddAttrs(slog.String("trace_id", traceID))
+		if traceID != "" {
+			if len(traceID) > MaxTraceIDBytes {
+				traceID = traceID[:MaxTraceIDBytes]
+			}
+			r.AddAttrs(slog.String("trace_id", traceID))
+		}
+		if requestID != "" {
+			if len(requestID) > MaxTraceIDBytes {
+				requestID = requestID[:MaxTraceIDBytes]
+			}
+			r.AddAttrs(slog.String("request_id", requestID))
+		}
 	}
 	return h.next.Handle(ctx, r)
 }

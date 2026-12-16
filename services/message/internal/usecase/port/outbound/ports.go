@@ -74,12 +74,11 @@ type BatchIdempotencyStore interface {
 	SetMany(ctx context.Context, entries []IdempotencyEntry) error
 }
 
-// BatchAppendItem bundles one message's persistence parameters with per-item trace metadata
-// so each outbox record keeps its own W3C traceparent when committed in a batch transaction.
+// BatchAppendItem bundles one message's persistence parameters with its W3C traceparent
+// so each outbox record keeps its own distributed trace context when committed in a batch transaction.
 type BatchAppendItem struct {
 	Params      model.NewMessageParams
 	Traceparent string
-	TraceID     string
 }
 
 // MessageRepository persists Message aggregates atomically alongside their outbox events.

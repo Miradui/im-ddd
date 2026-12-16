@@ -208,7 +208,7 @@ func (r *MessageRepository) AppendBatchWithOutbox(
 		}
 	}
 	if len(items) == 1 {
-		itemCtx := buildItemTraceContext(ctx, items[0].Traceparent, items[0].TraceID)
+		itemCtx := buildItemTraceContext(ctx, items[0].Traceparent)
 		msg, err := r.AppendWithOutbox(itemCtx, items[0].Params)
 		if err != nil {
 			return nil, err
@@ -219,7 +219,7 @@ func (r *MessageRepository) AppendBatchWithOutbox(
 	itemTraceCtxs := make([]context.Context, len(items))
 	links := make([]trace.Link, 0, len(items))
 	for i, item := range items {
-		itemCtx := buildItemTraceContext(ctx, item.Traceparent, item.TraceID)
+		itemCtx := buildItemTraceContext(ctx, item.Traceparent)
 		itemTraceCtxs[i] = itemCtx
 		if item.Traceparent != "" {
 			if sc := trace.SpanContextFromContext(itemCtx); sc.IsValid() {
@@ -304,15 +304,11 @@ func (r *MessageRepository) AppendBatchWithOutbox(
 	}
 }
 
-func buildItemTraceContext(fallback context.Context, traceparent, traceID string) context.Context {
-	itemCtx := fallback
-	if traceparent != "" {
-		itemCtx = obs.ExtractTraceparent(fallback, traceparent)
+func buildItemTraceContext(fallback context.Context, traceparent string) context.Context {
+	if traceparent == "" {
+		return fallback
 	}
-	if traceID != "" {
-		itemCtx = obs.WithTraceID(itemCtx, traceID)
-	}
-	return itemCtx
+	return obs.ExtractTraceparent(fallback, traceparent)
 }
 
 // UpdateWithOutbox updates an existing Message (e.g. recall state transition) and writes

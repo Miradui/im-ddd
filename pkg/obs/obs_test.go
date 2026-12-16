@@ -48,6 +48,40 @@ func TestLoggerInjectsTraceID(t *testing.T) {
 	}
 }
 
+func TestRequestIDIsolatedFromTraceID(t *testing.T) {
+	var buf bytes.Buffer
+	logger := obs.NewLoggerWithWriter(config.LogConfig{
+		Level:       "debug",
+		Format:      "json",
+		ServiceName: "test-svc",
+	}, &buf)
+
+	longReqID := strings.Repeat("r", obs.MaxTraceIDBytes+64)
+	ctx := obs.WithRequestID(context.Background(), longReqID)
+	if got := obs.TraceIDFromContext(ctx); got != "" {
+		t.Fatalf("request ID leaked into TraceIDFromContext: %q", got)
+	}
+	if got := obs.TraceparentOrTraceID(ctx); got != "" {
+		t.Fatalf("request ID leaked into TraceparentOrTraceID: %q", got)
+	}
+	if got := obs.RequestIDFromContext(ctx); got != longReqID {
+		t.Fatalf("RequestIDFromContext length=%d, want %d", len(got), len(longReqID))
+	}
+
+	logger.InfoContext(ctx, "correlated request")
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("unmarshal json log: %v (raw=%s)", err, buf.String())
+	}
+	if _, hasTrace := entry["trace_id"]; hasTrace {
+		t.Fatalf("expected no trace_id when only request_id is set, got %+v", entry)
+	}
+	gotReq, _ := entry["request_id"].(string)
+	if len(gotReq) != obs.MaxTraceIDBytes {
+		t.Fatalf("expected logged request_id to be bounded to %d bytes, got %d", obs.MaxTraceIDBytes, len(gotReq))
+	}
+}
+
 func TestStartAdminServer(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	counter := prometheus.NewCounter(prometheus.CounterOpts{

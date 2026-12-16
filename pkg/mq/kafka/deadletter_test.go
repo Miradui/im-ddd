@@ -1,7 +1,9 @@
 package kafka
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,5 +41,17 @@ func TestReplayRestoresSource(t *testing.T) {
 	meta, err := InspectDeadLetter(again, "cg")
 	if err != nil || !meta.Replay || meta.Offset != 17 || len(again.Headers) != len(dlq.Headers) {
 		t.Fatal(meta, err)
+	}
+}
+
+func TestValidatePublishableRecord(t *testing.T) {
+	if err := ValidatePublishableRecord("c2c:1001_1002", make([]byte, 4096), "trace-1", ""); err != nil {
+		t.Fatalf("normal record should be publishable: %v", err)
+	}
+	if err := ValidatePublishableRecord("c2c:1001_1002", make([]byte, DefaultMaxProduceRecordBytes-100), "", ""); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("oversized record should fail with ErrRecordTooLarge, got %v", err)
+	}
+	if err := ValidatePublishableRecord("c2c:1001_1002", make([]byte, 512*1024), strings.Repeat("t", 512*1024), ""); !errors.Is(err, ErrRecordTooLarge) {
+		t.Fatalf("inflated trace header should fail with ErrRecordTooLarge, got %v", err)
 	}
 }

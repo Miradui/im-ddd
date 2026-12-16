@@ -19,6 +19,92 @@ const TraceIDHeaderKey = "x-trace-id"
 // TraceparentHeaderKey is the standard W3C Trace Context header key carried in Kafka records.
 const TraceparentHeaderKey = "traceparent"
 
+// DefaultMaxProduceRecordBytes matches Kafka's default message.max.bytes and
+// franz-go's default ProducerBatchMaxBytes (1,000,012 bytes).
+const DefaultMaxProduceRecordBytes = 1_000_012
+
+const (
+	kafkaRecordBatchOverhead  = 61
+	publishBatchDeltaHeadroom = 32
+	w3cTraceIDBytes           = 32
+	w3cTraceparentBytes       = 55
+)
+
+// ErrRecordTooLarge indicates a record would exceed DefaultMaxProduceRecordBytes
+// once Kafka v2 RecordBatch framing and trace headers are accounted for.
+var ErrRecordTooLarge = errors.New("kafka: record exceeds max produce batch bytes")
+
+// EstimateRecordBatchBytes returns the Kafka v2 wire size (in bytes) of a
+// single-record batch carrying key, value, and headers.
+func EstimateRecordBatchBytes(key, value []byte, headers ...kgo.RecordHeader) int {
+	keyLen := -1
+	if key != nil {
+		keyLen = len(key)
+	}
+	valLen := -1
+	if value != nil {
+		valLen = len(value)
+	}
+	headerSizes := make([][2]int, len(headers))
+	for i, h := range headers {
+		headerSizes[i] = [2]int{len(h.Key), len(h.Value)}
+	}
+	return estimateRecordBatchBytes(keyLen, valLen, headerSizes)
+}
+
+// ValidatePublishableRecord checks whether a single record with partitionKey, payload,
+// and optional traceID/traceparent headers fits within DefaultMaxProduceRecordBytes.
+// It reserves headroom for W3C traceparent and x-trace-id headers attached by the
+// outbox relay and producer at publish time, plus multi-record batch delta varints.
+func ValidatePublishableRecord(partitionKey string, payload []byte, traceID, traceparent string) error {
+	keyLen := -1
+	if partitionKey != "" {
+		keyLen = len(partitionKey)
+	}
+	valLen := -1
+	if payload != nil {
+		valLen = len(payload)
+	}
+	headerSizes := [][2]int{
+		{len(TraceIDHeaderKey), max(len(traceID), w3cTraceIDBytes)},
+		{len(TraceparentHeaderKey), max(len(traceparent), w3cTraceparentBytes)},
+	}
+	total := estimateRecordBatchBytes(keyLen, valLen, headerSizes) + publishBatchDeltaHeadroom
+	if total > DefaultMaxProduceRecordBytes {
+		return fmt.Errorf("%w: estimated %d bytes exceeds limit %d", ErrRecordTooLarge, total, DefaultMaxProduceRecordBytes)
+	}
+	return nil
+}
+
+func estimateRecordBatchBytes(keyLen, valLen int, headerSizes [][2]int) int {
+	// Record attributes (1) + timestampDelta varint (1) + offsetDelta varint (1).
+	body := 3
+	body += signedVarintLen(keyLen)
+	if keyLen > 0 {
+		body += keyLen
+	}
+	body += signedVarintLen(valLen)
+	if valLen > 0 {
+		body += valLen
+	}
+	body += signedVarintLen(len(headerSizes))
+	for _, h := range headerSizes {
+		body += signedVarintLen(h[0]) + h[0]
+		body += signedVarintLen(h[1]) + h[1]
+	}
+	return kafkaRecordBatchOverhead + signedVarintLen(body) + body
+}
+
+func signedVarintLen(v int) int {
+	u := uint64((int64(v) << 1) ^ (int64(v) >> 63))
+	n := 1
+	for u >= 0x80 {
+		u >>= 7
+		n++
+	}
+	return n
+}
+
 // Producer wraps a franz-go client for synchronous, broker-acknowledged publishing
 // with partition key routing and trace_id header propagation.
 type Producer struct {
@@ -107,7 +193,7 @@ func (p *Producer) record(ctx context.Context, topic, partitionKey string, paylo
 		recHeaders = append(recHeaders, h)
 	}
 	if !hasTraceHeader {
-		if traceID := obs.TraceIDFromContext(ctx); traceID != "" {
+		if traceID := obs.TraceIDFromContext(ctx); traceID != "" && len(traceID) <= obs.MaxTraceIDBytes {
 			recHeaders = append(recHeaders, kgo.RecordHeader{
 				Key:   TraceIDHeaderKey,
 				Value: []byte(traceID),

@@ -19,6 +19,8 @@ jobs:
     env:
       COMPOSE_PROJECT_NAME: reliability-${{ github.run_id }}-${{ github.run_attempt }}
       COMPOSE_PROFILES: search
+      GATEWAY_CHAOS_ENABLED: 'true'
+      GATEWAY_SEND_BATCH_SIZE: '32'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,8 +62,6 @@ jobs:
           SEQ_SEGMENT_STEP: '20'
           GROUP_READ_FANOUT_THRESHOLD: '3'
           GROUP_WRITE_FANOUT_HYSTERESIS: '3'
-          GATEWAY_CHAOS_ENABLED: 'true'
-          GATEWAY_SEND_BATCH_SIZE: '32'
           DELIVERY_PARTITION_WORKERS: '4'
         run: |
           make m1-up
@@ -145,7 +145,7 @@ jobs:
           log="$RUNNER_TEMP/sequence.log"
           go test -tags=integration -race -count=1 -v ./services/message/internal/adapter/outbound/mongo | tee "$log"
           if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
-          for scenario in Restart ConcurrentHandlers Duplicate OutboxRollback ConcurrentDuplicate RedisReservation TxMode BatchCommitAndConflicts BatchOutboxRollback ConcurrentBatchDuplicate; do
+          for scenario in Restart ConcurrentHandlers Duplicate OutboxRollback ConcurrentDuplicate RedisReservation TxMode BatchCommitAndConflicts BatchOutboxRollback ConcurrentBatchDuplicate LargeRequestIDAndUnpublishablePayload; do
             grep -q "^--- PASS: TestSequenceIntegration_${scenario} " "$log" || {
               echo "::error::Missing sequence integration pass for $scenario"
               exit 1
@@ -166,6 +166,20 @@ jobs:
                       TestM5_GroupFanoutRoundTrip; do
             grep -q "^--- PASS: $test " "$log" || {
               echo "::error::Missing distributed E2E pass for $test"
+              exit 1
+            }
+          done
+          # Verify SIGKILL recovery preserved GATEWAY_SEND_BATCH_SIZE and batching still fires on both gateways.
+          for attempt in {1..10}; do
+            if grep -q '"msg":"gateway: WebSocket server started"' .run/logs/gateway-1.log; then break; fi
+            sleep 1
+          done
+          jq -e 'select(.msg == "gateway: WebSocket server started") | .send_batch_size == 32' .run/logs/gateway-1.log
+          ./bin/cli-bench bench --pairs 4 --msgs 25 --output table
+          for port in 18081 18082; do
+            batches=$(curl -fsS "http://127.0.0.1:${port}/metrics" | awk '/^im_gateway_send_batches_total / {print $2}')
+            awk -v v="${batches:-0}" 'BEGIN { exit !(v + 0 > 0) }' || {
+              echo "::error::Expected im_gateway_send_batches_total > 0 on :${port}, got ${batches:-missing}"
               exit 1
             }
           done

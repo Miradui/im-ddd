@@ -5,6 +5,7 @@ package mongo_test
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	eventsv1 "github.com/hxf/im-ddd/api/gen/go/events/v1"
 	"github.com/hxf/im-ddd/pkg/config"
 	"github.com/hxf/im-ddd/pkg/ddd"
+	"github.com/hxf/im-ddd/pkg/mq/kafka"
 	"github.com/hxf/im-ddd/pkg/outbox"
 	pkgmongo "github.com/hxf/im-ddd/pkg/storage/mongo"
 	"github.com/hxf/im-ddd/services/message/internal/adapter/outbound/mongo"
@@ -556,4 +558,79 @@ func TestSequenceIntegration_ConcurrentBatchDuplicate(t *testing.T) {
 		}
 	}
 	f.checkTimeline(t, originals)
+}
+
+func TestSequenceIntegration_LargeRequestIDAndUnpublishablePayload(t *testing.T) {
+	f := newSequenceFixture(t)
+	h := command.NewSendMessageHandler(f.repo, nil, nil, nil, nil, &f.ids, f.clock, nil)
+
+	// 1. A 600 KiB client RequestID with OTLP off must never leak into EventEnvelope.TraceId
+	// or outbox.trace_id (which would otherwise double-bloat Kafka records past 1,000,012 bytes).
+	giantReqID := strings.Repeat("r", 600*1024)
+	out := h.ExecuteBatch(f.ctx, []inbound.BatchSendItem{
+		{Cmd: sequenceCommand("giant-req-1"), RequestID: giantReqID},
+		{Cmd: sequenceCommand("giant-req-2"), RequestID: "normal-req-2"},
+	})
+	if out[0].Err != nil || out[0].Result == nil || out[0].Result.Seq != 1 ||
+		out[1].Err != nil || out[1].Result == nil || out[1].Result.Seq != 2 {
+		t.Fatalf("unexpected batch outcomes with large RequestID: %+v", out)
+	}
+
+	cur, err := f.db.Collection("outbox_events").Find(f.ctx, bson.D{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outboxDocs []struct {
+		PartitionKey string `bson:"partition_key"`
+		Payload      []byte `bson:"payload"`
+		TraceID      string `bson:"trace_id"`
+	}
+	if err := cur.All(f.ctx, &outboxDocs); err != nil {
+		t.Fatal(err)
+	}
+	if len(outboxDocs) != 2 {
+		t.Fatalf("expected 2 outbox docs, got %d", len(outboxDocs))
+	}
+	for i, d := range outboxDocs {
+		if d.TraceID != "" {
+			t.Fatalf("outbox doc %d leaked trace_id len=%d", i, len(d.TraceID))
+		}
+		var env eventsv1.EventEnvelope
+		if err := proto.Unmarshal(d.Payload, &env); err != nil {
+			t.Fatalf("unmarshal outbox envelope %d: %v", i, err)
+		}
+		if env.TraceId != "" {
+			t.Fatalf("outbox envelope %d leaked TraceId len=%d", i, len(env.TraceId))
+		}
+		if err := kafka.ValidatePublishableRecord(d.PartitionKey, d.Payload, env.TraceId, ""); err != nil {
+			t.Fatalf("outbox doc %d is not publishable to Kafka: %v", i, err)
+		}
+	}
+
+	// 2. An oversized message whose serialized outbox event exceeds Kafka's record limit
+	// must fail pre-commit with ErrInvalidPayload while healthy siblings in the same batch
+	// still commit contiguously with zero sequence holes.
+	oversizedCmd := sequenceCommand("too-big")
+	oversizedCmd.Payload.Ext = map[string]string{"blob": strings.Repeat("a", 1_000_000)}
+	mixed := h.ExecuteBatch(f.ctx, []inbound.BatchSendItem{
+		{Cmd: sequenceCommand("ok-before"), RequestID: "ok-before"},
+		{Cmd: oversizedCmd, RequestID: "too-big"},
+		{Cmd: sequenceCommand("ok-after"), RequestID: "ok-after"},
+	})
+	if mixed[0].Err != nil || mixed[0].Result == nil || mixed[0].Result.Seq != 3 {
+		t.Fatalf("ok-before should commit at seq=3, got %+v", mixed[0])
+	}
+	if !errors.Is(mixed[1].Err, model.ErrInvalidPayload) || mixed[1].Result != nil {
+		t.Fatalf("oversized item should fail with ErrInvalidPayload, got %+v", mixed[1])
+	}
+	if mixed[2].Err != nil || mixed[2].Result == nil || mixed[2].Result.Seq != 4 {
+		t.Fatalf("ok-after should commit at seq=4 with no hole, got %+v", mixed[2])
+	}
+
+	f.checkTimeline(t, sequenceAcks{
+		"giant-req-1": *out[0].Result,
+		"giant-req-2": *out[1].Result,
+		"ok-before":   *mixed[0].Result,
+		"ok-after":    *mixed[2].Result,
+	})
 }

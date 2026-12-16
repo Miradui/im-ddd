@@ -30,13 +30,17 @@ import (
 )
 
 const (
-	authTimeout              = 10 * time.Second
-	readTimeout              = 90 * time.Second
-	writeTimeout             = 10 * time.Second
-	heartbeatRefreshInterval = 30 * time.Second
-	maxFrameBytes            = 1 << 20 // 1 MiB
-	maxSendBatchSize         = 64
-	minInboundQueueSize      = 128
+	authTimeout                = 10 * time.Second
+	readTimeout                = 90 * time.Second
+	writeTimeout               = 10 * time.Second
+	heartbeatRefreshInterval   = 30 * time.Second
+	sendRPCTimeout             = 5 * time.Second
+	minSendRPCTimeout          = 1 * time.Second
+	maxFrameBytes              = 1 << 20 // 1 MiB
+	maxSendBatchSize           = 64
+	maxSendBatchBytes          = 3 << 20 // 3 MiB: safely below gRPC's default 4 MiB receive limit
+	sendBatchItemEnvelopeBytes = 80      // W3C traceparent (55B) + protobuf wrapper tags/varints
+	minInboundQueueSize        = 128
 )
 
 // NormalizeSendBatchSize clamps the configured per-connection send batch size to [1, 64].
@@ -259,7 +263,7 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 		framesReceivedTotal.WithLabelValues(frame.GetCommand().String()).Inc()
 		reqCtx := context.Background()
 		if frame.GetRequestId() != "" {
-			reqCtx = obs.WithTraceID(reqCtx, frame.GetRequestId())
+			reqCtx = obs.WithRequestID(reqCtx, frame.GetRequestId())
 		}
 
 		if !authenticated {
@@ -408,6 +412,7 @@ func (h *Handler) dispatchLoop(conn *connmgr.Conn, inboundCh <-chan inboundItem,
 		}
 
 		batch = append(batch[:0], first)
+		batchBytes := estimateBatchItemWireBytes(conn, first)
 	drain:
 		for len(batch) < maxBatch && !closed {
 			select {
@@ -430,7 +435,14 @@ func (h *Handler) dispatchLoop(conn *connmgr.Conn, inboundCh <-chan inboundItem,
 					pending = &nextCopy
 					break drain
 				}
+				nextBytes := estimateBatchItemWireBytes(conn, next)
+				if batchBytes+nextBytes > maxSendBatchBytes {
+					nextCopy := next
+					pending = &nextCopy
+					break drain
+				}
 				batch = append(batch, next)
+				batchBytes += nextBytes
 			default:
 				break drain
 			}
@@ -592,7 +604,7 @@ func (h *Handler) handleSendMsgParsed(
 	started := time.Now()
 	spanCtx := baseCtx
 	if requestID != "" {
-		spanCtx = obs.WithTraceID(spanCtx, requestID)
+		spanCtx = obs.WithRequestID(spanCtx, requestID)
 	}
 	ctx, span := obs.Tracer("gateway-ws").Start(spanCtx, "ws.send_msg",
 		trace.WithTimestamp(started),
@@ -600,7 +612,7 @@ func (h *Handler) handleSendMsgParsed(
 		trace.WithAttributes(
 			attribute.String("im.gateway_id", h.deps.GatewayID),
 			attribute.Int64("im.user_id", int64(conn.UserID)),
-			attribute.String("im.request_id", requestID),
+			attribute.String("im.request_id", boundedRequestID(requestID)),
 			attribute.String("im.conversation_id", req.GetConversationId()),
 		),
 	)
@@ -617,7 +629,7 @@ func (h *Handler) handleSendMsgParsed(
 		)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, remainingSendTimeout(started, readAt))
 	resp, err := h.deps.Message.SendMessage(callCtx, buildSendMessageRequest(conn, req))
 	cancel()
 	if err != nil {
@@ -642,7 +654,7 @@ func (h *Handler) handleSendMsgBatch(baseCtx context.Context, conn *connmgr.Conn
 	for i, item := range batch {
 		spanParent := baseCtx
 		if item.requestID != "" {
-			spanParent = obs.WithTraceID(spanParent, item.requestID)
+			spanParent = obs.WithRequestID(spanParent, item.requestID)
 		}
 		itemCtx, span := obs.Tracer("gateway-ws").Start(spanParent, "ws.send_msg",
 			trace.WithTimestamp(started),
@@ -650,7 +662,7 @@ func (h *Handler) handleSendMsgBatch(baseCtx context.Context, conn *connmgr.Conn
 			trace.WithAttributes(
 				attribute.String("im.gateway_id", h.deps.GatewayID),
 				attribute.Int64("im.user_id", int64(conn.UserID)),
-				attribute.String("im.request_id", item.requestID),
+				attribute.String("im.request_id", boundedRequestID(item.requestID)),
 				attribute.String("im.conversation_id", item.sendReq.GetConversationId()),
 				attribute.Int("im.ws.batch_size", n),
 				attribute.Int("im.ws.batch_index", i),
@@ -667,11 +679,11 @@ func (h *Handler) handleSendMsgBatch(baseCtx context.Context, conn *connmgr.Conn
 		protoItems[i] = &messagev1.SendMessageBatchItem{
 			Request:     buildSendMessageRequest(conn, item.sendReq),
 			Traceparent: obs.InjectTraceparent(itemCtx),
-			RequestId:   item.requestID,
+			RequestId:   boundedRequestID(item.requestID),
 		}
 	}
 
-	batchTimeout := min(5*time.Second+time.Duration(n)*100*time.Millisecond, 15*time.Second)
+	batchTimeout := remainingSendTimeout(started, batch[0].readAt)
 	callCtx, cancel := context.WithTimeout(baseCtx, batchTimeout)
 	sendBatchesTotal.Inc()
 	sendBatchItemsTotal.Add(float64(n))
@@ -682,7 +694,7 @@ func (h *Handler) handleSendMsgBatch(baseCtx context.Context, conn *connmgr.Conn
 	// replay the batch sequentially over unary SendMessage in exact arrival order.
 	if status.Code(err) == codes.Unimplemented {
 		for i, item := range batch {
-			itemCallCtx, itemCancel := context.WithTimeout(itemCtxs[i], 5*time.Second)
+			itemCallCtx, itemCancel := context.WithTimeout(itemCtxs[i], remainingSendTimeout(time.Now(), item.readAt))
 			singleResp, singleErr := h.deps.Message.SendMessage(itemCallCtx, protoItems[i].Request)
 			itemCancel()
 			if singleErr != nil {
@@ -747,6 +759,29 @@ func (h *Handler) handleSendMsgBatch(baseCtx context.Context, conn *connmgr.Conn
 	}
 }
 
+func boundedRequestID(requestID string) string {
+	if len(requestID) <= obs.MaxTraceIDBytes {
+		return requestID
+	}
+	return requestID[:obs.MaxTraceIDBytes]
+}
+
+func estimateBatchItemWireBytes(conn *connmgr.Conn, item inboundItem) int {
+	reqBytes := proto.Size(buildSendMessageRequest(conn, item.sendReq))
+	return reqBytes + len(boundedRequestID(item.requestID)) + sendBatchItemEnvelopeBytes
+}
+
+func remainingSendTimeout(now, oldestReadAt time.Time) time.Duration {
+	budget := sendRPCTimeout
+	if !oldestReadAt.IsZero() && now.After(oldestReadAt) {
+		budget -= now.Sub(oldestReadAt)
+	}
+	if budget < minSendRPCTimeout {
+		return minSendRPCTimeout
+	}
+	return budget
+}
+
 func buildSendMessageRequest(conn *connmgr.Conn, req *gatewayv1.SendMsgReq) *messagev1.SendMessageRequest {
 	return &messagev1.SendMessageRequest{
 		SenderId:       conn.UserID,
@@ -798,14 +833,14 @@ func (h *Handler) handleMarkReadParsed(
 ) {
 	spanCtx := baseCtx
 	if requestID != "" {
-		spanCtx = obs.WithTraceID(spanCtx, requestID)
+		spanCtx = obs.WithRequestID(spanCtx, requestID)
 	}
 	ctx, span := obs.Tracer("gateway-ws").Start(spanCtx, "ws.mark_read",
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(
 			attribute.String("im.gateway_id", h.deps.GatewayID),
 			attribute.Int64("im.user_id", int64(conn.UserID)),
-			attribute.String("im.request_id", requestID),
+			attribute.String("im.request_id", boundedRequestID(requestID)),
 			attribute.String("im.conversation_id", req.GetConversationId()),
 		),
 	)

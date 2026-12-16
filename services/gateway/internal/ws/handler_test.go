@@ -2,6 +2,8 @@ package ws_test
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/gorilla/websocket"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -1023,5 +1026,218 @@ func TestGatewayWS_BatchedDisconnectCancelsRPCAndRateLimitAndErrorShapes(t *test
 		if fErr.Command != gatewayv1.Command_COMMAND_ERROR || fErr.RequestId != reqID || ep.Code != 503 {
 			t.Fatalf("expected 503 for %s, got frame=%+v payload=%+v", reqID, fErr, &ep)
 		}
+	}
+}
+
+type realGRPCBatchServer struct {
+	messagev1.UnimplementedMessageServiceServer
+	mu           sync.Mutex
+	nextSeq      uint64
+	holdEntered  chan struct{}
+	releaseHold  chan struct{}
+	batchSizes   []int
+	batchBytes   []int
+	maxDeadline  time.Duration
+	receivedIDs  []string
+}
+
+func (s *realGRPCBatchServer) SendMessage(_ context.Context, req *messagev1.SendMessageRequest) (*messagev1.SendMessageResponse, error) {
+	if req.ClientMsgId == "hold-head" {
+		close(s.holdEntered)
+		<-s.releaseHold
+	}
+	s.mu.Lock()
+	s.nextSeq++
+	seq := s.nextSeq
+	s.receivedIDs = append(s.receivedIDs, req.ClientMsgId)
+	s.mu.Unlock()
+	return &messagev1.SendMessageResponse{
+		MsgId:          80000 + seq,
+		ConversationId: req.ConversationId,
+		Seq:            seq,
+		ServerTsMs:     1700000000000 + int64(seq),
+	}, nil
+}
+
+func (s *realGRPCBatchServer) SendMessageBatch(ctx context.Context, req *messagev1.SendMessageBatchRequest) (*messagev1.SendMessageBatchResponse, error) {
+	var rem time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		rem = time.Until(dl)
+	}
+	wireSize := proto.Size(req)
+
+	s.mu.Lock()
+	s.batchSizes = append(s.batchSizes, len(req.Items))
+	s.batchBytes = append(s.batchBytes, wireSize)
+	if rem > s.maxDeadline {
+		s.maxDeadline = rem
+	}
+	results := make([]*messagev1.SendMessageBatchItemResult, len(req.Items))
+	for i, it := range req.Items {
+		s.nextSeq++
+		seq := s.nextSeq
+		s.receivedIDs = append(s.receivedIDs, it.Request.ClientMsgId)
+		results[i] = &messagev1.SendMessageBatchItemResult{
+			Response: &messagev1.SendMessageResponse{
+				MsgId:          80000 + seq,
+				ConversationId: it.Request.ConversationId,
+				Seq:            seq,
+				ServerTsMs:     1700000000000 + int64(seq),
+			},
+		}
+	}
+	s.mu.Unlock()
+	return &messagev1.SendMessageBatchResponse{Results: results}, nil
+}
+
+func TestGatewayWS_LargeBatchSplitsWithinGRPCByteBudgetAndAlignsTimeout(t *testing.T) {
+	pub, priv, err := jwt.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	signer, _ := jwt.NewSigner(priv, "im-test", time.Hour)
+	verifier, _ := jwt.NewVerifier(pub, "")
+	token, _ := signer.Sign(jwt.Claims{UserID: 5001, DeviceID: "dev-big-1", Platform: "web"})
+
+	// Real gRPC server using default 4 MiB MaxRecvMsgSize.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	batchSrv := &realGRPCBatchServer{
+		holdEntered: make(chan struct{}),
+		releaseHold: make(chan struct{}),
+	}
+	messagev1.RegisterMessageServiceServer(grpcSrv, batchSrv)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	defer grpcSrv.Stop()
+
+	cc, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = cc.Close() }()
+
+	wsHandler := ws.NewHandler(ws.Dependencies{
+		GatewayID:      "gw-1",
+		ConnMgr:        connmgr.NewManager(8),
+		Auth:           &fakeValidator{verifier: verifier},
+		Presence:       &fakePresence{},
+		Message:        messagev1.NewMessageServiceClient(cc),
+		Conversation:   &fakeConversation{},
+		RateLimitRPS:   1000,
+		RateLimitBurst: 1000,
+		SendBatchSize:  32,
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/ws", wsHandler)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/ws", nil)
+	if err != nil {
+		t.Fatalf("Dial ws: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	sendFrame := func(cmd gatewayv1.Command, reqID string, msg proto.Message) {
+		t.Helper()
+		payload, _ := proto.Marshal(msg)
+		raw, _ := proto.Marshal(&gatewayv1.Frame{
+			Version: 1, Command: cmd, RequestId: reqID, Timestamp: time.Now().UnixMilli(), Payload: payload,
+		})
+		if err := client.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+			t.Fatalf("write ws frame: %v", err)
+		}
+	}
+	readFrame := func() *gatewayv1.Frame {
+		t.Helper()
+		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, data, err := client.ReadMessage()
+		if err != nil {
+			t.Fatalf("read ws frame: %v", err)
+		}
+		var frame gatewayv1.Frame
+		if err := proto.Unmarshal(data, &frame); err != nil {
+			t.Fatalf("unmarshal frame: %v", err)
+		}
+		return &frame
+	}
+
+	sendFrame(gatewayv1.Command_COMMAND_AUTH_REQ, "auth-big", &gatewayv1.AuthReq{
+		AccessToken: token, DeviceId: "dev-big-1", Platform: commonv1.Platform_PLATFORM_WEB,
+	})
+	_ = readFrame()
+
+	// Hold dispatchLoop on a single unary message while queueing 32 x ~135 KiB messages (~4.33 MiB total).
+	sendFrame(gatewayv1.Command_COMMAND_SEND_MSG_REQ, "hold-head", &gatewayv1.SendMsgReq{
+		ClientMsgId: "hold-head", ConversationId: "c2c:5001_5002",
+		ConvType: commonv1.ConversationType_CONVERSATION_TYPE_SINGLE, TargetId: 5002,
+		MsgType: commonv1.MessageType_MESSAGE_TYPE_TEXT,
+		Payload: &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: "head"}}},
+	})
+	<-batchSrv.holdEntered
+
+	pad := strings.Repeat("p", 135*1024)
+	const burstCount = 32
+	for i := range burstCount {
+		id := fmt.Sprintf("big-%02d", i)
+		sendFrame(gatewayv1.Command_COMMAND_SEND_MSG_REQ, id, &gatewayv1.SendMsgReq{
+			ClientMsgId: id, ConversationId: "c2c:5001_5002",
+			ConvType: commonv1.ConversationType_CONVERSATION_TYPE_SINGLE, TargetId: 5002,
+			MsgType: commonv1.MessageType_MESSAGE_TYPE_TEXT,
+			Payload: &commonv1.MessagePayload{
+				Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: id}},
+				Ext:  map[string]string{"pad": pad},
+			},
+		})
+	}
+	sendFrame(gatewayv1.Command_COMMAND_PING, "sync-big", &gatewayv1.PingPayload{ClientTsMs: 1})
+	if pong := readFrame(); pong.Command != gatewayv1.Command_COMMAND_PONG {
+		t.Fatalf("expected sync PONG, got %+v", pong)
+	}
+	close(batchSrv.releaseHold)
+
+	// Expect hold-head + all 32 large messages to succeed in strict FIFO order with zero 429s.
+	headAck := readFrame()
+	if headAck.Command != gatewayv1.Command_COMMAND_SEND_MSG_ACK || headAck.RequestId != "hold-head" {
+		t.Fatalf("expected ACK for hold-head, got %+v", headAck)
+	}
+	for i := range burstCount {
+		wantID := fmt.Sprintf("big-%02d", i)
+		f := readFrame()
+		if f.Command != gatewayv1.Command_COMMAND_SEND_MSG_ACK || f.RequestId != wantID {
+			t.Fatalf("item %d: expected SEND_MSG_ACK for %s, got cmd=%v req=%s", i, wantID, f.Command, f.RequestId)
+		}
+		var ack gatewayv1.SendMsgAck
+		if err := proto.Unmarshal(f.Payload, &ack); err != nil {
+			t.Fatalf("unmarshal ack %d: %v", i, err)
+		}
+		if ack.Seq != uint64(i+2) {
+			t.Fatalf("item %d: expected seq=%d, got %d", i, i+2, ack.Seq)
+		}
+	}
+
+	batchSrv.mu.Lock()
+	sizes := append([]int(nil), batchSrv.batchSizes...)
+	wireBytes := append([]int(nil), batchSrv.batchBytes...)
+	maxDL := batchSrv.maxDeadline
+	gotIDs := append([]string(nil), batchSrv.receivedIDs...)
+	batchSrv.mu.Unlock()
+
+	if len(sizes) < 2 {
+		t.Fatalf("expected byte budget to split 32 x 135KiB burst into >=2 batches, got sizes=%v", sizes)
+	}
+	for i, b := range wireBytes {
+		if b > 3<<20 {
+			t.Fatalf("batch %d wire size %d exceeded 3 MiB budget", i, b)
+		}
+	}
+	if maxDL > 5*time.Second+50*time.Millisecond {
+		t.Fatalf("batch RPC timeout %v exceeded 5s client ACK budget", maxDL)
+	}
+	if len(gotIDs) != burstCount+1 {
+		t.Fatalf("expected %d total received IDs, got %d", burstCount+1, len(gotIDs))
 	}
 }

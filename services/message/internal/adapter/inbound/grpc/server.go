@@ -197,7 +197,7 @@ func batchItemContext(parent context.Context, traceparent, requestID string) con
 		out = obs.ExtractTraceparent(out, traceparent)
 	}
 	if requestID != "" {
-		out = obs.WithTraceID(out, requestID)
+		out = obs.WithRequestID(out, requestID)
 	}
 	return out
 }

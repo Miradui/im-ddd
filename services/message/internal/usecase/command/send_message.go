@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/hxf/im-ddd/pkg/ddd"
 	"github.com/hxf/im-ddd/pkg/idgen"
@@ -281,60 +282,122 @@ func (h *SendMessageHandler) executeUniqueSegment(
 		unresolved = append(unresolved, validIndices...)
 	}
 
-	// 3. Per-message ACL & media verification in arrival order with per-item trace context.
-	ready := make([]*preparedBatchEntry, 0, len(unresolved))
-	for i, idx := range unresolved {
+	const maxBatchCommitReserve = 1 * time.Second
+	var (
+		deadline      time.Time
+		hasDeadline   bool
+		commitReserve time.Duration
+	)
+	if dl, ok := ctx.Deadline(); ok {
+		hasDeadline = true
+		deadline = dl
+		if initialRem := time.Until(dl); initialRem > 0 {
+			commitReserve = min(maxBatchCommitReserve, initialRem/4)
+		}
+	}
+
+	// 3 & 4. Validate and persist contiguous same-conversation runs in arrival order.
+	// Committing each run before validating later conversations prevents slow upstream
+	// policy/media RPCs on one conversation from starving earlier validated conversations.
+	batchRepo, hasBatchRepo := h.repo.(outbound.BatchMessageRepository)
+	for runStart := 0; runStart < len(unresolved); {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			for _, remIdx := range unresolved[i:] {
+			for _, remIdx := range unresolved[runStart:] {
 				outcomes[remIdx].Err = ctxErr
 			}
 			break
 		}
-		e := entries[idx]
-		itemCtx := itemContext(ctx, e.item.Traceparent, e.item.RequestID)
-		fanoutMode, err := h.checkPolicyAndMedia(itemCtx, e.item.Cmd, e.resolved)
-		if err != nil {
-			res, fbErr := h.fallbackOrError(itemCtx, e.item.Cmd.SenderID, e.clientMsgID, err)
-			outcomes[idx] = inbound.BatchSendOutcome{Result: res, Err: fbErr}
-			continue
-		}
-		e.fanoutMode = fanoutMode
-		ready = append(ready, e)
-	}
 
-	// 4. Commit ready items in contiguous same-conversation runs to preserve causal order.
-	batchRepo, hasBatchRepo := h.repo.(outbound.BatchMessageRepository)
-	for runStart := 0; runStart < len(ready); {
-		convID := ready[runStart].resolved.ConversationID
+		convID := entries[unresolved[runStart]].resolved.ConversationID
 		runEnd := runStart + 1
-		for runEnd < len(ready) && ready[runEnd].resolved.ConversationID == convID {
+		for runEnd < len(unresolved) && entries[unresolved[runEnd]].resolved.ConversationID == convID {
 			runEnd++
 		}
-		run := ready[runStart:runEnd]
+		runIndices := unresolved[runStart:runEnd]
 		runStart = runEnd
 
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			for _, e := range run {
-				outcomes[e.index].Err = ctxErr
-			}
-			continue
-		}
-
-		if len(run) == 1 || !hasBatchRepo {
-			for _, e := range run {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					outcomes[e.index].Err = ctxErr
-					continue
+		ready := make([]*preparedBatchEntry, 0, len(runIndices))
+		for pos, idx := range runIndices {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				h.commitReadyRun(ctx, batchRepo, hasBatchRepo, convID, ready, outcomes)
+				ready = ready[:0]
+				for _, remIdx := range runIndices[pos:] {
+					outcomes[remIdx].Err = ctxErr
 				}
-				itemCtx := itemContext(ctx, e.item.Traceparent, e.item.RequestID)
-				res, err := h.persistSingle(itemCtx, e.item.Cmd, e.clientMsgID, e.resolved, e.fanoutMode)
-				outcomes[e.index] = inbound.BatchSendOutcome{Result: res, Err: err}
+				break
 			}
-			continue
-		}
 
-		h.persistBatchRun(ctx, batchRepo, convID, run, outcomes)
+			// If validated items are already buffered in this run and remaining time is
+			// within the commit reserve, persist them before starting another remote check.
+			if len(ready) > 0 && hasDeadline && commitReserve > 0 && time.Until(deadline) <= commitReserve {
+				h.commitReadyRun(ctx, batchRepo, hasBatchRepo, convID, ready, outcomes)
+				ready = ready[:0]
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					for _, remIdx := range runIndices[pos:] {
+						outcomes[remIdx].Err = ctxErr
+					}
+					break
+				}
+			}
+
+			e := entries[idx]
+			itemCtx := itemContext(ctx, e.item.Traceparent, e.item.RequestID)
+			checkCtx := itemCtx
+			var cancelCheck context.CancelFunc
+			if len(ready) > 0 && hasDeadline && commitReserve > 0 {
+				checkCtx, cancelCheck = context.WithDeadline(itemCtx, deadline.Add(-commitReserve))
+			}
+			fanoutMode, err := h.checkPolicyAndMedia(checkCtx, e.item.Cmd, e.resolved)
+			cappedTimeout := cancelCheck != nil && checkCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+			if cancelCheck != nil {
+				cancelCheck()
+			}
+			if err != nil {
+				if cappedTimeout && len(ready) > 0 {
+					h.commitReadyRun(ctx, batchRepo, hasBatchRepo, convID, ready, outcomes)
+					ready = ready[:0]
+				}
+				res, fbErr := h.fallbackOrError(itemCtx, e.item.Cmd.SenderID, e.clientMsgID, err)
+				outcomes[idx] = inbound.BatchSendOutcome{Result: res, Err: fbErr}
+				continue
+			}
+			e.fanoutMode = fanoutMode
+			ready = append(ready, e)
+		}
+		h.commitReadyRun(ctx, batchRepo, hasBatchRepo, convID, ready, outcomes)
 	}
+}
+
+func (h *SendMessageHandler) commitReadyRun(
+	ctx context.Context,
+	batchRepo outbound.BatchMessageRepository,
+	hasBatchRepo bool,
+	convID model.ConversationID,
+	ready []*preparedBatchEntry,
+	outcomes []inbound.BatchSendOutcome,
+) {
+	if len(ready) == 0 {
+		return
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		for _, e := range ready {
+			outcomes[e.index].Err = ctxErr
+		}
+		return
+	}
+	if len(ready) == 1 || !hasBatchRepo {
+		for _, e := range ready {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				outcomes[e.index].Err = ctxErr
+				continue
+			}
+			itemCtx := itemContext(ctx, e.item.Traceparent, e.item.RequestID)
+			res, err := h.persistSingle(itemCtx, e.item.Cmd, e.clientMsgID, e.resolved, e.fanoutMode)
+			outcomes[e.index] = inbound.BatchSendOutcome{Result: res, Err: err}
+		}
+		return
+	}
+	h.persistBatchRun(ctx, batchRepo, convID, ready, outcomes)
 }
 
 func validateSendCommand(cmd inbound.SendMessageCommand) (string, service.ResolvedConversation, error) {
@@ -414,10 +477,11 @@ func (h *SendMessageHandler) persistSingle(
 	resolved service.ResolvedConversation,
 	fanoutMode model.FanoutMode,
 ) (*inbound.SendMessageResult, error) {
-	// 3. Allocate snowflake msg_id.
+	// 3. Allocate snowflake msg_id. On generator failure (e.g. clock rollback), still
+	// check storage so retries of already-committed messages recover their original ACK.
 	msgID, err := h.idGen.NextID()
 	if err != nil {
-		return nil, fmt.Errorf("send message: allocate msg_id: %w", err)
+		return h.fallbackOrError(ctx, cmd.SenderID, clientMsgID, fmt.Errorf("send message: allocate msg_id: %w", err))
 	}
 
 	// 4. Reserve once when an external allocator is configured. Only the transaction's
@@ -486,9 +550,15 @@ func (h *SendMessageHandler) persistBatchRun(
 	for i, e := range run {
 		msgID, err := h.idGen.NextID()
 		if err != nil {
-			err = fmt.Errorf("send message batch: allocate msg_id: %w", err)
+			idErr := fmt.Errorf("send message batch: allocate msg_id: %w", err)
 			for _, rem := range run {
-				outcomes[rem.index].Err = err
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					outcomes[rem.index].Err = ctxErr
+					continue
+				}
+				itemCtx := itemContext(ctx, rem.item.Traceparent, rem.item.RequestID)
+				res, fbErr := h.fallbackOrError(itemCtx, rem.item.Cmd.SenderID, rem.clientMsgID, idErr)
+				outcomes[rem.index] = inbound.BatchSendOutcome{Result: res, Err: fbErr}
 			}
 			return
 		}
@@ -509,15 +579,15 @@ func (h *SendMessageHandler) persistBatchRun(
 				CreatedAt:      h.clock.Now(),
 			},
 			Traceparent: e.item.Traceparent,
-			TraceID:     e.item.RequestID,
 		}
 	}
 
 	persistedMsgs, err := batchRepo.AppendBatchWithOutbox(ctx, convID, appendItems)
-	if errors.Is(err, model.ErrDuplicateMessage) {
+	if errors.Is(err, model.ErrDuplicateMessage) || errors.Is(err, model.ErrInvalidPayload) {
 		// Batch transaction aborted cleanly with zero partial commits. Fall back to
-		// sequential per-item persistence so duplicates return their original ACK and
-		// non-duplicates still commit in arrival order.
+		// sequential per-item persistence so duplicates recover their original ACK,
+		// unpublishable/oversized items fail individually, and healthy siblings still
+		// commit in arrival order.
 		for _, e := range run {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				outcomes[e.index].Err = ctxErr
@@ -644,7 +714,7 @@ func itemContext(parent context.Context, traceparent, requestID string) context.
 		out = obs.ExtractTraceparent(out, traceparent)
 	}
 	if requestID != "" {
-		out = obs.WithTraceID(out, requestID)
+		out = obs.WithRequestID(out, requestID)
 	}
 	return out
 }

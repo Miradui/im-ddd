@@ -3,12 +3,14 @@ package mongo
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/hxf/im-ddd/api/gen/go/common/v1"
 	eventsv1 "github.com/hxf/im-ddd/api/gen/go/events/v1"
 	"github.com/hxf/im-ddd/pkg/ddd"
+	"github.com/hxf/im-ddd/pkg/mq/kafka"
 	"github.com/hxf/im-ddd/pkg/obs"
 	"github.com/hxf/im-ddd/pkg/outbox"
 	"github.com/hxf/im-ddd/services/message/internal/domain/event"
@@ -18,8 +20,8 @@ import (
 // encodeOutboxRecord serializes a domain event into an outbox.Record whose Payload is
 // a Protobuf-encoded eventsv1.EventEnvelope wrapping the specific event Protobuf payload.
 func encodeOutboxRecord(ctx context.Context, msg *model.Message, ev ddd.DomainEvent) (outbox.Record, error) {
-	traceID := obs.TraceIDFromContext(ctx)
-	recordTraceID := obs.TraceparentOrTraceID(ctx)
+	traceID := sanitizeTraceID(obs.TraceIDFromContext(ctx))
+	recordTraceID := sanitizeTraceID(obs.TraceparentOrTraceID(ctx))
 
 	var (
 		rec outbox.Record
@@ -41,7 +43,25 @@ func encodeOutboxRecord(ctx context.Context, msg *model.Message, ev ddd.DomainEv
 		return outbox.Record{}, err
 	}
 	rec.TraceID = recordTraceID
+
+	var traceparent string
+	if strings.HasPrefix(recordTraceID, "00-") {
+		traceparent = recordTraceID
+	}
+	if err := kafka.ValidatePublishableRecord(rec.PartitionKey, rec.Payload, traceID, traceparent); err != nil {
+		return outbox.Record{}, model.ErrInvalidPayload.WithMessage(
+			fmt.Sprintf("serialized event exceeds broker publish limit: %v", err),
+		)
+	}
 	return rec, nil
+}
+
+func sanitizeTraceID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > obs.MaxTraceIDBytes {
+		return ""
+	}
+	return raw
 }
 
 func encodeMessageAccepted(traceID string, msg *model.Message, e event.MessageAccepted) (outbox.Record, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -32,8 +33,10 @@ func UnaryServerInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 		start := time.Now()
 
 		if md, ok := metadata.FromIncomingContext(ctx); ok {
-			if vals := md.Get(traceIDMetadataKey); len(vals) > 0 && vals[0] != "" {
-				ctx = obs.WithTraceID(ctx, vals[0])
+			if vals := md.Get(traceIDMetadataKey); len(vals) > 0 {
+				if v := strings.TrimSpace(vals[0]); v != "" && len(v) <= obs.MaxTraceIDBytes {
+					ctx = obs.WithTraceID(ctx, v)
+				}
 			}
 		}
 		ctx = obs.WithLogger(ctx, logger)

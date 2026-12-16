@@ -6,9 +6,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hxf/im-ddd/pkg/ddd"
+	"github.com/hxf/im-ddd/pkg/idgen"
 	"github.com/hxf/im-ddd/services/message/internal/domain/event"
 	"github.com/hxf/im-ddd/services/message/internal/domain/model"
 	"github.com/hxf/im-ddd/services/message/internal/usecase/command"
@@ -103,14 +105,18 @@ func (s *fakeIdempStore) SetMany(_ context.Context, entries []outbound.Idempoten
 }
 
 type fakePolicy struct {
-	mode      model.FanoutMode
-	err       error
-	canSendFn func(senderID uint64, convID model.ConversationID, convType model.ConversationType, targetID uint64) (model.FanoutMode, error)
-	calls     int
+	mode         model.FanoutMode
+	err          error
+	canSendFn    func(senderID uint64, convID model.ConversationID, convType model.ConversationType, targetID uint64) (model.FanoutMode, error)
+	canSendCtxFn func(ctx context.Context, senderID uint64, convID model.ConversationID, convType model.ConversationType, targetID uint64) (model.FanoutMode, error)
+	calls        int
 }
 
-func (p *fakePolicy) CanSend(_ context.Context, senderID uint64, convID model.ConversationID, convType model.ConversationType, targetID uint64) (model.FanoutMode, error) {
+func (p *fakePolicy) CanSend(ctx context.Context, senderID uint64, convID model.ConversationID, convType model.ConversationType, targetID uint64) (model.FanoutMode, error) {
 	p.calls++
+	if p.canSendCtxFn != nil {
+		return p.canSendCtxFn(ctx, senderID, convID, convType, targetID)
+	}
 	if p.canSendFn != nil {
 		return p.canSendFn(senderID, convID, convType, targetID)
 	}
@@ -961,4 +967,179 @@ func TestSendMessageHandler_BatchEdgeCasesAndSeqAllocatorFallback(t *testing.T) 
 			t.Fatalf("canceled item %d: got %+v, want context.Canceled", i, o)
 		}
 	}
+}
+
+func TestSendMessageHandler_SnowflakeClockRollbackRecoversCommittedAck(t *testing.T) {
+	ctx := context.Background()
+	repo := newFakeRepo()
+	idemp := &fakeIdempStore{}
+	policy := &fakePolicy{}
+	notifier := &fakeNotifier{}
+
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	sf, err := idgen.NewSnowflake(
+		1,
+		idgen.WithMaxClockBackward(50*time.Millisecond),
+		idgen.WithNowFunc(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatalf("NewSnowflake: %v", err)
+	}
+
+	uc := command.NewSendMessageHandler(repo, nil, idemp, policy, notifier, sf, ddd.NewFixedClock(now), nil)
+
+	mkCmd := func(cid string) inbound.SendMessageCommand {
+		return inbound.SendMessageCommand{
+			SenderID:    1001,
+			ClientMsgID: cid,
+			ConvType:    model.ConvTypeSingle,
+			TargetID:    1002,
+			MsgType:     model.MsgTypeText,
+			Payload:     model.MessagePayload{Text: &model.TextBody{Content: cid}},
+		}
+	}
+
+	committedSingle, err := uc.Execute(ctx, mkCmd("committed-single"))
+	if err != nil || committedSingle.Seq != 1 {
+		t.Fatalf("commit single failed: res=%+v err=%v", committedSingle, err)
+	}
+	committedBatch, err := uc.Execute(ctx, mkCmd("committed-batch"))
+	if err != nil || committedBatch.Seq != 2 {
+		t.Fatalf("commit batch baseline failed: res=%+v err=%v", committedBatch, err)
+	}
+
+	// Evict Redis idempotency cache and roll wall clock back by 100ms (> 50ms tolerance).
+	idemp.data = nil
+	now = now.Add(-100 * time.Millisecond)
+
+	// 1. Unary retry recovers original ACK; genuinely new message fails with clock rollback error.
+	recovered, err := uc.Execute(ctx, mkCmd("committed-single"))
+	if err != nil || recovered == nil || !recovered.Deduplicated ||
+		recovered.MsgID != committedSingle.MsgID || recovered.Seq != committedSingle.Seq {
+		t.Fatalf("unary retry under clock rollback failed: res=%+v err=%v", recovered, err)
+	}
+	if _, err := uc.Execute(ctx, mkCmd("new-during-rollback")); !errors.Is(err, idgen.ErrClockMovedBackwards) {
+		t.Fatalf("expected ErrClockMovedBackwards for new unary send, got %v", err)
+	}
+
+	// 2. Batch path recovers committed items while failing only genuinely new items.
+	idemp.data = nil
+	out := uc.ExecuteBatch(ctx, []inbound.BatchSendItem{
+		{Cmd: mkCmd("committed-batch"), RequestID: "r1"},
+		{Cmd: mkCmd("new-batch-during-rollback"), RequestID: "r2"},
+		{Cmd: mkCmd("committed-single"), RequestID: "r3"},
+	})
+	if out[0].Err != nil || out[0].Result == nil || !out[0].Result.Deduplicated ||
+		out[0].Result.MsgID != committedBatch.MsgID || out[0].Result.Seq != committedBatch.Seq {
+		t.Fatalf("batch item 0 committed recovery failed: %+v", out[0])
+	}
+	if !errors.Is(out[1].Err, idgen.ErrClockMovedBackwards) || out[1].Result != nil {
+		t.Fatalf("batch item 1 new message expected ErrClockMovedBackwards, got %+v", out[1])
+	}
+	if out[2].Err != nil || out[2].Result == nil || !out[2].Result.Deduplicated ||
+		out[2].Result.MsgID != committedSingle.MsgID || out[2].Result.Seq != committedSingle.Seq {
+		t.Fatalf("batch item 2 committed recovery failed: %+v", out[2])
+	}
+}
+
+func TestSendMessageHandler_SlowLaterChecksDoNotStarveEarlierValidatedMessages(t *testing.T) {
+	mkItem := func(cid string, target uint64) inbound.BatchSendItem {
+		return inbound.BatchSendItem{
+			Cmd: inbound.SendMessageCommand{
+				SenderID:    1001,
+				ClientMsgID: cid,
+				ConvType:    model.ConvTypeSingle,
+				TargetID:    target,
+				MsgType:     model.MsgTypeText,
+				Payload:     model.MessagePayload{Text: &model.TextBody{Content: cid}},
+			},
+			RequestID: cid,
+		}
+	}
+
+	t.Run("cross_conversation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			repo := newFakeRepo()
+			policy := &fakePolicy{
+				canSendCtxFn: func(ctx context.Context, _ uint64, _ model.ConversationID, _ model.ConversationType, targetID uint64) (model.FanoutMode, error) {
+					if targetID != 1002 {
+						timer := time.NewTimer(1900 * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-ctx.Done():
+							return model.FanoutModeUnspecified, ctx.Err()
+						}
+					}
+					return model.FanoutModeWrite, nil
+				},
+			}
+			uc := command.NewSendMessageHandler(repo, nil, &fakeIdempStore{}, policy, &fakeNotifier{}, &fakeIDGen{}, ddd.SystemClock{}, nil)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5400*time.Millisecond)
+			defer cancel()
+
+			out := uc.ExecuteBatch(ctx, []inbound.BatchSendItem{
+				mkItem("c-fast", 1002),
+				mkItem("c-slow-1", 1003),
+				mkItem("c-slow-2", 1004),
+				mkItem("c-slow-3", 1005),
+			})
+			for i := range 3 {
+				if out[i].Err != nil || out[i].Result == nil || out[i].Result.Seq != 1 {
+					t.Fatalf("item %d should persist before later timeout: %+v", i, out[i])
+				}
+			}
+			if !errors.Is(out[3].Err, context.DeadlineExceeded) || out[3].Result != nil {
+				t.Fatalf("item 3 should time out cleanly: %+v", out[3])
+			}
+			if len(repo.byID) != 3 {
+				t.Fatalf("expected 3 persisted messages, got %d", len(repo.byID))
+			}
+		})
+	})
+
+	t.Run("same_conversation_commit_reserve", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			repo := newFakeRepo()
+			var calls int
+			policy := &fakePolicy{
+				canSendCtxFn: func(ctx context.Context, _ uint64, _ model.ConversationID, _ model.ConversationType, _ uint64) (model.FanoutMode, error) {
+					calls++
+					if calls > 1 {
+						timer := time.NewTimer(1900 * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-ctx.Done():
+							return model.FanoutModeUnspecified, ctx.Err()
+						}
+					}
+					return model.FanoutModeWrite, nil
+				},
+			}
+			uc := command.NewSendMessageHandler(repo, nil, &fakeIdempStore{}, policy, &fakeNotifier{}, &fakeIDGen{}, ddd.SystemClock{}, nil)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5400*time.Millisecond)
+			defer cancel()
+
+			out := uc.ExecuteBatch(ctx, []inbound.BatchSendItem{
+				mkItem("s-0", 2002),
+				mkItem("s-1", 2002),
+				mkItem("s-2", 2002),
+				mkItem("s-3", 2002),
+			})
+			for i := range 3 {
+				if out[i].Err != nil || out[i].Result == nil || out[i].Result.Seq != uint64(i+1) {
+					t.Fatalf("same-conv item %d should commit at seq=%d before reserve expires: %+v", i, i+1, out[i])
+				}
+			}
+			if !errors.Is(out[3].Err, context.DeadlineExceeded) || out[3].Result != nil {
+				t.Fatalf("same-conv item 3 should time out cleanly: %+v", out[3])
+			}
+			if repo.batchCalls != 1 {
+				t.Fatalf("expected 1 atomic batch commit for items 0..2, got %d", repo.batchCalls)
+			}
+		})
+	})
 }
