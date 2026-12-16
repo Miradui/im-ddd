@@ -49,16 +49,52 @@ type WSClient struct {
 	droppedCount   int
 }
 
+// DialOptions customizes WebSocket dial/auth parameters for high-connection benchmarks.
+type DialOptions struct {
+	InboxSize       int
+	ReadBufferSize  int
+	WriteBufferSize int
+	DeviceID        string
+	Platform        commonv1.Platform
+	HandshakeTimeout time.Duration
+	AuthTimeout     time.Duration
+}
+
 // DialAndAuth establishes a WebSocket connection to wsURL and completes the AuthReq/AuthResp handshake.
 // It returns the authenticated WSClient and the total connect+auth latency.
 func DialAndAuth(ctx context.Context, wsURL string, sess *AuthSession) (*WSClient, time.Duration, error) {
+	return DialAndAuthWithOptions(ctx, wsURL, sess, DialOptions{})
+}
+
+// DialAndAuthWithOptions establishes a WebSocket connection with configurable buffer/device options.
+func DialAndAuthWithOptions(ctx context.Context, wsURL string, sess *AuthSession, opts DialOptions) (*WSClient, time.Duration, error) {
 	if sess == nil {
 		return nil, 0, errors.New("auth session is nil")
 	}
+	if opts.InboxSize <= 0 {
+		opts.InboxSize = 2048
+	}
+	if opts.HandshakeTimeout <= 0 {
+		opts.HandshakeTimeout = 10 * time.Second
+	}
+	if opts.AuthTimeout <= 0 {
+		opts.AuthTimeout = 10 * time.Second
+	}
+	deviceID := opts.DeviceID
+	if deviceID == "" {
+		deviceID = sess.DeviceID
+	}
+	platform := opts.Platform
+	if platform == commonv1.Platform_PLATFORM_UNSPECIFIED {
+		platform = commonv1.Platform_PLATFORM_WEB
+	}
+
 	start := time.Now()
 
 	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
+		HandshakeTimeout: opts.HandshakeTimeout,
+		ReadBufferSize:   opts.ReadBufferSize,
+		WriteBufferSize:  opts.WriteBufferSize,
 	}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -68,7 +104,7 @@ func DialAndAuth(ctx context.Context, wsURL string, sess *AuthSession) (*WSClien
 	c := &WSClient{
 		wsURL:  wsURL,
 		conn:   conn,
-		inbox:  make(chan *gatewayv1.Frame, 2048),
+		inbox:  make(chan *gatewayv1.Frame, opts.InboxSize),
 		closed: make(chan struct{}),
 		userID: sess.UserID,
 	}
@@ -78,15 +114,15 @@ func DialAndAuth(ctx context.Context, wsURL string, sess *AuthSession) (*WSClien
 
 	err = c.SendFrame(gatewayv1.Command_COMMAND_AUTH_REQ, uuid.NewString(), &gatewayv1.AuthReq{
 		AccessToken: sess.AccessToken,
-		DeviceId:    sess.DeviceID,
-		Platform:    commonv1.Platform_PLATFORM_WEB,
+		DeviceId:    deviceID,
+		Platform:    platform,
 	})
 	if err != nil {
 		_ = c.Close()
 		return nil, 0, fmt.Errorf("send auth req: %w", err)
 	}
 
-	authCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	authCtx, cancel := context.WithTimeout(ctx, opts.AuthTimeout)
 	defer cancel()
 
 	frame, err := c.WaitCommand(authCtx, gatewayv1.Command_COMMAND_AUTH_RESP)
@@ -215,13 +251,22 @@ func (c *WSClient) SendFrame(cmd gatewayv1.Command, reqID string, msg proto.Mess
 
 // SendTextMessage sends a single-chat text message over the WebSocket connection.
 func (c *WSClient) SendTextMessage(reqID, clientMsgID, convID string, targetID uint64, text string, ext map[string]string) error {
+	return c.sendConvTextMessage(reqID, clientMsgID, convID, commonv1.ConversationType_CONVERSATION_TYPE_SINGLE, targetID, text, ext)
+}
+
+// SendGroupTextMessage sends a group-chat text message over the WebSocket connection.
+func (c *WSClient) SendGroupTextMessage(reqID, clientMsgID, convID string, groupID uint64, text string, ext map[string]string) error {
+	return c.sendConvTextMessage(reqID, clientMsgID, convID, commonv1.ConversationType_CONVERSATION_TYPE_GROUP, groupID, text, ext)
+}
+
+func (c *WSClient) sendConvTextMessage(reqID, clientMsgID, convID string, convType commonv1.ConversationType, targetID uint64, text string, ext map[string]string) error {
 	if reqID == "" {
 		reqID = uuid.NewString()
 	}
 	return c.SendFrame(gatewayv1.Command_COMMAND_SEND_MSG_REQ, reqID, &gatewayv1.SendMsgReq{
 		ClientMsgId:    clientMsgID,
 		ConversationId: convID,
-		ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+		ConvType:       convType,
 		TargetId:       targetID,
 		MsgType:        commonv1.MessageType_MESSAGE_TYPE_TEXT,
 		Payload: &commonv1.MessagePayload{

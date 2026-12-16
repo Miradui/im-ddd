@@ -94,12 +94,29 @@ type SyncedMessage struct {
 	CreatedAtMs    int64
 }
 
+// GroupInfo represents group metadata returned by POST /api/v1/groups and member endpoints.
+type GroupInfo struct {
+	GroupID     uint64
+	GroupIDStr  string
+	Name        string
+	OwnerID     uint64
+	MemberCount uint32
+	MaxMembers  uint32
+	FanoutMode  int32
+	Status      string
+}
+
 // SingleConvID computes the canonical single-chat conversation ID: c2c:<min>_<max>.
 func SingleConvID(a, b uint64) string {
 	if a > b {
 		a, b = b, a
 	}
 	return fmt.Sprintf("c2c:%d_%d", a, b)
+}
+
+// GroupConvID computes the canonical group conversation ID: grp:<group_id>.
+func GroupConvID(groupID uint64) string {
+	return fmt.Sprintf("grp:%d", groupID)
 }
 
 // HTTPClient communicates with the im-ddd control-plane REST API (api-gateway).
@@ -536,4 +553,73 @@ func (c *HTTPClient) TriggerChaosDrop(ctx context.Context, chaosURL, convID stri
 		}
 	}
 	return nil
+}
+
+type rawGroupInfo struct {
+	GroupID     string `json:"group_id"`
+	Name        string `json:"name"`
+	OwnerID     string `json:"owner_id"`
+	MemberCount uint32 `json:"member_count"`
+	MaxMembers  uint32 `json:"max_members"`
+	FanoutMode  int32  `json:"fanout_mode"`
+	Status      string `json:"status"`
+}
+
+func (g *rawGroupInfo) toGroupInfo() (*GroupInfo, error) {
+	if g == nil {
+		return nil, errors.New("missing group in response")
+	}
+	gid, err := strconv.ParseUint(strings.TrimSpace(g.GroupID), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid group_id %q: %w", g.GroupID, err)
+	}
+	oid, _ := strconv.ParseUint(strings.TrimSpace(g.OwnerID), 10, 64)
+	return &GroupInfo{
+		GroupID:     gid,
+		GroupIDStr:  g.GroupID,
+		Name:        g.Name,
+		OwnerID:     oid,
+		MemberCount: g.MemberCount,
+		MaxMembers:  g.MaxMembers,
+		FanoutMode:  g.FanoutMode,
+		Status:      g.Status,
+	}, nil
+}
+
+// CreateGroup creates a group via POST /api/v1/groups.
+func (c *HTTPClient) CreateGroup(ctx context.Context, token, name string, memberIDs []uint64) (*GroupInfo, error) {
+	ids := make([]string, len(memberIDs))
+	for i, id := range memberIDs {
+		ids[i] = strconv.FormatUint(id, 10)
+	}
+	var resp struct {
+		Group *rawGroupInfo `json:"group"`
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/groups", token, map[string]any{
+		"name":       name,
+		"member_ids": ids,
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Group.toGroupInfo()
+}
+
+// InviteMembers adds members to an existing group via POST /api/v1/groups/{id}/members.
+func (c *HTTPClient) InviteMembers(ctx context.Context, token string, groupID uint64, memberIDs []uint64) (*GroupInfo, error) {
+	ids := make([]string, len(memberIDs))
+	for i, id := range memberIDs {
+		ids[i] = strconv.FormatUint(id, 10)
+	}
+	var resp struct {
+		Group *rawGroupInfo `json:"group"`
+	}
+	path := fmt.Sprintf("/api/v1/groups/%d/members", groupID)
+	_, err := c.doJSON(ctx, http.MethodPost, path, token, map[string]any{
+		"member_ids": ids,
+	}, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Group.toGroupInfo()
 }

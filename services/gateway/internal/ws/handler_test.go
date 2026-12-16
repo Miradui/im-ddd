@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1239,5 +1240,101 @@ func TestGatewayWS_LargeBatchSplitsWithinGRPCByteBudgetAndAlignsTimeout(t *testi
 	}
 	if len(gotIDs) != burstCount+1 {
 		t.Fatalf("expected %d total received IDs, got %d", burstCount+1, len(gotIDs))
+	}
+}
+
+func TestGatewayWS_LazyDispatcherStaysMinimalWhenIdle(t *testing.T) {
+	mgr := connmgr.NewManager(32)
+	pub, priv, err := jwt.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	signer, _ := jwt.NewSigner(priv, "im-test", time.Hour)
+	verifier, _ := jwt.NewVerifier(pub, "")
+	h := ws.NewHandler(ws.Dependencies{
+		GatewayID:      "gw-1",
+		ConnMgr:        mgr,
+		Auth:           &fakeValidator{verifier: verifier},
+		RateLimitRPS:   100,
+		RateLimitBurst: 100,
+		SendBatchSize:  32,
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	token, err := signer.Sign(jwt.Claims{UserID: 6001, DeviceID: "dev-idle", Platform: "web"})
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	runtime.GC()
+	baseGoroutines := runtime.NumGoroutine()
+
+	const n = 20
+	conns := make([]*websocket.Conn, 0, n)
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+
+	for i := range n {
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		conns = append(conns, c)
+
+		authPayload, _ := proto.Marshal(&gatewayv1.AuthReq{
+			AccessToken: token,
+			DeviceId:    fmt.Sprintf("dev-idle-%d", i),
+			Platform:    commonv1.Platform_PLATFORM_WEB,
+		})
+		raw, _ := proto.Marshal(&gatewayv1.Frame{
+			Version: 1, Command: gatewayv1.Command_COMMAND_AUTH_REQ, RequestId: fmt.Sprintf("a-%d", i), Payload: authPayload,
+		})
+		if err := c.WriteMessage(websocket.BinaryMessage, raw); err != nil {
+			t.Fatalf("write auth %d: %v", i, err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, _, err := c.ReadMessage(); err != nil {
+			t.Fatalf("read auth resp %d: %v", i, err)
+		}
+
+		pingPayload, _ := proto.Marshal(&gatewayv1.PingPayload{ClientTsMs: 1})
+		pingRaw, _ := proto.Marshal(&gatewayv1.Frame{
+			Version: 1, Command: gatewayv1.Command_COMMAND_PING, RequestId: fmt.Sprintf("p-%d", i), Payload: pingPayload,
+		})
+		if err := c.WriteMessage(websocket.BinaryMessage, pingRaw); err != nil {
+			t.Fatalf("write ping %d: %v", i, err)
+		}
+		if _, _, err := c.ReadMessage(); err != nil {
+			t.Fatalf("read pong %d: %v", i, err)
+		}
+	}
+
+	if mgr.Count() != n {
+		t.Fatalf("expected %d active conns, got %d", n, mgr.Count())
+	}
+
+	// Each idle connection should only own readLoop + writeLoop (2 goroutines),
+	// not dispatchLoop + cancel-watcher (which would add 4*n = 80+ goroutines).
+	delta := runtime.NumGoroutine() - baseGoroutines
+	if delta > n*3 {
+		t.Fatalf("expected lazy idle dispatcher <= %d goroutines above baseline for %d conns, got delta=%d", n*3, n, delta)
+	}
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	conns = nil
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && mgr.Count() > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mgr.Count() != 0 {
+		t.Fatalf("expected ConnMgr count=0 after close, got %d", mgr.Count())
 	}
 }

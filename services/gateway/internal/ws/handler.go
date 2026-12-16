@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -107,8 +108,9 @@ func NewHandler(deps Dependencies) *Handler {
 	return &Handler{
 		deps: deps,
 		upgrader: websocket.Upgrader{
-			ReadBufferSize:  4096,
+			ReadBufferSize:  2048,
 			WriteBufferSize: 4096,
+			WriteBufferPool: &sync.Pool{},
 			CheckOrigin:     func(_ *http.Request) bool { return true },
 		},
 	}
@@ -200,15 +202,33 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 	var lastHeartbeatRefresh time.Time
 	limiter := NewTokenBucket(h.deps.RateLimitRPS, h.deps.RateLimitBurst)
 	var (
-		inboundCh    chan inboundItem
-		dispatchDone chan struct{}
+		inboundCh      chan inboundItem
+		dispatchDone   chan struct{}
+		cancelDispatch context.CancelFunc
 	)
+
+	// Lazily initialize dispatchLoop on the first outbound send so idle and
+	// receive-only connections stay at 2 goroutines with zero batch queue allocation.
+	ensureDispatcher := func() {
+		if inboundCh != nil || h.deps.SendBatchSize <= 1 {
+			return
+		}
+		queueCap := max(h.deps.SendBatchSize*4, minInboundQueueSize)
+		inboundCh = make(chan inboundItem, queueCap)
+		dispatchDone = make(chan struct{})
+		var dispatchCtx context.Context
+		dispatchCtx, cancelDispatch = context.WithCancel(context.Background())
+		go h.dispatchLoop(dispatchCtx, conn, inboundCh, dispatchDone)
+	}
 
 	defer func() {
 		// Remove from ConnMgr and close conn BEFORE draining dispatchLoop so dead sockets
 		// stop receiving pushes immediately and dispatchCtx cancels any blocked RPCs.
 		h.deps.ConnMgr.Remove(conn.ConnID)
 		conn.Close()
+		if cancelDispatch != nil {
+			cancelDispatch()
+		}
 		if inboundCh != nil {
 			close(inboundCh)
 			<-dispatchDone
@@ -279,12 +299,6 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 			authenticated = true
 			lastHeartbeatRefresh = time.Now()
 			_ = wsConn.SetReadDeadline(time.Now().Add(readTimeout))
-			if h.deps.SendBatchSize > 1 {
-				queueCap := max(h.deps.SendBatchSize*4, minInboundQueueSize)
-				inboundCh = make(chan inboundItem, queueCap)
-				dispatchDone = make(chan struct{})
-				go h.dispatchLoop(conn, inboundCh, dispatchDone)
-			}
 			continue
 		}
 
@@ -300,6 +314,7 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 				h.sendError(conn, frame.GetRequestId(), 429, "rate limit exceeded")
 				continue
 			}
+			ensureDispatcher()
 			if inboundCh == nil {
 				h.handleSendMsg(reqCtx, conn, &frame)
 				continue
@@ -331,6 +346,7 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 				h.sendError(conn, frame.GetRequestId(), 429, "rate limit exceeded")
 				continue
 			}
+			ensureDispatcher()
 			if inboundCh == nil {
 				h.handleMarkRead(reqCtx, conn, &frame)
 				continue
@@ -362,18 +378,8 @@ func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 	}
 }
 
-func (h *Handler) dispatchLoop(conn *connmgr.Conn, inboundCh <-chan inboundItem, done chan<- struct{}) {
+func (h *Handler) dispatchLoop(dispatchCtx context.Context, conn *connmgr.Conn, inboundCh <-chan inboundItem, done chan<- struct{}) {
 	defer close(done)
-
-	dispatchCtx, cancelDispatch := context.WithCancel(context.Background())
-	defer cancelDispatch()
-	go func() {
-		select {
-		case <-conn.Done():
-			cancelDispatch()
-		case <-dispatchCtx.Done():
-		}
-	}()
 
 	maxBatch := h.deps.SendBatchSize
 	batch := make([]inboundItem, 0, maxBatch)
