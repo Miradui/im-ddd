@@ -159,7 +159,7 @@ func main() {
 		slog.String("conversation_addr", cfg.ConversationAddr),
 	)
 
-	if err := consumer.Run(ctx, r.HandleRecord); err != nil {
+	if err := consumer.RunWithBatch(ctx, r.HandleBatch, r.HandleRecord); err != nil {
 		logger.Error("delivery-svc consumer loop exited with error", slog.Any("error", err))
 	}
 	logger.Info("delivery-svc stopped")

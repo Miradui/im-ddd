@@ -45,10 +45,11 @@ const (
 	EventTypeGroupScaleModeChanged = "im.group.scale_mode_changed.v1"
 	EventTypeOfflinePush           = "im.push.offline.v1"
 
-	presenceBatchSize       = 500
-	gatewayPushBatchSize    = 200
-	offlinePushTextMaxRunes = 64
-	offlinePublishBatchSize = 32
+	presenceBatchSize        = 500
+	gatewayPushBatchSize     = 200
+	gatewayPushMaxBatchBytes = 3 << 20 // 3 MiB: safely below gRPC's default 4 MiB receive limit
+	offlinePushTextMaxRunes  = 64
+	offlinePublishBatchSize  = 32
 )
 
 var (
@@ -143,6 +144,174 @@ func NewRouter(presence presencev1.PresenceServiceClient, group GroupMemberFetch
 		}
 	}
 	return r
+}
+
+type batchSingleMsgItem struct {
+	eventID        string
+	msg            *commonv1.MessageItem
+	targetID       uint64
+	senderID       uint64
+	sourceDeviceID string
+}
+
+// HandleBatch coalesces a contiguous leading prefix of online single-chat
+// im.message.accepted records on one Kafka partition into a single Presence lookup
+// and one BatchPush RPC per gateway, preserving strict partition offset order.
+// Returns the number of leading records durably dispatched (0 falls back to HandleRecord).
+func (r *Router) HandleBatch(ctx context.Context, records []kafka.Record) int {
+	if len(records) < 2 {
+		return 0
+	}
+
+	items := make([]batchSingleMsgItem, 0, len(records))
+	userIDs := make([]uint64, 0, len(records)*2)
+	seenUsers := make(map[uint64]struct{}, len(records)*2)
+
+	for _, rec := range records {
+		if rec.Topic != TopicMessageAccepted || rec.Replayed || rec.FinalAttempt || len(rec.Value) == 0 {
+			break
+		}
+		var env eventsv1.EventEnvelope
+		if proto.Unmarshal(rec.Value, &env) != nil {
+			break
+		}
+		var ev eventsv1.MessageAcceptedEvent
+		if decodeSingleEvent(&env, EventTypeMessageAccepted, &ev) != nil {
+			break
+		}
+		msg := ev.GetMessage()
+		if msg.GetMsgId() == 0 || msg.GetSeq() == 0 || strings.TrimSpace(msg.GetConversationId()) == "" ||
+			msg.GetSenderId() == 0 || ev.GetTargetId() == 0 ||
+			msg.GetConvType() != commonv1.ConversationType_CONVERSATION_TYPE_SINGLE {
+			break
+		}
+		targetID := ev.GetTargetId()
+		senderID := msg.GetSenderId()
+		items = append(items, batchSingleMsgItem{
+			eventID:        env.GetEventId(),
+			msg:            msg,
+			targetID:       targetID,
+			senderID:       senderID,
+			sourceDeviceID: ev.GetSourceDeviceId(),
+		})
+		for _, uid := range [2]uint64{targetID, senderID} {
+			if _, ok := seenUsers[uid]; !ok {
+				seenUsers[uid] = struct{}{}
+				userIDs = append(userIDs, uid)
+			}
+		}
+	}
+	if len(items) < 2 {
+		return 0
+	}
+
+	users, err := r.batchQueryOnlineSessions(ctx, userIDs)
+	if err != nil {
+		return 0
+	}
+
+	sessionsByUser := make(map[uint64][]*presencev1.OnlineSession, len(users))
+	activeOnline := make(map[uint64]bool, len(users))
+	for _, u := range users {
+		uid := u.GetUserId()
+		if uid == 0 {
+			continue
+		}
+		sessions := u.GetSessions()
+		sessionsByUser[uid] = sessions
+		if r.gwPool != nil {
+			for _, sess := range sessions {
+				if sess.GetGatewayId() != "" && sess.GetConnId() != "" {
+					if _, ok := r.gwPool.GetClient(sess.GetGatewayId()); ok {
+						activeOnline[uid] = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Keep offline-push failure/DLQ semantics on the single-record path: stop the
+	// batch prefix before the first message with an offline recipient.
+	if r.offlinePublisher != nil {
+		for i, it := range items {
+			if it.targetID != it.senderID && !activeOnline[it.targetID] {
+				items = items[:i]
+				break
+			}
+		}
+		if len(items) < 2 {
+			return 0
+		}
+	}
+
+	nowMs := time.Now().UnixMilli()
+	byGateway := make(map[string][]*gatewayv1.PushTarget)
+	for _, it := range items {
+		peerSessions := sessionsByUser[it.targetID]
+		senderSessions := sessionsByUser[it.senderID]
+
+		var peerPayload []byte
+		if it.targetID != it.senderID && len(peerSessions) > 0 {
+			var marshalErr error
+			peerPayload, marshalErr = proto.Marshal(&gatewayv1.PushMsg{
+				Message:    it.msg,
+				IsSelfSync: false,
+			})
+			if marshalErr != nil {
+				return 0
+			}
+			for _, sess := range peerSessions {
+				if sess.GetGatewayId() == "" || sess.GetConnId() == "" {
+					continue
+				}
+				byGateway[sess.GetGatewayId()] = append(byGateway[sess.GetGatewayId()], &gatewayv1.PushTarget{
+					ConnId: sess.GetConnId(),
+					Frame: &gatewayv1.Frame{
+						Version:   1,
+						Command:   gatewayv1.Command_COMMAND_PUSH_MSG,
+						RequestId: it.eventID,
+						Timestamp: nowMs,
+						Payload:   peerPayload,
+					},
+				})
+			}
+		}
+
+		var selfPayload []byte
+		for _, sess := range senderSessions {
+			if sess.GetGatewayId() == "" || sess.GetConnId() == "" {
+				continue
+			}
+			if it.sourceDeviceID != "" && sess.GetDeviceId() == it.sourceDeviceID {
+				continue
+			}
+			if selfPayload == nil {
+				var marshalErr error
+				selfPayload, marshalErr = proto.Marshal(&gatewayv1.PushMsg{
+					Message:    it.msg,
+					IsSelfSync: true,
+				})
+				if marshalErr != nil {
+					return 0
+				}
+			}
+			byGateway[sess.GetGatewayId()] = append(byGateway[sess.GetGatewayId()], &gatewayv1.PushTarget{
+				ConnId: sess.GetConnId(),
+				Frame: &gatewayv1.Frame{
+					Version:   1,
+					Command:   gatewayv1.Command_COMMAND_PUSH_MSG,
+					RequestId: it.eventID,
+					Timestamp: nowMs,
+					Payload:   selfPayload,
+				},
+			})
+		}
+	}
+
+	r.dispatchToGateways(ctx, byGateway)
+	deliveryEventsTotal.WithLabelValues(TopicMessageAccepted, "ok").Add(float64(len(items)))
+	return len(items)
 }
 
 // HandleRecord dispatches a single Kafka record based on topic.
@@ -978,12 +1147,19 @@ func (r *Router) dispatchToGateways(ctx context.Context, byGateway map[string][]
 		wg.Add(1)
 		go func(id string, cli gatewayv1.GatewayInternalServiceClient, allTargets []*gatewayv1.PushTarget) {
 			defer wg.Done()
-			for start := 0; start < len(allTargets); start += gatewayPushBatchSize {
-				end := start + gatewayPushBatchSize
-				if end > len(allTargets) {
-					end = len(allTargets)
+			for start := 0; start < len(allTargets); {
+				end := start
+				batchBytes := 0
+				for end < len(allTargets) && end-start < gatewayPushBatchSize {
+					tBytes := proto.Size(allTargets[end]) + 8
+					if end > start && batchBytes+tBytes > gatewayPushMaxBatchBytes {
+						break
+					}
+					batchBytes += tBytes
+					end++
 				}
 				batch := allTargets[start:end]
+				start = end
 
 				pushCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				resp, err := cli.BatchPush(pushCtx, &gatewayv1.BatchPushRequest{Targets: batch})

@@ -120,6 +120,11 @@ func (w *RelayWorker) Run(ctx context.Context) error {
 }
 
 func (w *RelayWorker) drain(ctx context.Context) (totalSent int, totalFailed int, err error) {
+	if store, ok := w.store.(*MongoStore); ok {
+		if publisher, ok := w.publisher.(batchPublisher); ok {
+			return w.drainMongo(ctx, store, publisher)
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			return totalSent, totalFailed, nil
@@ -134,6 +139,85 @@ func (w *RelayWorker) drain(ctx context.Context) (totalSent int, totalFailed int
 		if failed > 0 || claimed < w.cfg.BatchSize {
 			return totalSent, totalFailed, nil
 		}
+	}
+}
+
+type pendingMongoSettle struct {
+	sent int
+	done chan error
+}
+
+// drainMongo overlaps MongoDB settlement of batch N with claiming and Kafka publishing
+// of batch N+1 while keeping Kafka publish order strictly sequential and bounding
+// background settlement to a single in-flight goroutine joined before return.
+func (w *RelayWorker) drainMongo(ctx context.Context, store *MongoStore, publisher batchPublisher) (totalSent int, totalFailed int, err error) {
+	var inflight *pendingMongoSettle
+	waitInflight := func() error {
+		if inflight == nil {
+			return nil
+		}
+		settleErr := <-inflight.done
+		if settleErr == nil {
+			totalSent += inflight.sent
+		}
+		inflight = nil
+		return settleErr
+	}
+	defer func() {
+		if settleErr := waitInflight(); settleErr != nil && err == nil {
+			err = settleErr
+		}
+	}()
+
+	for {
+		if ctx.Err() != nil {
+			return totalSent, totalFailed, nil
+		}
+
+		batch, results, failed, pubErr := w.claimAndPublishMongo(ctx, store, publisher)
+		if pubErr != nil {
+			return totalSent, totalFailed, pubErr
+		}
+		claimed := len(batch.records)
+		if claimed == 0 {
+			return totalSent, totalFailed, nil
+		}
+		totalFailed += failed
+
+		prevSettleErr := waitInflight()
+		sentAt := w.cfg.Clock.Now()
+		if prevSettleErr != nil || failed > 0 {
+			if settleErr := store.settleBatch(ctx, batch, results, w.cfg.MaxRetries, sentAt); settleErr != nil {
+				if prevSettleErr != nil {
+					return totalSent, totalFailed, errors.Join(prevSettleErr, settleErr)
+				}
+				return totalSent, totalFailed, settleErr
+			}
+			totalSent += claimed - failed
+			return totalSent, totalFailed, prevSettleErr
+		}
+
+		morePending := claimed >= w.cfg.BatchSize
+		if !morePending {
+			select {
+			case <-w.notifyCh:
+				morePending = true
+			default:
+			}
+		}
+		if !morePending {
+			if settleErr := store.settleBatch(ctx, batch, results, w.cfg.MaxRetries, sentAt); settleErr != nil {
+				return totalSent, totalFailed, settleErr
+			}
+			totalSent += claimed
+			return totalSent, totalFailed, nil
+		}
+
+		done := make(chan error, 1)
+		inflight = &pendingMongoSettle{sent: claimed, done: done}
+		go func(b mongoBatch, res []error, at time.Time) {
+			done <- store.settleBatch(ctx, b, res, w.cfg.MaxRetries, at)
+		}(batch, results, sentAt)
 	}
 }
 
@@ -188,24 +272,25 @@ type batchPublisher interface {
 
 var errLeaseExpired = errors.New("outbox: lease expired before Kafka acknowledgment")
 
-func (w *RelayWorker) processMongoBatch(ctx context.Context, store *MongoStore, publisher batchPublisher) (claimed, sent, failed int, err error) {
+func (w *RelayWorker) claimAndPublishMongo(ctx context.Context, store *MongoStore, publisher batchPublisher) (mongoBatch, []error, int, error) {
 	batch, err := store.claimBatch(ctx, w.cfg.BatchSize)
 	if err != nil || len(batch.records) == 0 {
-		return 0, 0, 0, err
+		return mongoBatch{}, nil, 0, err
 	}
-	claimed = len(batch.records)
+	claimed := len(batch.records)
 	pubCtx, cancel := context.WithDeadline(ctx, batch.until)
 	defer cancel()
 	if err := pubCtx.Err(); err != nil {
-		return claimed, 0, 0, err
+		return batch, nil, 0, err
 	}
 	results := publisher.publishBatch(pubCtx, batch.records)
 	if err := ctx.Err(); err != nil {
-		return claimed, 0, 0, err // Shutdown is not a failed delivery attempt.
+		return batch, nil, 0, err // Shutdown is not a failed delivery attempt.
 	}
 	if len(results) != claimed {
-		return claimed, 0, 0, errors.New("outbox: incomplete batch results")
+		return batch, nil, 0, errors.New("outbox: incomplete batch results")
 	}
+	failed := 0
 	for i, pubErr := range results {
 		if pubErr != nil {
 			failed++
@@ -217,6 +302,15 @@ func (w *RelayWorker) processMongoBatch(ctx context.Context, store *MongoStore, 
 			}
 			w.logFailure(batch.records[i], pubErr)
 		}
+	}
+	return batch, results, failed, nil
+}
+
+func (w *RelayWorker) processMongoBatch(ctx context.Context, store *MongoStore, publisher batchPublisher) (claimed, sent, failed int, err error) {
+	batch, results, failed, err := w.claimAndPublishMongo(ctx, store, publisher)
+	claimed = len(batch.records)
+	if err != nil || claimed == 0 {
+		return claimed, 0, failed, err
 	}
 	if err := store.settleBatch(ctx, batch, results, w.cfg.MaxRetries, w.cfg.Clock.Now()); err != nil {
 		return claimed, 0, failed, err

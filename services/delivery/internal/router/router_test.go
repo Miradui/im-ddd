@@ -28,12 +28,17 @@ type fakePresenceClient struct {
 	mu             sync.Mutex
 	sessions       map[uint64][]*presencev1.OnlineSession
 	queryBatchSize []int
+	err            error
 }
 
 func (f *fakePresenceClient) BatchQueryOnlineSessions(_ context.Context, req *presencev1.BatchQueryOnlineSessionsRequest, _ ...grpc.CallOption) (*presencev1.BatchQueryOnlineSessionsResponse, error) {
 	f.mu.Lock()
 	f.queryBatchSize = append(f.queryBatchSize, len(req.UserIds))
+	err := f.err
 	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 
 	users := make([]*presencev1.UserSessions, 0, len(req.UserIds))
 	for _, uid := range req.UserIds {
@@ -1138,3 +1143,105 @@ func TestRouter_OfflinePush_SingleChat_MediaBodiesAndMuteFallback(t *testing.T) 
 		}
 	}
 }
+
+func TestRouter_HandleBatch_CoalescesPresenceAndPushAndSplitsByteBudget(t *testing.T) {
+	makeSingleRec := func(seq uint64, sender, target uint64, text string) kafka.Record {
+		ev := &eventsv1.MessageAcceptedEvent{
+			TargetId:       target,
+			SourceDeviceId: "dev-sender-1",
+			Message: &commonv1.MessageItem{
+				MsgId:          9000 + seq,
+				ConversationId: "c2c:1001_1002",
+				ConvType:       commonv1.ConversationType_CONVERSATION_TYPE_SINGLE,
+				Seq:            seq,
+				SenderId:       sender,
+				MsgType:        commonv1.MessageType_MESSAGE_TYPE_TEXT,
+				Payload:        &commonv1.MessagePayload{Body: &commonv1.MessagePayload_Text{Text: &commonv1.TextBody{Content: text}}},
+			},
+		}
+		env := &eventsv1.EventEnvelope{
+			EventId:   "evt-" + uuid.NewString(),
+			EventType: EventTypeMessageAccepted,
+			Payload:   mustMarshal(t, ev),
+		}
+		return kafka.Record{Topic: TopicMessageAccepted, Offset: int64(seq), Value: mustMarshal(t, env)}
+	}
+
+	presence := &fakePresenceClient{
+		sessions: map[uint64][]*presencev1.OnlineSession{
+			1001: {
+				{UserId: 1001, DeviceId: "dev-sender-1", GatewayId: "gw-1", ConnId: "conn-1a"},
+				{UserId: 1001, DeviceId: "dev-sender-2", GatewayId: "gw-1", ConnId: "conn-1b"},
+			},
+			1002: {
+				{UserId: 1002, DeviceId: "dev-peer-1", GatewayId: "gw-2", ConnId: "conn-2a"},
+			},
+			// 1003 is offline
+		},
+	}
+	gw1 := &fakeGatewayClient{}
+	gw2 := &fakeGatewayClient{}
+	resolver := &fakeGatewayResolver{
+		clients: map[string]gatewayv1.GatewayInternalServiceClient{"gw-1": gw1, "gw-2": gw2},
+	}
+	r := NewRouter(presence, nil, resolver, nil, WithOfflinePushPublisher(&fakeOfflinePublisher{}))
+
+	// 1. Coalesce 3 online messages, stopping before offline message #4.
+	recs := []kafka.Record{
+		makeSingleRec(1, 1001, 1002, "m1"),
+		makeSingleRec(2, 1001, 1002, "m2"),
+		makeSingleRec(3, 1001, 1002, "m3"),
+		makeSingleRec(4, 1001, 1003, "m4-offline"),
+	}
+	consumed := r.HandleBatch(context.Background(), recs)
+	if consumed != 3 {
+		t.Fatalf("expected 3 online records consumed before offline boundary, got %d", consumed)
+	}
+	if len(presence.queryBatchSize) != 1 {
+		t.Fatalf("expected 1 coalesced presence query, got %d", len(presence.queryBatchSize))
+	}
+	if len(gw1.batches) != 1 || len(gw2.batches) != 1 {
+		t.Fatalf("expected 1 BatchPush per gateway, got gw1=%d gw2=%d", len(gw1.batches), len(gw2.batches))
+	}
+	if len(gw1.allTargets()) != 3 || len(gw2.allTargets()) != 3 {
+		t.Fatalf("expected 3 self-sync targets on gw-1 and 3 peer targets on gw-2, got %d/%d", len(gw1.allTargets()), len(gw2.allTargets()))
+	}
+	for i, tgt := range gw2.allTargets() {
+		var push gatewayv1.PushMsg
+		if err := proto.Unmarshal(tgt.Frame.Payload, &push); err != nil {
+			t.Fatalf("unmarshal push %d: %v", i, err)
+		}
+		if push.Message.Seq != uint64(i+1) || push.IsSelfSync {
+			t.Fatalf("target %d order/self-sync mismatch: seq=%d self=%v", i, push.Message.Seq, push.IsSelfSync)
+		}
+	}
+
+	// 2. Presence error falls back cleanly (consumed=0).
+	presence.err = errors.New("presence unavailable")
+	if got := r.HandleBatch(context.Background(), recs[:2]); got != 0 {
+		t.Fatalf("expected fallback consumed=0 on presence error, got %d", got)
+	}
+	presence.err = nil
+
+	// 3. Oversized batch splits within 3 MiB gRPC byte budget (25 x 200 KiB = ~5 MiB -> >=2 RPCs).
+	gw2.mu.Lock()
+	gw2.batches = nil
+	gw2.mu.Unlock()
+	bigText := strings.Repeat("a", 200*1024)
+	bigRecs := make([]kafka.Record, 25)
+	for i := range bigRecs {
+		bigRecs[i] = makeSingleRec(uint64(100+i), 1001, 1002, bigText)
+	}
+	if got := r.HandleBatch(context.Background(), bigRecs); got != 25 {
+		t.Fatalf("expected all 25 large records consumed, got %d", got)
+	}
+	if len(gw2.batches) < 2 {
+		t.Fatalf("expected byte budget to split 5 MiB BatchPush into >=2 RPCs, got %d", len(gw2.batches))
+	}
+	for i, b := range gw2.batches {
+		if sz := proto.Size(b); sz > gatewayPushMaxBatchBytes+1024 {
+			t.Fatalf("BatchPush %d size %d exceeded 3 MiB budget", i, sz)
+		}
+	}
+}
+

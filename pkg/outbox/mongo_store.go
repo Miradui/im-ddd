@@ -196,7 +196,7 @@ func (doc mongoOutboxDoc) record() Record {
 
 func eligibleAt(now time.Time) bson.M {
 	return bson.M{"$or": bson.A{
-		bson.M{"status": StatusPending},
+		bson.M{"status": StatusPending, "locked_until": nil},
 		bson.M{"status": StatusProcessing, "locked_until": bson.M{"$lte": now}},
 	}}
 }
@@ -208,33 +208,62 @@ type mongoBatch struct {
 }
 
 // A candidate list grants no ownership. Recheck eligibility atomically per
-// document, then read only this lease's winners, including fresh retry counts.
+// document. When every candidate is a fresh pending record (retry_count=0) and
+// our UpdateMany claims all of them, we avoid a second read round-trip; any
+// contention, retry, or expired-lease takeover reads back only this lease's winners.
 func (s *MongoStore) claimBatch(ctx context.Context, limit int) (mongoBatch, error) {
-	filter := eligibleAt(s.nowFunc())
+	now := s.nowFunc()
+	filter := eligibleAt(now)
 	cursor, err := s.coll.Find(ctx, filter, options.Find().SetLimit(int64(limit)).
-		SetSort(bson.D{{Key: "created_at", Value: 1}}).SetProjection(bson.M{"_id": 1}))
+		SetSort(bson.D{{Key: "created_at", Value: 1}}))
 	if err != nil {
 		return mongoBatch{}, err
 	}
-	var candidates []struct {
-		ID string `bson:"_id"`
-	}
+	var candidates []mongoOutboxDoc
 	if err := cursor.All(ctx, &candidates); err != nil || len(candidates) == 0 {
 		return mongoBatch{}, err
 	}
 	ids := make([]string, len(candidates))
-	for i, candidate := range candidates {
-		ids[i] = candidate.ID
+	allFreshPending := true
+	for i, c := range candidates {
+		ids[i] = c.EventID
+		if c.Status != StatusPending || c.RetryCount != 0 || c.LockedUntil != nil {
+			allFreshPending = false
+		}
 	}
+
 	batch := mongoBatch{owner: uuid.NewString(), until: s.nowFunc().Add(s.leaseDuration)}
-	filter["_id"] = bson.M{"$in": ids}
-	result, err := s.coll.UpdateMany(ctx, filter, bson.M{"$set": bson.M{
+	var claimFilter bson.M
+	if allFreshPending {
+		claimFilter = bson.M{
+			"_id":          bson.M{"$in": ids},
+			"status":       StatusPending,
+			"locked_until": nil,
+			"retry_count":  0,
+		}
+	} else {
+		filter["_id"] = bson.M{"$in": ids}
+		claimFilter = filter
+	}
+
+	result, err := s.coll.UpdateMany(ctx, claimFilter, bson.M{"$set": bson.M{
 		"status": StatusProcessing, "locked_until": batch.until, "lease_id": batch.owner,
 	}})
 	if err != nil || result.MatchedCount == 0 {
 		return mongoBatch{}, err
 	}
-	cursor, err = s.coll.Find(ctx, bson.M{"_id": filter["_id"], "lease_id": batch.owner, "status": StatusProcessing})
+
+	if allFreshPending && result.MatchedCount == int64(len(candidates)) {
+		batch.records = make([]Record, len(candidates))
+		for i, doc := range candidates {
+			rec := doc.record()
+			rec.Status = StatusProcessing
+			batch.records[i] = rec
+		}
+		return batch, nil
+	}
+
+	cursor, err = s.coll.Find(ctx, bson.M{"_id": bson.M{"$in": ids}, "lease_id": batch.owner, "status": StatusProcessing})
 	if err != nil {
 		return mongoBatch{}, err
 	}
@@ -257,13 +286,19 @@ func (s *MongoStore) claimBatch(ctx context.Context, limit int) (mongoBatch, err
 // A late acknowledgment cannot overwrite a successor's claim. A partial
 // database error leaves unresolved records recoverable by lease expiry.
 func (s *MongoStore) settleBatch(ctx context.Context, batch mongoBatch, results []error, maxRetries int, sentAt time.Time) error {
-	writes := make([]mongo.WriteModel, len(batch.records))
+	if len(batch.records) == 0 {
+		return nil
+	}
+	sentIDs := make([]string, 0, len(batch.records))
+	var failedWrites []mongo.WriteModel
 	for i, rec := range batch.records {
+		if results[i] == nil {
+			sentIDs = append(sentIDs, rec.EventID)
+			continue
+		}
 		set := bson.M{"locked_until": nil}
 		update := bson.M{"$set": set, "$unset": bson.M{"lease_id": ""}}
-		if results[i] == nil {
-			set["status"], set["sent_at"] = StatusSent, sentAt
-		} else if errors.Is(results[i], errLeaseExpired) {
+		if errors.Is(results[i], errLeaseExpired) {
 			set["status"] = StatusPending
 		} else {
 			set["status"] = StatusPending
@@ -272,16 +307,34 @@ func (s *MongoStore) settleBatch(ctx context.Context, batch mongoBatch, results 
 			}
 			update["$inc"] = bson.M{"retry_count": 1}
 		}
-		writes[i] = mongo.NewUpdateOneModel().SetFilter(bson.M{
+		failedWrites = append(failedWrites, mongo.NewUpdateOneModel().SetFilter(bson.M{
 			"_id": rec.EventID, "status": StatusProcessing, "lease_id": batch.owner,
-		}).SetUpdate(update)
+		}).SetUpdate(update))
 	}
-	result, err := s.coll.BulkWrite(ctx, writes, options.BulkWrite().SetOrdered(false))
-	if err != nil {
-		return fmt.Errorf("outbox/mongo: settle batch: %w", err)
+
+	var matched int64
+	if len(sentIDs) > 0 {
+		res, err := s.coll.UpdateMany(ctx,
+			bson.M{"_id": bson.M{"$in": sentIDs}, "status": StatusProcessing, "lease_id": batch.owner},
+			bson.M{
+				"$set":   bson.M{"status": StatusSent, "sent_at": sentAt, "locked_until": nil},
+				"$unset": bson.M{"lease_id": ""},
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("outbox/mongo: settle batch sent: %w", err)
+		}
+		matched += res.MatchedCount
 	}
-	if result.MatchedCount != int64(len(writes)) {
-		return fmt.Errorf("outbox/mongo: lost lease on %d records", int64(len(writes))-result.MatchedCount)
+	if len(failedWrites) > 0 {
+		res, err := s.coll.BulkWrite(ctx, failedWrites, options.BulkWrite().SetOrdered(false))
+		if err != nil {
+			return fmt.Errorf("outbox/mongo: settle batch failed: %w", err)
+		}
+		matched += res.MatchedCount
+	}
+	if matched != int64(len(batch.records)) {
+		return fmt.Errorf("outbox/mongo: lost lease on %d records", int64(len(batch.records))-matched)
 	}
 	return nil
 }

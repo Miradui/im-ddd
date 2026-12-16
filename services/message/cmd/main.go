@@ -186,6 +186,12 @@ func run() error {
 	}
 	idempStore := outboundredis.NewIdempotencyStore(redisClient, cfg.IdempotencyTTL)
 
+	if cfg.OutboxBatchSize <= 0 {
+		cfg.OutboxBatchSize = 100
+	} else if cfg.OutboxBatchSize > 1000 {
+		cfg.OutboxBatchSize = 1000
+	}
+
 	// 3. Initialize Kafka Outbox Relay Adapter.
 	relayAdapter, err := outboundkafka.NewRelayAdapter(
 		config.KafkaConfig{
@@ -322,7 +328,11 @@ func run() error {
 	relayDone := make(chan struct{})
 	go func() {
 		defer close(relayDone)
-		logger.Info("outbox relay worker started")
+		logger.Info("outbox relay worker started",
+			slog.Int("outbox_batch_size", cfg.OutboxBatchSize),
+			slog.Duration("outbox_poll_interval", cfg.OutboxPollInterval),
+			slog.Duration("outbox_lease_duration", cfg.OutboxLease),
+		)
 		if err := relayAdapter.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			logger.Error("outbox relay worker exited with error", slog.Any("error", err))
 		}

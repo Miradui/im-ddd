@@ -254,3 +254,57 @@ func TestConsumerPollToHandlerSpan(t *testing.T) {
 		}
 	})
 }
+
+func TestConsumerBatchHandlerPrefixFallbackAndSpans(t *testing.T) {
+	prev := otel.GetTracerProvider()
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	var batchCalls int
+	var singleOffsets []int64
+	c := &ConsumerGroup{
+		logger:           slog.Default(),
+		group:            "cg-batch",
+		partitionWorkers: 2,
+		batchWindow:      20 * time.Second,
+		retries:          make(map[partition]retry),
+		backoff:          []time.Duration{time.Second},
+	}
+	fs := kgo.Fetches{fragment("events", 0, 10, 11, 12, 13, 14)}
+	polledAt := time.Now().Add(-2 * time.Millisecond)
+	parts := c.handleBatchWith(t.Context(), fs, polledAt, func(_ context.Context, recs []Record) int {
+		batchCalls++
+		// First call consumes prefix [10, 11] (stopping before 12); second call consumes [13, 14].
+		if recs[0].Offset == 10 {
+			return 2
+		}
+		if recs[0].Offset == 12 {
+			return 0
+		}
+		return len(recs)
+	}, func(_ context.Context, rec Record) error {
+		singleOffsets = append(singleOffsets, rec.Offset)
+		return nil
+	})
+
+	pb := parts[partition{"events", 0}]
+	if pb == nil || pb.last == nil || pb.last.Offset != 14 || pb.rewind != nil {
+		t.Fatalf("expected full partition offset 14 committed, got %+v", pb)
+	}
+	if batchCalls != 3 {
+		t.Fatalf("expected 3 batch handler invocations, got %d", batchCalls)
+	}
+	if !slices.Equal(singleOffsets, []int64{12}) {
+		t.Fatalf("expected only offset 12 to fall back to single handler, got %v", singleOffsets)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 5 {
+		t.Fatalf("expected 5 consumer spans (4 batched + 1 single), got %d", len(spans))
+	}
+}
+

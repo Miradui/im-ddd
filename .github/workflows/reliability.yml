@@ -60,12 +60,18 @@ jobs:
         env:
           SEQ_ALLOCATOR_MODE: segment
           SEQ_SEGMENT_STEP: '20'
+          OUTBOX_BATCH_SIZE: '256'
           GROUP_READ_FANOUT_THRESHOLD: '3'
           GROUP_WRITE_FANOUT_HYSTERESIS: '3'
           DELIVERY_PARTITION_WORKERS: '4'
         run: |
           make m1-up
           grep -q '"backend":"opensearch"' .run/logs/search-svc.log
+          for attempt in {1..10}; do
+            if grep -q '"msg":"outbox relay worker started"' .run/logs/message-svc.log; then break; fi
+            sleep 1
+          done
+          jq -e 'select(.msg == "outbox relay worker started") | .outbox_batch_size == 256' .run/logs/message-svc.log
           for gw in gateway-1 gateway-2; do
             for attempt in {1..10}; do
               if grep -q '"msg":"gateway: WebSocket server started"' ".run/logs/${gw}.log"; then break; fi
@@ -104,7 +110,7 @@ jobs:
           log="$RUNNER_TEMP/relay.log"
           go test -tags=integration -race -count=1 -v -run '^TestMongoRelay' ./pkg/outbox | tee "$log"
           if grep -E '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
-          for scenario in Lease Kafka Cancel LeaseTimeout; do
+          for scenario in Lease Kafka Cancel LeaseTimeout PipelinedDrain; do
             grep -q "^--- PASS: TestMongoRelay${scenario} " "$log" || {
               echo "::error::Missing MongoDB outbox integration pass for $scenario"
               exit 1

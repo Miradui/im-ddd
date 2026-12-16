@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -261,3 +262,140 @@ func TestMongoRelayLeaseTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type hookBatchPublisher struct {
+	Publisher
+	fn func(ctx context.Context, records []Record) []error
+}
+
+func (p hookBatchPublisher) publishBatch(ctx context.Context, records []Record) []error {
+	return p.fn(ctx, records)
+}
+
+func TestMongoRelayPipelinedDrain(t *testing.T) {
+	ctx, s := testMongoRelay(t)
+	base := time.Now().UTC()
+
+	// 1. Multi-batch pipelined drain (25 records with BatchSize=10 -> 10, 10, 5).
+	for i := range 25 {
+		rec := Record{
+			EventID:      fmt.Sprintf("pipe-%02d", i),
+			Topic:        "t.pipe",
+			PartitionKey: "k",
+			Payload:      []byte("ok"),
+			CreatedAt:    base.Add(time.Duration(i) * time.Millisecond),
+		}
+		if err := s.Insert(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	var published []string
+	var batchSizes []int
+	pub := hookBatchPublisher{
+		fn: func(_ context.Context, records []Record) []error {
+			mu.Lock()
+			batchSizes = append(batchSizes, len(records))
+			for _, r := range records {
+				published = append(published, r.EventID)
+			}
+			mu.Unlock()
+			return make([]error, len(records))
+		},
+	}
+	w, err := NewRelayWorker(s, pub, RelayConfig{BatchSize: 10, MaxRetries: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, failed, err := w.drain(ctx)
+	if err != nil || sent != 25 || failed != 0 {
+		t.Fatalf("pipelined drain: sent=%d failed=%d err=%v", sent, failed, err)
+	}
+	if len(batchSizes) != 3 || batchSizes[0] != 10 || batchSizes[1] != 10 || batchSizes[2] != 5 {
+		t.Fatalf("unexpected batch sizes: %v", batchSizes)
+	}
+	for i, id := range published {
+		want := fmt.Sprintf("pipe-%02d", i)
+		if id != want {
+			t.Fatalf("publish order mismatch at %d: got %s want %s", i, id, want)
+		}
+	}
+	if n, err := s.coll.CountDocuments(ctx, bson.M{"status": StatusSent, "locked_until": nil, "lease_id": nil}); err != nil || n != 25 {
+		t.Fatalf("expected 25 settled SENT docs, got %d err=%v", n, err)
+	}
+
+	// 2. Partial initial batch that receives Notify() during publish drains follow-up
+	// records in the same drain() call without stalling on batch 1's settle.
+	for i := range 3 {
+		if err := s.Insert(ctx, Record{
+			EventID:   fmt.Sprintf("notify-a-%d", i),
+			CreatedAt: base.Add(time.Duration(100+i) * time.Millisecond),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls int
+	notifyPub := hookBatchPublisher{
+		fn: func(pCtx context.Context, records []Record) []error {
+			calls++
+			if calls == 1 {
+				for i := range 4 {
+					if err := s.Insert(pCtx, Record{
+						EventID:   fmt.Sprintf("notify-b-%d", i),
+						CreatedAt: base.Add(time.Duration(200+i) * time.Millisecond),
+					}); err != nil {
+						t.Errorf("insert follow-up: %v", err)
+					}
+				}
+				w.Notify()
+			}
+			return make([]error, len(records))
+		},
+	}
+	w, err = NewRelayWorker(s, notifyPub, RelayConfig{BatchSize: 10, MaxRetries: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, failed, err = w.drain(ctx)
+	if err != nil || sent != 7 || failed != 0 || calls != 2 {
+		t.Fatalf("notify-pipelined drain: sent=%d failed=%d calls=%d err=%v", sent, failed, calls, err)
+	}
+
+	// 3. If batch 1 loses its lease before background settle finishes, batch 2 still
+	// settles cleanly to SENT and drain() surfaces the lost-lease error.
+	for i := range 15 {
+		if err := s.Insert(ctx, Record{
+			EventID:   fmt.Sprintf("lost-%02d", i),
+			CreatedAt: base.Add(time.Duration(300+i) * time.Millisecond),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lostCalls int
+	lostPub := hookBatchPublisher{
+		fn: func(pCtx context.Context, records []Record) []error {
+			lostCalls++
+			if lostCalls == 1 {
+				// Steal lease on one record from batch 1 before background settle executes.
+				_, _ = s.coll.UpdateOne(pCtx, bson.M{"_id": "lost-00"}, bson.M{"$set": bson.M{"lease_id": "stolen-owner"}})
+			}
+			return make([]error, len(records))
+		},
+	}
+	w, err = NewRelayWorker(s, lostPub, RelayConfig{BatchSize: 10, MaxRetries: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, failed, err = w.drain(ctx)
+	if err == nil || !strings.Contains(err.Error(), "lost lease") || sent != 5 || failed != 0 {
+		t.Fatalf("expected lost-lease error with batch 2 settled (sent=5), got sent=%d failed=%d err=%v", sent, failed, err)
+	}
+	// All 5 records from batch 2 must be settled as SENT despite batch 1's lost lease.
+	for i := 10; i < 15; i++ {
+		if err := s.coll.FindOne(ctx, bson.M{"_id": fmt.Sprintf("lost-%02d", i), "status": StatusSent, "lease_id": nil}).Err(); err != nil {
+			t.Fatalf("batch 2 record lost-%02d was not settled SENT: %v", i, err)
+		}
+	}
+}
+
