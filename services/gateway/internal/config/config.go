@@ -4,6 +4,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds runtime configuration for a gateway-svc node (gw-1, gw-2, ...).
@@ -27,6 +28,10 @@ type Config struct {
 	RateLimitBurst    int
 	SendBatchSize     int
 	ChaosEnabled      bool
+	DrainGrace        time.Duration
+	DrainTimeout      time.Duration
+	DrainWaveSize     int
+	DrainWaveInterval time.Duration
 }
 
 // LoadFromEnv loads gateway-svc configuration from environment variables with M1 defaults.
@@ -51,7 +56,20 @@ func LoadFromEnv() Config {
 		RateLimitBurst:    envIntOrDefault("GATEWAY_RATE_LIMIT_BURST", 100),
 		SendBatchSize:     envIntOrDefault("GATEWAY_SEND_BATCH_SIZE", 1),
 		ChaosEnabled:      envBoolOrDefault("GATEWAY_CHAOS_ENABLED", false),
+		DrainGrace:        envDurationOrDefault("GATEWAY_DRAIN_GRACE", 500*time.Millisecond),
+		DrainTimeout:      envDurationOrDefault("GATEWAY_DRAIN_TIMEOUT", 10*time.Second),
+		DrainWaveSize:     envIntOrDefault("GATEWAY_DRAIN_WAVE_SIZE", 250),
+		DrainWaveInterval: envDurationOrDefault("GATEWAY_DRAIN_WAVE_INTERVAL", 50*time.Millisecond),
 	}
+}
+
+func envDurationOrDefault(key string, def time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed >= 0 {
+			return parsed
+		}
+	}
+	return def
 }
 
 func envFloatOrDefault(key string, def float64) float64 {

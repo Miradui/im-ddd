@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -77,6 +78,10 @@ var (
 		Name: "im_gateway_send_batch_items_total",
 		Help: "Total messages dispatched inside SendMessageBatch RPCs by gateway.",
 	})
+	drainingGauge = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "im_gateway_draining",
+		Help: "1 when this gateway node is draining for graceful shutdown, 0 otherwise.",
+	})
 )
 
 // Dependencies bundles backend clients and collaborators used by the WebSocket handler.
@@ -97,6 +102,39 @@ type Dependencies struct {
 type Handler struct {
 	deps     Dependencies
 	upgrader websocket.Upgrader
+	draining atomic.Bool
+	activeWG sync.WaitGroup
+}
+
+// SetDraining toggles graceful drain mode so new upgrades receive HTTP 503 and /readyz fails.
+func (h *Handler) SetDraining(v bool) {
+	h.draining.Store(v)
+	if v {
+		drainingGauge.Set(1)
+	} else {
+		drainingGauge.Set(0)
+	}
+}
+
+// IsDraining reports whether this gateway handler is draining for shutdown.
+func (h *Handler) IsDraining() bool {
+	return h.draining.Load()
+}
+
+// WaitDrained blocks until all active readLoop/writeLoop goroutines exit (including Presence.Unregister)
+// or ctx expires.
+func (h *Handler) WaitDrained(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		h.activeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // NewHandler creates a WebSocket Handler allowing cross-origin local development connections.
@@ -118,6 +156,14 @@ func NewHandler(deps Dependencies) *Handler {
 
 // ServeHTTP upgrades the HTTP request to WebSocket and starts independent read/write goroutines.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.IsDraining() {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"gateway draining"}`))
+		return
+	}
+
 	wsConn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		h.deps.Logger.Warn("gateway: websocket upgrade failed", slog.Any("error", err))
@@ -134,11 +180,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return wsConn.SetReadDeadline(time.Now().Add(readTimeout))
 	})
 
+	h.activeWG.Add(2)
 	go h.writeLoop(wsConn, conn)
 	go h.readLoop(wsConn, conn)
 }
 
 func (h *Handler) writeLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
+	defer h.activeWG.Done()
 	defer conn.Close()
 
 	writeRaw := func(raw []byte) error {
@@ -146,9 +194,9 @@ func (h *Handler) writeLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 		return wsConn.WriteMessage(websocket.BinaryMessage, raw)
 	}
 
-	writeClose := func() {
+	writeClose := func(code int, reason string) {
 		_ = wsConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = wsConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		_ = wsConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason))
 	}
 
 	for {
@@ -156,7 +204,7 @@ func (h *Handler) writeLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 		select {
 		case kickRaw := <-conn.KickCh():
 			_ = writeRaw(kickRaw)
-			writeClose()
+			writeClose(websocket.CloseNormalClosure, "")
 			return
 		default:
 		}
@@ -164,10 +212,23 @@ func (h *Handler) writeLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
 		select {
 		case kickRaw := <-conn.KickCh():
 			_ = writeRaw(kickRaw)
-			writeClose()
+			writeClose(websocket.CloseNormalClosure, "")
 			return
+		case <-conn.DrainCh():
+			// Flush already queued ACKs/pushes before sending 1001 Going Away so clients reconnect cleanly.
+			for {
+				select {
+				case raw := <-conn.SendCh():
+					if err := writeRaw(raw); err != nil {
+						return
+					}
+				default:
+					writeClose(websocket.CloseGoingAway, "gateway draining")
+					return
+				}
+			}
 		case <-conn.Done():
-			writeClose()
+			writeClose(websocket.CloseNormalClosure, "")
 			return
 		case raw := <-conn.SendCh():
 			if err := writeRaw(raw); err != nil {
@@ -198,6 +259,7 @@ type inboundItem struct {
 }
 
 func (h *Handler) readLoop(wsConn *websocket.Conn, conn *connmgr.Conn) {
+	defer h.activeWG.Done()
 	authenticated := false
 	var lastHeartbeatRefresh time.Time
 	limiter := NewTokenBucket(h.deps.RateLimitRPS, h.deps.RateLimitBurst)

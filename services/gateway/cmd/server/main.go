@@ -223,6 +223,9 @@ func main() {
 		Addr:   cfg.AdminAddr,
 		Logger: logger,
 		ReadinessCheck: func(rctx context.Context) error {
+			if wsHandler.IsDraining() {
+				return errors.New("gateway draining")
+			}
 			return pkgredis.HealthCheck(rctx, rdb)
 		},
 	})
@@ -234,7 +237,11 @@ func main() {
 
 	select {
 	case <-ctx.Done():
-		logger.Info("gateway: initiating graceful shutdown", slog.String("gateway_id", cfg.GatewayID))
+		logger.Info("gateway: initiating graceful shutdown",
+			slog.String("gateway_id", cfg.GatewayID),
+			slog.Int("active_connections", mgr.Count()),
+			slog.Duration("drain_grace", cfg.DrainGrace),
+		)
 	case err := <-grpcErrCh:
 		if err != nil {
 			logger.Error("gateway: internal grpc error", slog.Any("error", err))
@@ -245,20 +252,39 @@ func main() {
 		}
 	}
 
-	// 1. Deregister from etcd first so delivery-svc immediately stops routing new pushes here.
+	// 1. Enter draining mode so /readyz fails and new WS upgrades receive HTTP 503 immediately.
+	wsHandler.SetDraining(true)
+
+	// 2. Deregister from etcd so api-gateway stops advertising this node and delivery-svc stops routing pushes.
 	deregCtx, deregCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	if err := registry.Deregister(deregCtx); err != nil {
 		logger.Warn("gateway: etcd deregister failed", slog.Any("error", err))
 	}
 	deregCancel()
 
-	// 2. Stop accepting new WS connections and close active ones.
+	// 3. Allow in-flight sends, ACKs, and pushes to flush before waving clients away.
+	if cfg.DrainGrace > 0 && mgr.Count() > 0 {
+		time.Sleep(cfg.DrainGrace)
+	}
+
+	// 4. Drain active connections in paced waves with WebSocket 1001 Going Away (never KICK_NOTIFY).
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
+	drained := mgr.DrainAll(drainCtx, cfg.DrainWaveSize, cfg.DrainWaveInterval)
+	if err := wsHandler.WaitDrained(drainCtx); err != nil {
+		logger.Warn("gateway: drain timeout reached before all connection loops exited",
+			slog.Int("drained_connections", drained),
+			slog.Any("error", err),
+		)
+	} else {
+		logger.Info("gateway: all connections drained cleanly", slog.Int("drained_connections", drained))
+	}
+	drainCancel()
+
+	// 5. Stop accepting HTTP connections and stop internal gRPC server.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = wsSrv.Shutdown(shutdownCtx)
 	shutdownCancel()
-	mgr.CloseAll("GATEWAY_SHUTDOWN")
 
-	// 3. Stop internal gRPC server.
 	stopped := make(chan struct{})
 	go func() {
 		grpcSrv.GracefulStop()

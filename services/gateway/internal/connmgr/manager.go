@@ -1,6 +1,7 @@
 package connmgr
 
 import (
+	"context"
 	"errors"
 	"hash/fnv"
 	"sync"
@@ -44,7 +45,9 @@ type Conn struct {
 
 	sendCh    chan []byte
 	kickCh    chan []byte
+	drainCh   chan struct{}
 	doneCh    chan struct{}
+	drainOnce sync.Once
 	closeOnce sync.Once
 	onClose   func()
 }
@@ -58,6 +61,7 @@ func NewConn(connID string, bufferSize int, onClose func()) *Conn {
 		ConnID:  connID,
 		sendCh:  make(chan []byte, bufferSize),
 		kickCh:  make(chan []byte, 1),
+		drainCh: make(chan struct{}),
 		doneCh:  make(chan struct{}),
 		onClose: onClose,
 	}
@@ -71,6 +75,19 @@ func (c *Conn) SendCh() <-chan []byte {
 // KickCh exposes the high-priority kick frame channel; after writing this frame the write loop terminates.
 func (c *Conn) KickCh() <-chan []byte {
 	return c.kickCh
+}
+
+// DrainCh is closed when the gateway initiates a graceful drain so writeLoop sends RFC 6455 1001 Going Away
+// instead of KICK_NOTIFY, allowing clients to reconnect seamlessly to another healthy gateway.
+func (c *Conn) DrainCh() <-chan struct{} {
+	return c.drainCh
+}
+
+// Drain signals the connection's write loop to emit a WebSocket 1001 Going Away close frame and shut down.
+func (c *Conn) Drain() {
+	c.drainOnce.Do(func() {
+		close(c.drainCh)
+	})
 }
 
 // Done returns a channel closed when the connection is closing or closed.
@@ -243,8 +260,45 @@ func (m *Manager) Count() int {
 	return int(m.count.Load())
 }
 
-// CloseAll removes and closes all active connections (used during graceful gateway shutdown).
+// CloseAll removes and closes all active connections (used during hard/immediate gateway shutdown).
 func (m *Manager) CloseAll(reason string) {
+	all := m.takeAll()
+	for _, c := range all {
+		if reason != "" {
+			_ = c.Kick(reason, "gateway-shutdown")
+		} else {
+			c.Close()
+		}
+	}
+}
+
+// DrainAll gracefully drains all active connections in paced waves using WebSocket 1001 Going Away
+// (without sending KICK_NOTIFY) so clients automatically reconnect to healthy gateways without thundering herd.
+func (m *Manager) DrainAll(ctx context.Context, waveSize int, waveInterval time.Duration) int {
+	all := m.takeAll()
+	if len(all) == 0 {
+		return 0
+	}
+	if waveSize <= 0 {
+		waveSize = 250
+	}
+	for i, c := range all {
+		c.Drain()
+		if waveInterval > 0 && (i+1)%waveSize == 0 && i+1 < len(all) {
+			select {
+			case <-ctx.Done():
+				for _, rest := range all[i+1:] {
+					rest.Drain()
+				}
+				return len(all)
+			case <-time.After(waveInterval):
+			}
+		}
+	}
+	return len(all)
+}
+
+func (m *Manager) takeAll() []*Conn {
 	var all []*Conn
 	for _, sh := range m.shards {
 		sh.mu.Lock()
@@ -256,12 +310,5 @@ func (m *Manager) CloseAll(reason string) {
 	}
 	m.count.Store(0)
 	activeConnectionsGauge.Set(0)
-
-	for _, c := range all {
-		if reason != "" {
-			_ = c.Kick(reason, "gateway-shutdown")
-		} else {
-			c.Close()
-		}
-	}
+	return all
 }
