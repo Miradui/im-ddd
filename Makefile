@@ -1,4 +1,4 @@
-.PHONY: tools proto infra-up infra-down infra-logs obs-up obs-down migrate m1-up m1-down m1-status cluster-up cluster-down cluster-ps cli-build bench chaos e2e test test-arch verify web-install web-build web-test
+.PHONY: tools proto infra-up infra-down infra-logs obs-up obs-down migrate m1-up m1-down m1-status cluster-up cluster-down cluster-ps cli-build bench chaos e2e test test-arch verify web-install web-build web-test sdk-test m8-drills m9-interop
 
 TOOLS_BIN := $(CURDIR)/.tools/bin
 COMPOSE_INFRA := docker compose -f deployments/compose/docker-compose.infra.yml
@@ -70,7 +70,16 @@ test-arch:
 	go test -v ./pkg/archtest/...
 
 verify:
-	go vet ./... && go test -race ./... && cd web && npm run typecheck && npm run test && npm run build
+	go vet ./... && go test -race ./... && (cd sdk/ts && npm run typecheck && npm test && npm run build) && (cd web && npm run typecheck && npm run test && npm run build)
+
+sdk-test:
+	go test -race ./sdk/go/... && (cd sdk/ts && npm run typecheck && npm test && npm run build)
+
+m8-drills:
+	./scripts/m8-ha-drills.sh
+
+m9-interop:
+	./scripts/m9-sdk-interop.sh
 
 web-install:
 	cd web && npm install

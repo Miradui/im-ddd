@@ -7,10 +7,12 @@
 *.test
 coverage.out
 
-# Node / Web
+# Node / Web / SDK
 web/node_modules/
 web/dist/
 web/.vite/
+sdk/ts/node_modules/
+sdk/ts/dist/
 
 # Generated / local env
 .env

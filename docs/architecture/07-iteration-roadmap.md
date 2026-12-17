@@ -159,12 +159,27 @@ M5.7 已完成本地验收。[M6 初测](#跨网关初测)发现接收方收到�
   - `make verify` 全绿：Go 全包 `vet` + `-race` 测试、`tsc -b --noEmit`、Vitest **11 个测试文件 / 128 项单测**（含新增 `message-meta.test.ts`、`experienceStore.test.ts`、`m7-experience.test.ts`）以及 Vite 生产构建全部通过。
   - 真实 13 进程双网关集群 + Chrome Playwright E2E **6/6 全部通过**（`18.7s`）：覆盖 [m7-experience.spec.ts](../../web/e2e/m7-experience.spec.ts)（引用回复与跨端渲染、原文撤回联动、表情回应、跨会话草稿隔离、多选合并转发、设置/多语言/缓存管理/模式切换与移动端适配）与全部 4 项 [reliability.spec.ts](../../web/e2e/reliability.spec.ts) 回归用例。
 
-## M8–M10 · 从集群运行到可交付服务
+## M8 · 高可用与运维
+
+**状态：已完成多实例高可用演练、优雅摘流、维护 CLI 与独立运维管理端交付（2026-12-18）。** 详见 [M8 高可用与运维报告](15-ha-and-ops-report.md) 与可复现脚本 [scripts/m8-ha-drills.sh](../../scripts/m8-ha-drills.sh)。
+
+- **网关五阶段优雅下线**：`services/gateway` 收到 `SIGTERM`/`SIGINT` 后依次进入 `draining`（`/readyz` 与 `/ws` 返回 `503` + `Retry-After: 1`）→ etcd 反注册 → 缓冲窗口冲刷在途请求 → 分波次冲刷发送队列并下发 RFC 6455 `1001 Going Away`（绝不下发 `KICK_NOTIFY`）→ `WaitDrained` 等待连接清理与 `Presence.UnregisterSession` 完成。单测 [drain_test.go](../../services/gateway/internal/ws/drain_test.go) 通过 `-race`。
+- **离线运维维护工具（`clients/cli-ops`）**：默认 Dry-Run，显式 `--execute` 执行 `cleanup-outbox`（对齐 MongoDB `int16` 与 PostgreSQL `SMALLINT` 状态码）、`cleanup-orphan-media`（安全清理 MinIO 孤儿对象与过期 `UPLOADING`）、`rebuild-search`（扫描 MongoDB 重建 OpenSearch 并为已撤回消息写入 `{recalled: true}` 墓碑）。
+- **独立授权运维管理端（`services/ops-admin`）**：`operator`/`viewer` Bearer 鉴权（`401`/`403`/`200`）、全请求 JSONL 审计日志与硬编码 `metadata-only` 隐私策略（仅展示服务注册、在线连接、Outbox/Kafka 积压与存储摘要，不暴露消息正文）。
+- **8/8 实机演练通过**：2× `message/conversation/delivery/gateway` 稳态 100/100；`delivery-svc-2` 停机重平衡 `2,445 ms`（100/100，P99 `77.16 ms`）；`gateway-1` 优雅摘流 `299 ms` 无中断切换（P99 `65.89 ms` → 回归 `80.35 ms`）；Redis（`307 ms`）、Kafka（`4,377 ms`）、MongoDB `rs0`（`1,290 ms`，重启前后 `2,539 == 2,539` 零丢失）故障自动恢复；PostgreSQL `pg_dump` 隔离恢复 `469 ms`（`606 == 606`、MD5 一致）；实库清理 `93` 条 PG + `696` 条 MongoDB Outbox 与 `4` 个孤儿 MinIO 对象 + `8` 条过期上传记录。
+
+## M9 · SDK 与多端
+
+**状态：已完成独立 TypeScript / Go SDK 抽离、跨版本协议验证与双网关实机跨端互通（2026-12-18）。** 详见 [M9 SDK 与多端报告](16-sdk-and-multiclient.md) 与互通脚本 [scripts/m9-sdk-interop.sh](../../scripts/m9-sdk-interop.sh)。
+
+- **独立 TypeScript SDK（`sdk/ts`，`@im-ddd/sdk`）**：零 React/Zustand/Vite 依赖（仅 `@bufbuild/protobuf`），提供连接状态机、事件总线、可插拔 `IMStorageAdapter`（内置 `MemoryStorageAdapter`）、`SeqGapTracker`、同 `clientMsgId` 幂等重传、`1001 Going Away` 快速节点轮转、SHA-256 媒体上传与无 React Node.js 示例；4/4 Vitest 与 ESM 构建通过。
+- **独立 Go SDK（`sdk/go/imclient`）与 CLI 聊天端**：完整对称实现（鉴权、心跳、`1001` 切节点、幂等重传、`GapTracker` 自动补拉、已读与撤回事件）及可交互/脚本化 CLI 示例 [sdk/go/examples/chat/main.go](../../sdk/go/examples/chat/main.go)；`-race` 单测通过。
+- **跨版本兼容与实机互通验证**：双 SDK 容忍未知未来命令号（`999`）、高版本帧（`v3`）与扩展键（`ext`）；真实 13 进程双网关集群上 headless Node.js TS SDK（`gw-1`）↔ Go SDK CLI（`gw-2`）完成双向消息、自定义 `ext` 透传、`SEND_MSG_ACK` 缺口自动补拉、实时已读回执与断线后 `syncAll()` 4/4 单调补拉，全仓 `make verify` 全绿。
+
+## M10 · 生产发布
 
 | 里程碑 | 建设重点 | 交付证据 |
 | --- | --- | --- |
-| M8 高可用与运维 | 消息、会话和投递多实例，网关优雅下线，滚动升级。验证 MongoDB、Redis、Kafka 故障恢复及 PostgreSQL 备份恢复，演练搜索重建、Outbox 和孤儿媒体清理 | 故障报告记录中断时长、积压、恢复时间及数据核对结果。独立管理端按授权展示连接、追踪、失败任务、存储与审计，默认避免展示消息正文 |
-| M9 SDK 与多端 | 从 [Web 内核](../../web/src/core/) 提取独立 TypeScript SDK，定义连接、事件、同步、重试、上传和存储接口。评估 Go SDK、桌面与移动客户端 | 无 React 依赖的示例可独立登录、发送、接收、已读、重连补拉。验证跨版本协议和两个客户端互通 |
 | M10 生产发布 | 分环境配置、密钥管理、TLS/WSS、版本化迁移、Kubernetes/Helm、资源与探针、灰度和回滚、备份恢复、SLO、协议兼容、版本日志 | 依据 [安全清单](../../SECURITY.md) 核验。留存一次全新部署、升级回滚和恢复演练的结果，发布说明列明兼容范围和已知限制 |
 
 ## 后续决策与备选方向
