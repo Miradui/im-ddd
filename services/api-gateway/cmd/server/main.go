@@ -165,9 +165,16 @@ func main() {
 		Logger:       logger,
 	})
 
+	tlsCfg, err := cfg.TLS.BuildServerTLSConfig()
+	if err != nil {
+		logger.Error("api-gateway: build tls config failed", slog.Any("error", err))
+		return
+	}
+
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           apiSrv.Handler(),
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -179,9 +186,18 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("api-gateway HTTP server started", slog.String("addr", ln.Addr().String()))
-		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		logger.Info("api-gateway HTTP server started",
+			slog.String("addr", ln.Addr().String()),
+			slog.Bool("tls_enabled", tlsCfg != nil),
+		)
+		var serveErr error
+		if tlsCfg != nil {
+			serveErr = httpSrv.ServeTLS(ln, "", "")
+		} else {
+			serveErr = httpSrv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 		}
 		close(errCh)
 	}()

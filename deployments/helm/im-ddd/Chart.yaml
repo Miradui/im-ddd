@@ -1,0 +1,14 @@
+apiVersion: v2
+name: im-ddd
+description: Distributed DDD Instant Messaging platform (WebSocket gateways, Outbox/Kafka pipeline, CQRS projections, and authorized ops console)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - im
+  - websocket
+  - ddd
+  - kafka
+  - microservices
+maintainers:
+  - name: im-ddd maintainers

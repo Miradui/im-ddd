@@ -1,0 +1,118 @@
+{{- range $name, $svc := .Values.services }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "im-ddd.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "im-ddd.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: {{ $name }}
+    im-ddd.io/track: stable
+spec:
+  replicas: {{ $svc.replicas | default 1 }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      im-ddd.io/track: stable
+  template:
+    metadata:
+      labels:
+        {{- include "im-ddd.labels" $ | nindent 8 }}
+        app.kubernetes.io/name: {{ $name }}
+        im-ddd.io/track: stable
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $svc.adminPort | quote }}
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: {{ $svc.terminationGracePeriodSeconds | default 15 }}
+      securityContext:
+        runAsNonRoot: {{ $.Values.security.runAsNonRoot }}
+        runAsUser: {{ $.Values.security.runAsUser }}
+        fsGroup: {{ $.Values.security.runAsUser }}
+      containers:
+        - name: {{ $name }}
+          image: "{{ $.Values.global.imageRegistry }}/{{ $name }}:{{ $.Values.global.imageTag }}"
+          imagePullPolicy: {{ $.Values.global.imagePullPolicy }}
+          securityContext:
+            {{- include "im-ddd.securityContext" $ | nindent 12 }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "im-ddd.fullname" $ }}-config
+          ports:
+            {{- if $svc.port }}
+            - name: http
+              containerPort: {{ $svc.port }}
+            {{- end }}
+            {{- if $svc.grpcPort }}
+            - name: grpc
+              containerPort: {{ $svc.grpcPort }}
+            {{- end }}
+            {{- if and $svc.adminPort (ne (int ($svc.adminPort)) (int ($svc.port | default 0))) }}
+            - name: admin
+              containerPort: {{ $svc.adminPort }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $svc.adminPort }}
+              {{- if and $svc.tlsEdge (eq (int ($svc.adminPort)) (int ($svc.port | default 0))) $.Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
+            periodSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: {{ if eq $name "ops-admin" }}/healthz{{ else }}/readyz{{ end }}
+              port: {{ $svc.adminPort }}
+              {{- if and $svc.tlsEdge (eq (int ($svc.adminPort)) (int ($svc.port | default 0))) $.Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $svc.adminPort }}
+              {{- if and $svc.tlsEdge (eq (int ($svc.adminPort)) (int ($svc.port | default 0))) $.Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml $svc.resources | nindent 12 }}
+          volumeMounts:
+            - name: runtime-secrets
+              mountPath: /run/secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if and $svc.tlsEdge $.Values.tls.enabled }}
+            - name: edge-tls
+              mountPath: /etc/im-ddd/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: runtime-secrets
+          secret:
+            secretName: {{ $.Values.secrets.existingSecretName }}
+            defaultMode: 0400
+        - name: tmp
+          emptyDir: {}
+        {{- if and $svc.tlsEdge $.Values.tls.enabled }}
+        - name: edge-tls
+          secret:
+            secretName: {{ $.Values.tls.secretName }}
+            defaultMode: 0400
+        {{- end }}
+{{- end }}

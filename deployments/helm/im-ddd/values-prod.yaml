@@ -1,0 +1,56 @@
+global:
+  environment: prod
+  imageTag: "1.0.0"
+  logLevel: info
+
+security:
+  chaosEnabled: false
+  grafanaAnonymousEnabled: false
+  opensearchDisableSecurityPlugin: false
+  minioCorsAllowOrigin: "https://chat.im.example.com"
+  networkPolicy:
+    enabled: true
+
+tls:
+  enabled: true
+  minVersion: "1.3"
+  secretName: im-ddd-prod-edge-tls
+  apiHost: api.im.example.com
+  wsHost: ws.im.example.com
+  opsHost: ops.internal.im.example.com
+
+secrets:
+  existingSecretName: im-ddd-prod-secrets
+  postgresSSLMode: verify-full
+
+tuning:
+  deliveryPartitionWorkers: 8
+  gatewayDrainGrace: 1s
+  gatewayDrainTimeout: 25s
+
+services:
+  api-gateway:
+    replicas: 3
+    pdb:
+      minAvailable: 2
+  gateway:
+    replicas: 4
+    pdb:
+      minAvailable: 2
+    hpa:
+      enabled: true
+      minReplicas: 4
+      maxReplicas: 20
+      targetCPUUtilizationPercentage: 60
+  message-svc:
+    replicas: 3
+    pdb:
+      minAvailable: 2
+  conversation-svc:
+    replicas: 3
+    pdb:
+      minAvailable: 2
+  delivery-svc:
+    replicas: 3
+    pdb:
+      minAvailable: 2

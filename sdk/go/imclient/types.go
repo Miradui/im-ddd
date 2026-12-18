@@ -1,6 +1,7 @@
 package imclient
 
 import (
+	"crypto/tls"
 	"fmt"
 	"sort"
 	"sync"
@@ -85,6 +86,7 @@ type SendOptions struct {
 type Config struct {
 	APIBaseURL         string
 	WSURLs             []string
+	TLSConfig          *tls.Config
 	DeviceID           string
 	Platform           string // "desktop" | "web" | "ios" | "android"
 	HeartbeatMs        int

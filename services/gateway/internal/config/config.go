@@ -5,11 +5,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	pkgconfig "github.com/hxf/im-ddd/pkg/config"
 )
 
 // Config holds runtime configuration for a gateway-svc node (gw-1, gw-2, ...).
 type Config struct {
 	GatewayID         string
+	ReleaseVersion    string
 	WSAddr            string
 	GRPCAddr          string
 	AdvertiseGRPCAddr string
@@ -32,12 +35,14 @@ type Config struct {
 	DrainTimeout      time.Duration
 	DrainWaveSize     int
 	DrainWaveInterval time.Duration
+	TLS               pkgconfig.TLSConfig
 }
 
 // LoadFromEnv loads gateway-svc configuration from environment variables with M1 defaults.
 func LoadFromEnv() Config {
 	return Config{
 		GatewayID:         envOrDefault("GATEWAY_ID", "gw-1"),
+		ReleaseVersion:    envOrDefault("GATEWAY_RELEASE_VERSION", "1.0.0"),
 		WSAddr:            envOrDefault("GATEWAY_WS_ADDR", ":8081"),
 		GRPCAddr:          envOrDefault("GATEWAY_GRPC_ADDR", ":9081"),
 		AdvertiseGRPCAddr: envOrDefault("GATEWAY_ADVERTISE_GRPC_ADDR", "127.0.0.1:9081"),
@@ -48,7 +53,7 @@ func LoadFromEnv() Config {
 		ConversationAddr:  envOrDefault("CONVERSATION_ADDR", "127.0.0.1:9103"),
 		PresenceAddr:      envOrDefault("PRESENCE_ADDR", "127.0.0.1:9104"),
 		RedisAddr:         envOrDefault("REDIS_ADDR", "127.0.0.1:6379"),
-		RedisPassword:     strings.TrimSpace(os.Getenv("REDIS_PASSWORD")),
+		RedisPassword:     pkgconfig.ResolveSecret("REDIS_PASSWORD", ""),
 		EtcdEndpoints:     splitCSV(envOrDefault("ETCD_ENDPOINTS", "127.0.0.1:2379")),
 		EtcdPrefix:        envOrDefault("ETCD_PREFIX", "/im"),
 		LogLevel:          envOrDefault("LOG_LEVEL", "info"),
@@ -60,6 +65,7 @@ func LoadFromEnv() Config {
 		DrainTimeout:      envDurationOrDefault("GATEWAY_DRAIN_TIMEOUT", 10*time.Second),
 		DrainWaveSize:     envIntOrDefault("GATEWAY_DRAIN_WAVE_SIZE", 250),
 		DrainWaveInterval: envDurationOrDefault("GATEWAY_DRAIN_WAVE_INTERVAL", 50*time.Millisecond),
+		TLS:               pkgconfig.LoadTLSFromEnv("GATEWAY_"),
 	}
 }
 

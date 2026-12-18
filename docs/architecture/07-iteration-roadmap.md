@@ -178,9 +178,13 @@ M5.7 已完成本地验收。[M6 初测](#跨网关初测)发现接收方收到�
 
 ## M10 · 生产发布
 
-| 里程碑 | 建设重点 | 交付证据 |
-| --- | --- | --- |
-| M10 生产发布 | 分环境配置、密钥管理、TLS/WSS、版本化迁移、Kubernetes/Helm、资源与探针、灰度和回滚、备份恢复、SLO、协议兼容、版本日志 | 依据 [安全清单](../../SECURITY.md) 核验。留存一次全新部署、升级回滚和恢复演练的结果，发布说明列明兼容范围和已知限制 |
+**状态：已完成生产配置/密钥管理、TLS 1.3/WSS、版本化迁移、Helm Chart、安全核验与全流程实机演练，发布 `v1.0.0`（2026-12-18）。** 详见 [M10 生产发布与 SLO 报告](17-production-release-and-slo.md)、[CHANGELOG.md](../../CHANGELOG.md) 与 [scripts/m10-release-drill.sh](../../scripts/m10-release-drill.sh)。
+
+- **分环境配置与密钥管理**：新增 [dev / staging / prod 环境模板](../../deployments/env/) 及 `pkg/config.ResolveSecret`（支持 Kubernetes/Docker `*_FILE` 密钥文件挂载，无生产明文默认值）。
+- **TLS 1.3 / WSS 全链路加密**：`api-gateway`（HTTPS）、`gateway`（WSS + `GATEWAY_RELEASE_VERSION` etcd 版本元数据）与 `ops-admin`（HTTPS）原生支持 TLS 1.2/1.3；`sdk/go/imclient` 同步支持自定义 CA 校验。
+- **版本化迁移**：升级 [scripts/migrate.sh](../../scripts/migrate.sh) 记录 `schema_migrations` 版本与 SHA-256 校验和，支持幂等跳过、防篡改校验与 `--status` 查询。
+- **Kubernetes / Helm Chart**：新增 [deployments/helm/im-ddd/](../../deployments/helm/im-ddd/)（含全 13 服务探针/资源上下限/非 root 只读文件系统安全上下文、PDB、HPA、`pre-upgrade` 迁移 Hook Job、TLS 1.3/WSS Ingress、灰度部署与隔离管理端口的 NetworkPolicy）。
+- **安全与实机演练证据**：[scripts/security-check.sh](../../scripts/security-check.sh) 19/19 核验 `SECURITY.md` 清单通过；[scripts/m10-release-drill.sh](../../scripts/m10-release-drill.sh) 实测通过全新版本化迁移（`6,235 ms`，二次复跑 8/8 幂等跳过）、TLS 1.3 HTTPS/WSS 跨网关互通（chaos 返回 `404`、`ops-admin` `_FILE` 鉴权 `401/403/200`）、灰度升级 `v1.0.0 ↔ v1.0.1-canary` 与 **`27 ms`** 无损回滚，以及 PostgreSQL（`485 ms`，`620==620` 且 MD5 一致）+ MongoDB（`487 ms`，`2,659==2,659`）灾备恢复。
 
 ## 后续决策与备选方向
 

@@ -1,0 +1,211 @@
+global:
+  environment: dev
+  imageRegistry: ghcr.io/im-ddd
+  imagePullPolicy: IfNotPresent
+  imageTag: "1.0.0"
+  logLevel: info
+  logFormat: json
+
+security:
+  runAsNonRoot: true
+  runAsUser: 10001
+  readOnlyRootFilesystem: true
+  chaosEnabled: false
+  grafanaAnonymousEnabled: false
+  opensearchDisableSecurityPlugin: false
+  minioCorsAllowOrigin: "https://chat.im.example.com"
+  networkPolicy:
+    enabled: true
+    monitoringNamespace: monitoring
+
+tls:
+  enabled: true
+  minVersion: "1.2"
+  secretName: im-ddd-edge-tls
+  apiHost: api.im.example.com
+  wsHost: ws.im.example.com
+  opsHost: ops.internal.im.example.com
+
+secrets:
+  # Mount secrets as files under /run/secrets/* via Kubernetes Secret or ExternalSecrets CSI.
+  # Never commit real production credentials into values files.
+  existingSecretName: im-ddd-runtime-secrets
+  postgresSSLMode: verify-full
+
+infra:
+  postgresHost: postgres.internal
+  postgresPort: 5432
+  postgresUser: im_prod
+  mongoURIKey: mongo_uri
+  redisAddr: redis.internal:6379
+  kafkaBrokers: "kafka-0.internal:9093,kafka-1.internal:9093"
+  etcdEndpoints: "https://etcd-0.internal:2379"
+  etcdPrefix: /im
+  minioEndpoint: minio.internal:9000
+  minioBucket: im-media
+  opensearchEndpoint: "https://opensearch.internal:9200"
+
+tuning:
+  gatewaySendBatchSize: 32
+  gatewayRateLimitRPS: 50
+  gatewayRateLimitBurst: 100
+  gatewayDrainGrace: 1s
+  gatewayDrainTimeout: 25s
+  gatewayDrainWaveSize: 250
+  gatewayDrainWaveInterval: 50ms
+  outboxBatchSize: 256
+  deliveryPartitionWorkers: 4
+  groupReadFanoutThreshold: 500
+
+migrationJob:
+  enabled: true
+  imageRepository: im-ddd-migrator
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+
+canary:
+  enabled: false
+  releaseVersion: "1.0.1-canary"
+  imageTag: "1.0.1-canary"
+  gatewayReplicas: 1
+  apiGatewayReplicas: 1
+  weightPercent: 10
+
+services:
+  api-gateway:
+    replicas: 2
+    port: 8443
+    adminPort: 18080
+    tlsEdge: true
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 200m, memory: 128Mi }
+      limits: { cpu: 1000m, memory: 512Mi }
+  gateway:
+    replicas: 2
+    port: 8881
+    grpcPort: 9081
+    adminPort: 18081
+    tlsEdge: true
+    terminationGracePeriodSeconds: 35
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 12
+      targetCPUUtilizationPercentage: 65
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 500m, memory: 256Mi }
+      limits: { cpu: 2000m, memory: 1Gi }
+  identity-svc:
+    replicas: 2
+    grpcPort: 9101
+    adminPort: 19101
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 150m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+  message-svc:
+    replicas: 2
+    grpcPort: 9102
+    adminPort: 19102
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 300m, memory: 256Mi }
+      limits: { cpu: 1500m, memory: 1Gi }
+  conversation-svc:
+    replicas: 2
+    grpcPort: 9103
+    adminPort: 19103
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 200m, memory: 192Mi }
+      limits: { cpu: 1000m, memory: 512Mi }
+  presence-svc:
+    replicas: 2
+    grpcPort: 9104
+    adminPort: 19104
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 150m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+  delivery-svc:
+    replicas: 2
+    adminPort: 19105
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 300m, memory: 256Mi }
+      limits: { cpu: 1500m, memory: 512Mi }
+  relation-svc:
+    replicas: 2
+    grpcPort: 9106
+    adminPort: 19106
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+  group-svc:
+    replicas: 2
+    grpcPort: 9107
+    adminPort: 19107
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 150m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+  media-svc:
+    replicas: 2
+    grpcPort: 9108
+    adminPort: 19108
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 150m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+  search-svc:
+    replicas: 2
+    grpcPort: 9109
+    adminPort: 19109
+    pdb:
+      minAvailable: 1
+    resources:
+      requests: { cpu: 150m, memory: 128Mi }
+      limits: { cpu: 500m, memory: 256Mi }
+  push-svc:
+    replicas: 1
+    adminPort: 19110
+    resources:
+      requests: { cpu: 100m, memory: 96Mi }
+      limits: { cpu: 300m, memory: 256Mi }
+  ops-admin:
+    replicas: 1
+    port: 18090
+    adminPort: 18090
+    tlsEdge: true
+    privateOnly: true
+    resources:
+      requests: { cpu: 100m, memory: 96Mi }
+      limits: { cpu: 300m, memory: 256Mi }

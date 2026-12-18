@@ -1,0 +1,30 @@
+{{- range $name, $svc := .Values.services }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "im-ddd.fullname" $ }}-{{ $name }}
+  labels:
+    {{- include "im-ddd.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+  ports:
+    {{- if $svc.port }}
+    - name: http
+      port: {{ $svc.port }}
+      targetPort: {{ $svc.port }}
+    {{- end }}
+    {{- if $svc.grpcPort }}
+    - name: grpc
+      port: {{ $svc.grpcPort }}
+      targetPort: {{ $svc.grpcPort }}
+    {{- end }}
+    {{- if and $svc.adminPort (ne (int ($svc.adminPort)) (int ($svc.port | default 0))) }}
+    - name: admin
+      port: {{ $svc.adminPort }}
+      targetPort: {{ $svc.adminPort }}
+    {{- end }}
+{{- end }}

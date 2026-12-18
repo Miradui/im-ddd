@@ -1,4 +1,4 @@
-.PHONY: tools proto infra-up infra-down infra-logs obs-up obs-down migrate m1-up m1-down m1-status cluster-up cluster-down cluster-ps cli-build bench chaos e2e test test-arch verify web-install web-build web-test sdk-test m8-drills m9-interop
+.PHONY: tools proto infra-up infra-down infra-logs obs-up obs-down migrate migrate-status m1-up m1-down m1-status cluster-up cluster-down cluster-ps cli-build bench chaos e2e test test-arch verify web-install web-build web-test sdk-test m8-drills m9-interop security-check m10-drill
 
 TOOLS_BIN := $(CURDIR)/.tools/bin
 COMPOSE_INFRA := docker compose -f deployments/compose/docker-compose.infra.yml
@@ -32,6 +32,9 @@ obs-down:
 
 migrate:
 	./scripts/migrate.sh
+
+migrate-status:
+	./scripts/migrate.sh --status
 
 m1-up:
 	./scripts/dev-m1.sh up
@@ -80,6 +83,12 @@ m8-drills:
 
 m9-interop:
 	./scripts/m9-sdk-interop.sh
+
+security-check:
+	./scripts/security-check.sh
+
+m10-drill:
+	./scripts/m10-release-drill.sh
 
 web-install:
 	cd web && npm install

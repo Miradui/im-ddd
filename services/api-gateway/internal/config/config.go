@@ -3,6 +3,8 @@ package config
 import (
 	"os"
 	"strings"
+
+	pkgconfig "github.com/hxf/im-ddd/pkg/config"
 )
 
 // Config holds runtime configuration for api-gateway.
@@ -21,6 +23,7 @@ type Config struct {
 	EtcdEndpoints    []string
 	EtcdPrefix       string
 	LogLevel         string
+	TLS              pkgconfig.TLSConfig
 }
 
 // LoadFromEnv loads api-gateway configuration from environment variables with M3 defaults.
@@ -36,10 +39,11 @@ func LoadFromEnv() Config {
 		MediaAddr:        envOrDefault("MEDIA_ADDR", "127.0.0.1:9108"),
 		SearchAddr:       envOrDefault("SEARCH_ADDR", "127.0.0.1:9109"),
 		RedisAddr:        envOrDefault("REDIS_ADDR", "127.0.0.1:6379"),
-		RedisPassword:    strings.TrimSpace(os.Getenv("REDIS_PASSWORD")),
+		RedisPassword:    pkgconfig.ResolveSecret("REDIS_PASSWORD", ""),
 		EtcdEndpoints:    splitCSV(envOrDefault("ETCD_ENDPOINTS", "127.0.0.1:2379")),
 		EtcdPrefix:       envOrDefault("ETCD_PREFIX", "/im"),
 		LogLevel:         envOrDefault("LOG_LEVEL", "info"),
+		TLS:              pkgconfig.LoadTLSFromEnv("API_"),
 	}
 }
 

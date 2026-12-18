@@ -169,9 +169,17 @@ func main() {
 		wsMux.Handle("/debug/chaos/drop-seq", chaosDropper.HTTPHandler(logger))
 	}
 
+	wsTLSCfg, err := cfg.TLS.BuildServerTLSConfig()
+	if err != nil {
+		logger.Error("gateway: build tls config failed", slog.Any("error", err))
+		grpcSrv.Stop()
+		return
+	}
+
 	wsSrv := &http.Server{
 		Addr:              cfg.WSAddr,
 		Handler:           wsMux,
+		TLSConfig:         wsTLSCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	wsLn, err := net.Listen("tcp", cfg.WSAddr)
@@ -185,11 +193,19 @@ func main() {
 	go func() {
 		logger.Info("gateway: WebSocket server started",
 			slog.String("gateway_id", cfg.GatewayID),
+			slog.String("release_version", cfg.ReleaseVersion),
 			slog.String("addr", wsLn.Addr().String()),
+			slog.Bool("tls_enabled", wsTLSCfg != nil),
 			slog.Int("send_batch_size", ws.NormalizeSendBatchSize(cfg.SendBatchSize)),
 		)
-		if err := wsSrv.Serve(wsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			wsErrCh <- err
+		var serveErr error
+		if wsTLSCfg != nil {
+			serveErr = wsSrv.ServeTLS(wsLn, "", "")
+		} else {
+			serveErr = wsSrv.Serve(wsLn)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			wsErrCh <- serveErr
 		}
 		close(wsErrCh)
 	}()
@@ -202,6 +218,7 @@ func main() {
 		Addr:        cfg.AdvertiseGRPCAddr,
 		Metadata: map[string]string{
 			"gateway_id": cfg.GatewayID,
+			"version":    cfg.ReleaseVersion,
 			"grpc_addr":  cfg.AdvertiseGRPCAddr,
 			"ws_addr":    cfg.AdvertiseWSAddr,
 		},

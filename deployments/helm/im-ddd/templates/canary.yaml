@@ -1,0 +1,72 @@
+{{- if .Values.canary.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "im-ddd.fullname" . }}-gateway-canary
+  labels:
+    {{- include "im-ddd.labels" . | nindent 4 }}
+    app.kubernetes.io/name: gateway
+    im-ddd.io/track: canary
+spec:
+  replicas: {{ .Values.canary.gatewayReplicas | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+      im-ddd.io/track: canary
+  template:
+    metadata:
+      labels:
+        {{- include "im-ddd.labels" . | nindent 8 }}
+        app.kubernetes.io/name: gateway
+        im-ddd.io/track: canary
+        im-ddd.io/release-version: {{ .Values.canary.releaseVersion | quote }}
+    spec:
+      terminationGracePeriodSeconds: 35
+      containers:
+        - name: gateway
+          image: "{{ .Values.global.imageRegistry }}/gateway:{{ .Values.canary.imageTag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          securityContext:
+            {{- include "im-ddd.securityContext" . | nindent 12 }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "im-ddd.fullname" . }}-config
+          env:
+            - name: GATEWAY_RELEASE_VERSION
+              value: {{ .Values.canary.releaseVersion | quote }}
+          ports:
+            - name: http
+              containerPort: 8881
+            - name: grpc
+              containerPort: 9081
+            - name: admin
+              containerPort: 18081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 18081
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 18081
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.services.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: runtime-secrets
+              mountPath: /run/secrets
+              readOnly: true
+            - name: edge-tls
+              mountPath: /etc/im-ddd/tls
+              readOnly: true
+      volumes:
+        - name: runtime-secrets
+          secret:
+            secretName: {{ .Values.secrets.existingSecretName }}
+            defaultMode: 0400
+        - name: edge-tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+            defaultMode: 0400
+{{- end }}

@@ -77,8 +77,16 @@ func New(cfg Config) *Client {
 	urls := make([]string, len(cfg.WSURLs))
 	copy(urls, cfg.WSURLs)
 
+	var hc *http.Client
+	if cfg.TLSConfig != nil {
+		hc = &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: cfg.TLSConfig},
+		}
+	}
+
 	return &Client{
-		HTTP:            NewHTTPClient(cfg.APIBaseURL, nil),
+		HTTP:            NewHTTPClient(cfg.APIBaseURL, hc),
 		GapTracker:      NewGapTracker(),
 		cfg:             cfg,
 		state:           StateDisconnected,
@@ -304,7 +312,10 @@ func (c *Client) dialAndAuth(ctx context.Context) error {
 		c.setState(StateConnecting, urlStr)
 	}
 
-	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	dialer := websocket.Dialer{
+		HandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:  c.cfg.TLSConfig,
+	}
 	conn, _, err := dialer.DialContext(ctx, urlStr, http.Header{})
 	if err != nil {
 		return err

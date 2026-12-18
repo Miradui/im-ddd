@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Versioned database migration runner for PostgreSQL (per-bounded-context DBs) and MongoDB.
+# Tracks applied versions & SHA-256 checksums in `schema_migrations` and verifies immutability.
+#
+# Usage:
+#   ./scripts/migrate.sh                   # Apply all pending migrations
+#   ./scripts/migrate.sh --status          # Show applied migration versions across all DBs
+#   ./scripts/migrate.sh --db-prefix foo_  # Apply into isolated prefixed PG DBs (fresh-deploy drill)
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 COMPOSE_FILE="${ROOT_DIR}/deployments/compose/docker-compose.infra.yml"
@@ -8,6 +16,31 @@ PG_MIGRATIONS_DIR="${ROOT_DIR}/deployments/migrations/postgres"
 MONGO_MIGRATIONS_DIR="${ROOT_DIR}/deployments/migrations/mongo"
 
 PG_USER="${POSTGRES_USER:-im_user}"
+MONGO_DB_NAME="${MONGO_DB:-im_message}"
+MODE="apply"
+DB_PREFIX=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --status)
+      MODE="status"
+      shift
+      ;;
+    --db-prefix)
+      DB_PREFIX="${2:-}"
+      shift 2
+      ;;
+    --mongo-db)
+      MONGO_DB_NAME="${2:-im_message}"
+      shift 2
+      ;;
+    *)
+      echo "[ERROR] Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
 PG_DATABASES=(
   "im_identity"
   "im_relation"
@@ -18,6 +51,14 @@ PG_DATABASES=(
 
 dc() {
   docker compose -f "${COMPOSE_FILE}" "$@"
+}
+
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    sha256sum "$1" | awk '{print $1}'
+  fi
 }
 
 wait_for_postgres() {
@@ -57,39 +98,130 @@ wait_for_mongo_primary() {
   return 1
 }
 
+ensure_pg_schema_migrations() {
+  local target_db="$1"
+  dc exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${PG_USER}" -d "${target_db}" -c "
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version    TEXT PRIMARY KEY,
+      checksum   TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  "
+}
+
 run_postgres_migrations() {
-  echo "==> Ensuring PostgreSQL databases exist..."
-  dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "${PG_USER}" -d postgres < "${PG_MIGRATIONS_DIR}/000_create_databases.sql"
+  if [[ -z "${DB_PREFIX}" ]]; then
+    echo "==> Ensuring PostgreSQL databases exist..."
+    dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "${PG_USER}" -d postgres < "${PG_MIGRATIONS_DIR}/000_create_databases.sql"
+  else
+    echo "==> Ensuring isolated PostgreSQL databases exist (prefix=${DB_PREFIX})..."
+    for db in "${PG_DATABASES[@]}"; do
+      local target_db="${DB_PREFIX}${db}"
+      local exists
+      exists="$(dc exec -T postgres psql -At -U "${PG_USER}" -d postgres -c "SELECT 1 FROM pg_database WHERE datname = '${target_db}';")"
+      if [[ "${exists}" != "1" ]]; then
+        dc exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${PG_USER}" -d postgres -c "CREATE DATABASE \"${target_db}\";"
+      fi
+    done
+  fi
 
   for db in "${PG_DATABASES[@]}"; do
+    local target_db="${DB_PREFIX}${db}"
     local db_dir="${PG_MIGRATIONS_DIR}/${db}"
     if [[ ! -d "${db_dir}" ]]; then
       echo "[WARN] Migration directory not found: ${db_dir}" >&2
       continue
     fi
 
-    echo "==> Applying PostgreSQL migrations for database: ${db}"
+    ensure_pg_schema_migrations "${target_db}"
+    echo "==> PostgreSQL versioned migrations for database: ${target_db}"
     shopt -s nullglob
     local sql_files=("${db_dir}"/*.sql)
     shopt -u nullglob
 
     for sql_file in "${sql_files[@]}"; do
-      echo "    -> $(basename "${sql_file}")"
-      dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "${PG_USER}" -d "${db}" < "${sql_file}"
+      local version checksum recorded
+      version="$(basename "${sql_file}")"
+      checksum="$(sha256_file "${sql_file}")"
+      recorded="$(dc exec -T postgres psql -At -U "${PG_USER}" -d "${target_db}" -c \
+        "SELECT checksum FROM schema_migrations WHERE version = '${version}';")"
+
+      if [[ -n "${recorded}" ]]; then
+        if [[ "${recorded}" != "${checksum}" ]]; then
+          echo "[ERROR] Checksum mismatch for ${target_db}/${version}: recorded=${recorded} current=${checksum}" >&2
+          return 1
+        fi
+        echo "    [skip]  ${version} (already applied, checksum verified)"
+        continue
+      fi
+
+      echo "    [apply] ${version}"
+      dc exec -T postgres psql -v ON_ERROR_STOP=1 -U "${PG_USER}" -d "${target_db}" < "${sql_file}"
+      dc exec -T postgres psql -v ON_ERROR_STOP=1 -q -U "${PG_USER}" -d "${target_db}" -c \
+        "INSERT INTO schema_migrations (version, checksum) VALUES ('${version}', '${checksum}');"
     done
   done
 }
 
 run_mongo_migrations() {
-  echo "==> Applying MongoDB migrations for database: im_message"
+  echo "==> MongoDB versioned migrations for database: ${MONGO_DB_NAME}"
   shopt -s nullglob
   local js_files=("${MONGO_MIGRATIONS_DIR}"/*.js)
   shopt -u nullglob
 
   for js_file in "${js_files[@]}"; do
-    echo "    -> $(basename "${js_file}")"
-    dc exec -T mongodb mongosh --quiet < "${js_file}"
+    local version checksum recorded
+    version="$(basename "${js_file}")"
+    checksum="$(sha256_file "${js_file}")"
+    recorded="$(dc exec -T mongodb mongosh --quiet --eval "
+      const doc = db.getSiblingDB('${MONGO_DB_NAME}').schema_migrations.findOne({_id: '${version}'});
+      print(doc ? doc.checksum : '');
+    " | tr -d '\r\n')"
+
+    if [[ -n "${recorded}" ]]; then
+      if [[ "${recorded}" != "${checksum}" ]]; then
+        echo "[ERROR] Checksum mismatch for mongo ${MONGO_DB_NAME}/${version}: recorded=${recorded} current=${checksum}" >&2
+        return 1
+      fi
+      echo "    [skip]  ${version} (already applied, checksum verified)"
+      continue
+    fi
+
+    echo "    [apply] ${version}"
+    if [[ "${MONGO_DB_NAME}" == "im_message" ]]; then
+      dc exec -T mongodb mongosh --quiet < "${js_file}"
+    else
+      sed "s/im_message/${MONGO_DB_NAME}/g" "${js_file}" | dc exec -T mongodb mongosh --quiet
+    fi
+    dc exec -T mongodb mongosh --quiet --eval "
+      db.getSiblingDB('${MONGO_DB_NAME}').schema_migrations.insertOne({
+        _id: '${version}',
+        checksum: '${checksum}',
+        applied_at: new Date()
+      });
+    " >/dev/null
   done
+}
+
+show_status() {
+  echo "================ Schema Migration Status ================"
+  echo "[PostgreSQL]"
+  for db in "${PG_DATABASES[@]}"; do
+    local target_db="${DB_PREFIX}${db}"
+    local versions
+    versions="$(dc exec -T postgres psql -At -U "${PG_USER}" -d "${target_db}" -c \
+      "SELECT COALESCE(string_agg(version || ' (' || left(checksum, 8) || ')', ', ' ORDER BY version), '<none>') FROM schema_migrations;" 2>/dev/null || echo "<not initialized>")"
+    printf "  - %-28s: %s\n" "${target_db}" "${versions}"
+  done
+  echo "[MongoDB (${MONGO_DB_NAME})]"
+  dc exec -T mongodb mongosh --quiet --eval "
+    const rows = db.getSiblingDB('${MONGO_DB_NAME}').schema_migrations.find().sort({_id: 1}).toArray();
+    if (rows.length === 0) { print('  - <none>'); }
+    for (const r of rows) {
+      print('  - ' + r._id + ' (' + String(r.checksum).slice(0, 8) + ') applied=' + r.applied_at.toISOString());
+    }
+  "
+  echo "========================================================="
 }
 
 verify_migrations() {
@@ -97,30 +229,36 @@ verify_migrations() {
   echo "================ Migration Verification ================"
   echo "[PostgreSQL] Tables per database:"
   for db in "${PG_DATABASES[@]}"; do
+    local target_db="${DB_PREFIX}${db}"
     local tables
-    tables="$(dc exec -T postgres psql -At -U "${PG_USER}" -d "${db}" -c \
+    tables="$(dc exec -T postgres psql -At -U "${PG_USER}" -d "${target_db}" -c \
       "SELECT string_agg(table_name, ', ' ORDER BY table_name) FROM information_schema.tables WHERE table_schema = 'public';")"
-    printf "  - %-16s: %s\n" "${db}" "${tables:-<none>}"
+    printf "  - %-24s: %s\n" "${target_db}" "${tables:-<none>}"
   done
 
-  echo "[MongoDB] im_message collections & indexes:"
-  dc exec -T mongodb mongosh --quiet --eval '
-    const imDb = db.getSiblingDB("im_message");
+  echo "[MongoDB] ${MONGO_DB_NAME} collections & indexes:"
+  dc exec -T mongodb mongosh --quiet --eval "
+    const imDb = db.getSiblingDB('${MONGO_DB_NAME}');
     const rsState = rs.status().myState;
-    print("  - replicaSet rs0 : state=" + rsState + (rsState === 1 ? " (PRIMARY)" : ""));
-    for (const coll of ["messages", "outbox_events"]) {
-      const idxNames = imDb.getCollection(coll).getIndexes().map(i => i.name).join(", ");
-      print("  - " + coll.padEnd(14) + " : " + idxNames);
+    print('  - replicaSet rs0 : state=' + rsState + (rsState === 1 ? ' (PRIMARY)' : ''));
+    for (const coll of ['messages', 'outbox_events', 'schema_migrations']) {
+      const idxNames = imDb.getCollection(coll).getIndexes().map(i => i.name).join(', ');
+      print('  - ' + coll.padEnd(18) + ' : ' + idxNames);
     }
-  '
+  "
   echo "========================================================"
-  echo "[OK] All PostgreSQL and MongoDB migrations completed successfully."
+  show_status
+  echo "[OK] All PostgreSQL and MongoDB versioned migrations completed successfully."
 }
 
 main() {
   wait_for_postgres
-  run_postgres_migrations
   wait_for_mongo_primary
+  if [[ "${MODE}" == "status" ]]; then
+    show_status
+    return 0
+  fi
+  run_postgres_migrations
   run_mongo_migrations
   verify_migrations
 }

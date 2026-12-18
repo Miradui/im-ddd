@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "im-ddd.fullname" . }}-config
+  labels:
+    {{- include "im-ddd.labels" . | nindent 4 }}
+data:
+  IM_ENV: {{ .Values.global.environment | quote }}
+  LOG_LEVEL: {{ .Values.global.logLevel | quote }}
+  LOG_FORMAT: {{ .Values.global.logFormat | quote }}
+  REDIS_ADDR: {{ .Values.infra.redisAddr | quote }}
+  KAFKA_BROKERS: {{ .Values.infra.kafkaBrokers | quote }}
+  ETCD_ENDPOINTS: {{ .Values.infra.etcdEndpoints | quote }}
+  ETCD_PREFIX: {{ .Values.infra.etcdPrefix | quote }}
+  MINIO_ENDPOINT: {{ .Values.infra.minioEndpoint | quote }}
+  MINIO_BUCKET: {{ .Values.infra.minioBucket | quote }}
+  MINIO_API_CORS_ALLOW_ORIGIN: {{ .Values.security.minioCorsAllowOrigin | quote }}
+  OPENSEARCH_ENDPOINT: {{ .Values.infra.opensearchEndpoint | quote }}
+  OPENSEARCH_DISABLE_SECURITY_PLUGIN: {{ .Values.security.opensearchDisableSecurityPlugin | quote }}
+  POSTGRES_SSLMODE: {{ .Values.secrets.postgresSSLMode | quote }}
+  GATEWAY_RELEASE_VERSION: {{ .Values.global.imageTag | quote }}
+  GATEWAY_SEND_BATCH_SIZE: {{ .Values.tuning.gatewaySendBatchSize | quote }}
+  GATEWAY_RATE_LIMIT_RPS: {{ .Values.tuning.gatewayRateLimitRPS | quote }}
+  GATEWAY_RATE_LIMIT_BURST: {{ .Values.tuning.gatewayRateLimitBurst | quote }}
+  GATEWAY_DRAIN_GRACE: {{ .Values.tuning.gatewayDrainGrace | quote }}
+  GATEWAY_DRAIN_TIMEOUT: {{ .Values.tuning.gatewayDrainTimeout | quote }}
+  GATEWAY_DRAIN_WAVE_SIZE: {{ .Values.tuning.gatewayDrainWaveSize | quote }}
+  GATEWAY_DRAIN_WAVE_INTERVAL: {{ .Values.tuning.gatewayDrainWaveInterval | quote }}
+  GATEWAY_CHAOS_ENABLED: {{ .Values.security.chaosEnabled | quote }}
+  OUTBOX_BATCH_SIZE: {{ .Values.tuning.outboxBatchSize | quote }}
+  DELIVERY_PARTITION_WORKERS: {{ .Values.tuning.deliveryPartitionWorkers | quote }}
+  GROUP_READ_FANOUT_THRESHOLD: {{ .Values.tuning.groupReadFanoutThreshold | quote }}
+  TLS_MIN_VERSION: {{ .Values.tls.minVersion | quote }}
+  {{- if .Values.tls.enabled }}
+  TLS_CERT_FILE: "/etc/im-ddd/tls/tls.crt"
+  TLS_KEY_FILE: "/etc/im-ddd/tls/tls.key"
+  GATEWAY_ADVERTISE_WS_ADDR: "wss://{{ .Values.tls.wsHost }}/ws"
+  {{- end }}
+  REDIS_PASSWORD_FILE: "/run/secrets/redis_password"
+  POSTGRES_PASSWORD_FILE: "/run/secrets/pg_password"
+  OPS_ADMIN_TOKEN_FILE: "/run/secrets/ops_operator_token"
+  OPS_VIEWER_TOKEN_FILE: "/run/secrets/ops_viewer_token"
+  MINIO_ACCESS_KEY_FILE: "/run/secrets/minio_access_key"
+  MINIO_SECRET_KEY_FILE: "/run/secrets/minio_secret_key"
+  IDENTITY_ADDR: "{{ include "im-ddd.fullname" . }}-identity-svc:9101"
+  MESSAGE_ADDR: "{{ include "im-ddd.fullname" . }}-message-svc:9102"
+  CONVERSATION_ADDR: "{{ include "im-ddd.fullname" . }}-conversation-svc:9103"
+  PRESENCE_ADDR: "{{ include "im-ddd.fullname" . }}-presence-svc:9104"
+  RELATION_ADDR: "{{ include "im-ddd.fullname" . }}-relation-svc:9106"
+  GROUP_ADDR: "{{ include "im-ddd.fullname" . }}-group-svc:9107"
+  MEDIA_ADDR: "{{ include "im-ddd.fullname" . }}-media-svc:9108"
+  SEARCH_ADDR: "{{ include "im-ddd.fullname" . }}-search-svc:9109"

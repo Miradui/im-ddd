@@ -1,0 +1,29 @@
+global:
+  environment: staging
+  imageTag: "1.0.0-rc1"
+  logLevel: info
+
+security:
+  chaosEnabled: false
+  grafanaAnonymousEnabled: false
+  opensearchDisableSecurityPlugin: false
+  minioCorsAllowOrigin: "https://chat.staging.im.example.com"
+
+tls:
+  enabled: true
+  minVersion: "1.2"
+  apiHost: api.staging.im.example.com
+  wsHost: ws.staging.im.example.com
+  opsHost: ops.staging.internal.im.example.com
+
+secrets:
+  existingSecretName: im-ddd-staging-secrets
+  postgresSSLMode: require
+
+canary:
+  enabled: false
+  releaseVersion: "1.0.0-rc2"
+  imageTag: "1.0.0-rc2"
+  gatewayReplicas: 1
+  apiGatewayReplicas: 1
+  weightPercent: 10

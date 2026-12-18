@@ -1,0 +1,74 @@
+{{- if .Values.security.networkPolicy.enabled }}
+# Restricts internal admin/metrics ports (:1808x, :1910x) and ops-admin (:18090)
+# to cluster-internal and monitoring namespaces per SECURITY.md.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "im-ddd.fullname" . }}-restrict-admin-ports
+  labels:
+    {{- include "im-ddd.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: im-ddd
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.security.networkPolicy.monitoringNamespace }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ops-admin
+      ports:
+        - protocol: TCP
+          port: 18080
+        - protocol: TCP
+          port: 18081
+        - protocol: TCP
+          port: 18090
+        - protocol: TCP
+          port: 19101
+        - protocol: TCP
+          port: 19102
+        - protocol: TCP
+          port: 19103
+        - protocol: TCP
+          port: 19104
+        - protocol: TCP
+          port: 19105
+        - protocol: TCP
+          port: 19106
+        - protocol: TCP
+          port: 19107
+        - protocol: TCP
+          port: 19108
+        - protocol: TCP
+          port: 19109
+        - protocol: TCP
+          port: 19110
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: im-ddd
+      ports:
+        - protocol: TCP
+          port: 9081
+        - protocol: TCP
+          port: 9101
+        - protocol: TCP
+          port: 9102
+        - protocol: TCP
+          port: 9103
+        - protocol: TCP
+          port: 9104
+        - protocol: TCP
+          port: 9106
+        - protocol: TCP
+          port: 9107
+        - protocol: TCP
+          port: 9108
+        - protocol: TCP
+          port: 9109
+{{- end }}

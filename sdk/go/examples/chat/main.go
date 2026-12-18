@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"log"
@@ -17,6 +19,7 @@ import (
 func main() {
 	apiURL := flag.String("api", "http://127.0.0.1:8080", "API base URL")
 	wsURL := flag.String("ws", "", "Optional explicit WebSocket gateway URL")
+	caFile := flag.String("ca", "", "Optional PEM CA certificate path for HTTPS/WSS verification")
 	username := flag.String("user", "m9_go_cli", "Username")
 	password := flag.String("pass", "Passw0rd!", "Password")
 	peer := flag.String("peer", "", "Peer username to chat with")
@@ -36,9 +39,23 @@ func main() {
 	receivedCh := make(chan imclient.Message, 32)
 	receiptCh := make(chan imclient.ReadReceipt, 16)
 
+	var tlsCfg *tls.Config
+	if *caFile != "" {
+		pemBytes, err := os.ReadFile(*caFile)
+		if err != nil {
+			log.Fatalf("read ca file: %v", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			log.Fatalf("parse ca cert failed")
+		}
+		tlsCfg = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
+
 	client := imclient.New(imclient.Config{
 		APIBaseURL:    *apiURL,
 		WSURLs:        wsURLs,
+		TLSConfig:     tlsCfg,
 		Platform:      "desktop",
 		AutoReconnect: true,
 		OnStateChange: func(prev, next imclient.ConnectionState, gw string) {
