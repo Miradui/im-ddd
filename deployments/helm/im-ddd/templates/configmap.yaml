@@ -17,7 +17,11 @@ data:
   MINIO_API_CORS_ALLOW_ORIGIN: {{ .Values.security.minioCorsAllowOrigin | quote }}
   OPENSEARCH_ENDPOINT: {{ .Values.infra.opensearchEndpoint | quote }}
   OPENSEARCH_DISABLE_SECURITY_PLUGIN: {{ .Values.security.opensearchDisableSecurityPlugin | quote }}
+  POSTGRES_HOST: {{ .Values.infra.postgresHost | quote }}
+  POSTGRES_PORT: {{ .Values.infra.postgresPort | quote }}
+  POSTGRES_USER: {{ .Values.infra.postgresUser | quote }}
   POSTGRES_SSLMODE: {{ .Values.secrets.postgresSSLMode | quote }}
+  MONGO_URI_FILE: "/run/secrets/{{ .Values.infra.mongoURIKey }}"
   GATEWAY_RELEASE_VERSION: {{ .Values.global.imageTag | quote }}
   GATEWAY_SEND_BATCH_SIZE: {{ .Values.tuning.gatewaySendBatchSize | quote }}
   GATEWAY_RATE_LIMIT_RPS: {{ .Values.tuning.gatewayRateLimitRPS | quote }}

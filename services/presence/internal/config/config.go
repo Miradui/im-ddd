@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	pkgconfig "github.com/hxf/im-ddd/pkg/config"
 )
 
 // Config holds runtime configuration for presence-svc.
@@ -24,7 +26,7 @@ func LoadFromEnv() Config {
 		GRPCAddr:      envOrDefault("PRESENCE_GRPC_ADDR", ":9104"),
 		AdminAddr:     envOrDefault("PRESENCE_ADMIN_ADDR", ":19104"),
 		RedisAddr:     envOrDefault("REDIS_ADDR", "127.0.0.1:6379"),
-		RedisPassword: strings.TrimSpace(os.Getenv("REDIS_PASSWORD")),
+		RedisPassword: pkgconfig.ResolveSecret("REDIS_PASSWORD", ""),
 		EtcdEndpoints: splitCSV(envOrDefault("ETCD_ENDPOINTS", "127.0.0.1:2379")),
 		EtcdPrefix:    envOrDefault("ETCD_PREFIX", "/im"),
 		SessionTTL:    120 * time.Second,

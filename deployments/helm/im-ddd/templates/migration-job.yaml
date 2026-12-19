@@ -26,7 +26,10 @@ spec:
         - name: migrate
           image: "{{ .Values.global.imageRegistry }}/{{ .Values.migrationJob.imageRepository }}:{{ .Values.global.imageTag }}"
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
-          command: ["/bin/sh", "-c", "/app/scripts/migrate.sh"]
+          command: ["/app/scripts/migrate.sh", "--direct"]
+          env:
+            - name: MIGRATE_MODE
+              value: "direct"
           securityContext:
             {{- include "im-ddd.securityContext" . | nindent 12 }}
           envFrom:

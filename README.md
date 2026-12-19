@@ -4,6 +4,7 @@
 
 **基于 DDD + Clean Architecture + 六边形架构的工业级分布式即时通讯系统**
 
+[![Release](https://img.shields.io/badge/Release-v1.0.0-10B981)](CHANGELOG.md)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)](web/package.json)
 [![Architecture](https://img.shields.io/badge/Architecture-DDD%20%7C%20Clean%20%7C%20Hexagonal-6366F1)](docs/architecture/README.md)
@@ -11,9 +12,9 @@
 [![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
 
-*12 个 Go 微服务（13 进程，含双有状态 WebSocket 网关）· React 19 Web 客户端 · 纯 TS IM SDK · 压测与混沌演练 CLI · 全链路 OTel 追踪*
+*13 个 Go 微服务（含双有状态 WebSocket 网关与独立授权 `ops-admin`）· React 19 Web 客户端 · 独立 TS / Go SDK · 运维/压测/死信 CLI · Helm Chart & TLS 1.3/WSS*
 
-[快速启动](#快速启动) · [迭代路线](docs/architecture/07-iteration-roadmap.md) · [系统架构](#系统全景架构) · [全链路可观测](#全链路可观测性实机瀑布图) · [故障演练与压测](#测试故障演练与性能基准) · [架构文档](#架构设计文档)
+[快速启动](#快速启动) · [迭代路线](docs/architecture/07-iteration-roadmap.md) · [系统架构](#系统全景架构) · [全链路可观测](#全链路可观测性实机瀑布图) · [演练与基准](#测试故障演练与性能基准) · [架构文档](#架构设计文档) · [变更日志](CHANGELOG.md)
 
 </div>
 
@@ -37,6 +38,12 @@
   - CQRS 权限全文检索（支持 OpenSearch 与零依赖内置倒排引擎自动降级，查询前强制校验会话可见性与 `min_visible_seq`，零越权）；
   - 离线推送路由（全端离线且未免打扰触发 `im.push.offline`）与 Gateway 单连接令牌桶限流（429）+ 256 帧有界下行背压保护。
 - **全链路 OpenTelemetry 分布式追踪**：W3C `traceparent` 贯穿 **WebSocket → gRPC (`otelgrpc`) → MongoDB/PG Outbox → Kafka Header → 多消费者并发扇出 → 跨网关推送**，在 Jaeger 中一图串联 8+ 服务调用瀑布。
+- **M6.4–M6.5 高吞吐与万级长连接容量**：MongoDB Outbox 流水线排水 + 分区批合并投递将突发投递 P99 降至 **64.19 ms（-56.3%）**；网关懒启动分发与 `WriteBufferPool` 将 10,000 空闲长连接降至 **Heap 17.76 KiB/conn、2.00 goroutines/conn**（详见 [M6.5 容量报告](docs/architecture/14-capacity-and-soak-performance.md)）。
+- **M7–M10 端到端产品与生产交付**：
+  - **Web 日常聊天体验**：虚拟列表、引用定位、单条/合并转发、会话草稿隔离、表情回应、粘贴传图、群公告/置顶/`@我` 聚合、双语主题与移动端适配（6/6 Chrome Playwright E2E 通过）；
+  - **高可用与运维体系**：网关五阶段优雅摘流（RFC 6455 `1001 Going Away`，零 `KICK_NOTIFY`）、默认 Dry-Run 的 [`cli-ops`](clients/cli-ops/) 维护工具、带 RBAC 审计且不暴露正文的 [`ops-admin`](services/ops-admin/)；
+  - **独立双语言 SDK**：零 React 依赖的 TypeScript SDK（[`@im-ddd/sdk`](sdk/ts/)）与对称 Go SDK（[`sdk/go/imclient`](sdk/go/imclient/)），支持跨版本协议兼容与双网关实机跨语言互通；
+  - **生产发布与安全基线**：原生 TLS 1.3 / WSS、全服务 `*_FILE` 密钥挂载、带 SHA-256 校验的版本化数据库迁移（支持本地 Docker 与 K8s `MIGRATE_MODE=direct`）、全 13 服务 [Helm Chart](deployments/helm/im-ddd/) 及 [`SECURITY.md`](SECURITY.md) 自动化门禁。
 
 ---
 
@@ -106,21 +113,29 @@ flowchart TB
 
 ```text
 im-ddd/
-├── docs/architecture/        # 架构设计、工程约定与 M0–M10 迭代路线
+├── docs/architecture/        # 架构设计、压测/高可用/发布报告与 M0–M10 迭代路线
 ├── api/                      # Buf 管理的 Protobuf 权威契约与 Go 生成代码
-├── pkg/                      # 纯技术共享底座（ddd/outbox/idgen/etcd/kafka/pg/mongo/redis/jwt/obs/archtest）
-├── services/                 # 12 个独立 Go 微服务（运行时 13 进程，含双 gateway）
-├── clients/cli-bench/        # 分布式并发压测（bench）、4 项混沌演练（chaos）与终端聊天（chat）
+├── pkg/                      # 纯技术共享底座（ddd/outbox/idgen/etcd/kafka/pg/mongo/redis/jwt/config/obs/archtest）
+├── services/                 # 12 个核心业务微服务 + 独立授权 ops-admin 管理端
+├── sdk/
+│   ├── ts/                   # 独立零 React TypeScript SDK（@im-ddd/sdk）与 Node 无头示例
+│   └── go/                   # 独立 Go SDK（sdk/go/imclient）与命令行聊天示例
+├── clients/
+│   ├── cli-bench/            # 分布式并发压测（bench）、分级容量（capacity）、混沌演练（chaos）与聊天
+│   ├── cli-dlq/              # Kafka 死信队列预览与按精确坐标定向重放
+│   └── cli-ops/              # 默认 Dry-Run 运维工具（Outbox 清理 / 孤儿媒体清理 / 搜索重建）
 ├── web/                      # React 19 + TS + Vite + Tailwind + Zustand + IndexedDB Web IM 客户端
 ├── deployments/
-│   ├── docker/               # 统一 Go 多阶段 Dockerfile（单文件构建全部 12 微服务）
+│   ├── docker/               # Dockerfile.service（统一非 root 服务镜像）+ Dockerfile.migrator（K8s 迁移镜像）
+│   ├── env/                  # dev / staging / prod 分环境配置模板
+│   ├── helm/im-ddd/          # Kubernetes Helm v3 Chart（探针/资源/PDB/HPA/迁移 Hook/灰度/NetworkPolicy）
 │   ├── compose/              # docker-compose.infra.yml（底座+可观测）+ docker-compose.cluster.yml（全容器集群）
 │   ├── migrations/           # PostgreSQL 5 库隔离 DDL + MongoDB 集合与索引初始化
 │   ├── prometheus/           # 宿主机模式 & 容器集群模式双套抓取配置
 │   └── grafana/              # 自动预置 Prometheus Datasource 与 12 面板 IM Overview Dashboard
-├── scripts/                  # 数据库迁移与 13 进程一键启停脚本
-├── tests/e2e/                # M1–M5 分布式端到端与真进程级 SIGKILL 故障演练测试套件
-└── .github/workflows/        # 常规 CI 与独立集群可靠性回归
+├── scripts/                  # 版本化迁移、集群启停、安全核验及 M8/M9/M10 实机演练脚本
+├── tests/e2e/                # 分布式端到端与真进程级 SIGKILL 故障演练测试套件
+└── .github/workflows/        # 常规 CI（含 TS/Go SDK 与 SECURITY.md 门禁）及独立集群可靠性回归
 ```
 
 ---
@@ -201,12 +216,21 @@ docker compose -f deployments/compose/docker-compose.infra.yml \
 
 ## 测试、故障演练与性能基准
 
-### 1. 全仓校验（CI 同款）
+### 1. 全仓校验与安全门禁（CI 同款）
 ```bash
-make verify   # go vet + go test -race (含 7 项 archtest) + web typecheck/vitest/build
+make verify          # go vet + go test -race (含 archtest) + sdk/ts + web typecheck/vitest/build
+make security-check  # 对照 SECURITY.md 核验 staging/prod 配置、Helm 加固与非 root 镜像
+make migrate-status  # 查看全部 5 个 PostgreSQL 库与 MongoDB 的 schema_migrations 版本及校验和
 ```
 
-### 2. Web 浏览器回归
+### 2. M8–M10 实机演练套件（高可用 / 跨 SDK 互通 / 生产发布）
+```bash
+make m8-drills       # 8 项高可用演练（优雅摘流 / Redis·Kafka·Mongo 重启自愈 / PG 灾备 / cli-ops / ops-admin）
+make m9-interop      # 真实双网关 Node.js @im-ddd/sdk (gw-1) <-> Go SDK (gw-2) 互通与离线补拉
+make m10-drill       # 全新版本化迁移 + TLS 1.3/WSS 部署 + 灰度升级与回滚 + PG/Mongo 灾备恢复
+```
+
+### 3. Web 浏览器回归
 
 启动本地双网关测试集群后运行。测试会注册账号，自动在 `15173` 端口启动 Vite。场景和预期结果见 [Web 消息重试与离线恢复](docs/architecture/09-web-recovery.md#复验步骤)。
 
@@ -262,11 +286,16 @@ go run ./clients/cli-bench bench --pairs 20 --msgs 25 --output table
 11. [11. 跨网关性能复测与 Outbox 批量发布](docs/architecture/11-outbox-performance.md)
 12. [12. 投递分区并发与 ACK 等待诊断](docs/architecture/12-delivery-performance.md)
 13. [13. 发送路径精简与同连接有序批提交](docs/architecture/13-send-ack-performance.md)
+14. [14. M6.5 分级容量、万级长连接与持续稳态报告](docs/architecture/14-capacity-and-soak-performance.md)
+15. [15. M8 高可用演练、优雅下线与独立运维管理端报告](docs/architecture/15-ha-and-ops-report.md)
+16. [16. M9 独立 SDK、跨版本协议兼容与多端互通报告](docs/architecture/16-sdk-and-multiclient.md)
+17. [17. M10 生产发布、SLO、协议兼容与安全验收报告](docs/architecture/17-production-release-and-slo.md)
 
 ---
 
 ## 参与贡献与许可
 
+- 版本变更日志：[CHANGELOG.md](CHANGELOG.md)
 - 贡献指南（含 DDD 架构约束与 Conventional Commits 规范）：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 安全策略与生产加固建议：[SECURITY.md](SECURITY.md)
 - 开源协议：[MIT License](LICENSE)

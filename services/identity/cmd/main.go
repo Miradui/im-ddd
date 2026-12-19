@@ -61,7 +61,7 @@ func loadRuntimeConfig() runtimeConfig {
 		}
 	}
 
-	privPEM := strings.TrimSpace(os.Getenv("JWT_PRIVATE_KEY_PEM"))
+	privPEM := config.ResolveSecret("JWT_PRIVATE_KEY_PEM", "")
 	if strings.Contains(privPEM, `\n`) {
 		privPEM = strings.ReplaceAll(privPEM, `\n`, "\n")
 	}
@@ -69,9 +69,9 @@ func loadRuntimeConfig() runtimeConfig {
 	return runtimeConfig{
 		GRPCAddr:         envOrDefault("IDENTITY_GRPC_ADDR", ":9101"),
 		AdminAddr:        envOrDefault("IDENTITY_ADMIN_ADDR", ":19101"),
-		PGDSN:            envOrDefault("PG_DSN", "postgres://im_user:im_pass@127.0.0.1:5432/im_identity?sslmode=disable"),
+		PGDSN:            config.ResolvePostgresDSN("im_identity", "postgres://im_user:im_pass@127.0.0.1:5432/im_identity?sslmode=disable"),
 		RedisAddr:        envOrDefault("REDIS_ADDR", "127.0.0.1:6379"),
-		RedisPassword:    os.Getenv("REDIS_PASSWORD"),
+		RedisPassword:    config.ResolveSecret("REDIS_PASSWORD", ""),
 		KafkaBrokers:     brokers,
 		JWTPrivateKeyPEM: privPEM,
 		JWTIssuer:        envOrDefault("JWT_ISSUER", "im-identity"),

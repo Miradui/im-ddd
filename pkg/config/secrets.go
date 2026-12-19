@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -21,6 +22,34 @@ func ResolveSecret(envKey, defaultVal string) string {
 		return val
 	}
 	return defaultVal
+}
+
+// ResolvePostgresDSN resolves a PostgreSQL connection string from:
+// 1. PG_DSN_FILE / PG_DSN
+// 2. POSTGRES_HOST + POSTGRES_PORT + POSTGRES_USER + POSTGRES_PASSWORD(_FILE) + POSTGRES_SSLMODE + dbName
+// 3. defaultDSN
+func ResolvePostgresDSN(dbName, defaultDSN string) string {
+	if dsn := ResolveSecret("PG_DSN", ""); dsn != "" {
+		return dsn
+	}
+	host := strings.TrimSpace(os.Getenv("POSTGRES_HOST"))
+	if host != "" {
+		port := 5432
+		if raw := strings.TrimSpace(os.Getenv("POSTGRES_PORT")); raw != "" {
+			if p, err := strconv.Atoi(raw); err == nil && p > 0 {
+				port = p
+			}
+		}
+		return PostgresConfig{
+			Host:     host,
+			Port:     port,
+			User:     strings.TrimSpace(os.Getenv("POSTGRES_USER")),
+			Password: ResolveSecret("POSTGRES_PASSWORD", ""),
+			Database: dbName,
+			SSLMode:  strings.TrimSpace(os.Getenv("POSTGRES_SSLMODE")),
+		}.ConnString()
+	}
+	return defaultDSN
 }
 
 // TLSConfig configures optional server-side TLS / WSS termination.

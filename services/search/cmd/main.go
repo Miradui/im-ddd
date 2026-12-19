@@ -51,12 +51,14 @@ func loadRuntimeConfig() runtimeConfig {
 		}
 	}
 
+	osURL := envOrDefault("OPENSEARCH_URL", envOrDefault("OPENSEARCH_ENDPOINT", "http://127.0.0.1:9200"))
+
 	return runtimeConfig{
 		GRPCAddr:         envOrDefault("SEARCH_GRPC_ADDR", ":9109"),
 		AdminAddr:        envOrDefault("SEARCH_ADMIN_ADDR", ":19109"),
 		KafkaBrokers:     brokers,
 		ConversationAddr: envOrDefault("CONVERSATION_ADDR", "127.0.0.1:9103"),
-		OpenSearchURL:    envOrDefault("OPENSEARCH_URL", "http://127.0.0.1:9200"),
+		OpenSearchURL:    osURL,
 		SearchBackend:    strings.ToLower(envOrDefault("SEARCH_BACKEND", "auto")),
 		LogLevel:         envOrDefault("LOG_LEVEL", "info"),
 	}

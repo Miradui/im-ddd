@@ -265,6 +265,14 @@ func applyEnvOverrides(v reflect.Value, prefix string, lookup func(string) (stri
 		}
 
 		raw, ok := lookup(envKey)
+		if filePath, hasFile := lookup(envKey + "_FILE"); hasFile && strings.TrimSpace(filePath) != "" {
+			if data, err := os.ReadFile(strings.TrimSpace(filePath)); err == nil {
+				if trimmed := strings.TrimSpace(string(data)); trimmed != "" {
+					raw = trimmed
+					ok = true
+				}
+			}
+		}
 		if !ok {
 			continue
 		}

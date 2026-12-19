@@ -101,9 +101,9 @@ func loadRuntimeConfig() runtimeConfig {
 	return runtimeConfig{
 		GRPCAddr:              envOrDefault("GROUP_GRPC_ADDR", ":9107"),
 		AdminAddr:             envOrDefault("GROUP_ADMIN_ADDR", ":19107"),
-		PGDSN:                 envOrDefault("PG_DSN", "postgres://im_user:im_pass@127.0.0.1:5432/im_group?sslmode=disable"),
+		PGDSN:                 config.ResolvePostgresDSN("im_group", "postgres://im_user:im_pass@127.0.0.1:5432/im_group?sslmode=disable"),
 		RedisAddr:             envOrDefault("REDIS_ADDR", "127.0.0.1:6379"),
-		RedisPassword:         os.Getenv("REDIS_PASSWORD"),
+		RedisPassword:         config.ResolveSecret("REDIS_PASSWORD", ""),
 		KafkaBrokers:          brokers,
 		ReadFanoutThreshold:   readThreshold,
 		WriteFanoutHysteresis: writeHysteresis,

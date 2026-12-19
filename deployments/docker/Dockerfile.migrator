@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1.7
+
+# Lightweight non-root migrator image used by Helm pre-install/pre-upgrade Hook Job.
+# Runs scripts/migrate.sh in MIGRATE_MODE=direct against PostgreSQL and MongoDB.
+FROM mongo:7.0-jammy
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends postgresql-client ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd -r -u 10001 -m imuser
+
+WORKDIR /app
+
+COPY scripts/migrate.sh /app/scripts/migrate.sh
+COPY deployments/migrations /app/deployments/migrations
+
+RUN chmod 0755 /app/scripts/migrate.sh && chown -R imuser:imuser /app
+
+USER imuser
+
+ENV MIGRATE_MODE=direct
+
+ENTRYPOINT ["/app/scripts/migrate.sh", "--direct"]

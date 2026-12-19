@@ -36,8 +36,9 @@ grep -q '^GATEWAY_ADVERTISE_WS_ADDR=wss://' "$PROD_ENV" && pass "WSS advertised 
 grep -q '^POSTGRES_SSLMODE=verify-full$' "$PROD_ENV" && pass "PostgreSQL sslmode=verify-full in $PROD_ENV" || fail "PostgreSQL sslmode!=verify-full in $PROD_ENV"
 grep -q '^OPS_ADMIN_TOKEN_FILE=' "$PROD_ENV" && pass "ops-admin uses mounted secret file in $PROD_ENV" || fail "OPS_ADMIN_TOKEN_FILE missing in $PROD_ENV"
 
-# 4. Container image runs as non-root user
+# 4. Container images run as non-root user
 grep -q '^USER imuser$' deployments/docker/Dockerfile.service && pass "Dockerfile.service runs as non-root (imuser)" || fail "Dockerfile.service missing non-root USER"
+grep -q '^USER imuser$' deployments/docker/Dockerfile.migrator && pass "Dockerfile.migrator runs as non-root (imuser)" || fail "Dockerfile.migrator missing non-root USER"
 
 # 5. Helm chart YAML syntax & security posture validation
 python3 - <<'PY'

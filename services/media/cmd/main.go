@@ -67,17 +67,17 @@ func loadRuntimeConfig() runtimeConfig {
 	}
 
 	return runtimeConfig{
-		GRPCAddr:       envOrDefault("MEDIA_GRPC_ADDR", ":9108"),
-		AdminAddr:      envOrDefault("MEDIA_ADMIN_ADDR", ":19108"),
-		PGDSN:               envOrDefault("PG_DSN", "postgres://im_user:im_pass@127.0.0.1:5432/im_media?sslmode=disable"),
+		GRPCAddr:            envOrDefault("MEDIA_GRPC_ADDR", ":9108"),
+		AdminAddr:           envOrDefault("MEDIA_ADMIN_ADDR", ":19108"),
+		PGDSN:               config.ResolvePostgresDSN("im_media", "postgres://im_user:im_pass@127.0.0.1:5432/im_media?sslmode=disable"),
 		MinIOEndpoint:       envOrDefault("MINIO_ENDPOINT", "127.0.0.1:9000"),
 		MinIOPublicEndpoint: strings.TrimSpace(os.Getenv("MINIO_PUBLIC_ENDPOINT")),
-		MinIOAccessKey:      envOrDefault("MINIO_ACCESS_KEY", "im_minio"),
-		MinIOSecretKey: envOrDefault("MINIO_SECRET_KEY", "im_minio_pass"),
-		MinIOBucket:    envOrDefault("MINIO_BUCKET", "im-media"),
-		MinIOUseSSL:    useSSL,
-		MaxSizeBytes:   maxSize,
-		LogLevel:       envOrDefault("LOG_LEVEL", "info"),
+		MinIOAccessKey:      config.ResolveSecret("MINIO_ACCESS_KEY", "im_minio"),
+		MinIOSecretKey:      config.ResolveSecret("MINIO_SECRET_KEY", "im_minio_pass"),
+		MinIOBucket:         envOrDefault("MINIO_BUCKET", "im-media"),
+		MinIOUseSSL:         useSSL,
+		MaxSizeBytes:        maxSize,
+		LogLevel:            envOrDefault("LOG_LEVEL", "info"),
 	}
 }
 

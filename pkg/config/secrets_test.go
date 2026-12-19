@@ -89,3 +89,37 @@ func TestTLSConfigBuildServerTLSConfig(t *testing.T) {
 		t.Fatalf("expected TLS 1.0 to be rejected")
 	}
 }
+
+func TestResolvePostgresDSNAndLoadFileOverride(t *testing.T) {
+	dir := t.TempDir()
+	pgPass := filepath.Join(dir, "pg_password")
+	mongoFile := filepath.Join(dir, "mongo_uri")
+	_ = os.WriteFile(pgPass, []byte("s3cr3t-pg\n"), 0o600)
+	_ = os.WriteFile(mongoFile, []byte("mongodb://prod:27017/im_message\n"), 0o600)
+
+	t.Setenv("PG_DSN", "")
+	t.Setenv("PG_DSN_FILE", "")
+	t.Setenv("POSTGRES_HOST", "pg.prod.internal")
+	t.Setenv("POSTGRES_PORT", "5432")
+	t.Setenv("POSTGRES_USER", "im_prod")
+	t.Setenv("POSTGRES_PASSWORD_FILE", pgPass)
+	t.Setenv("POSTGRES_SSLMODE", "verify-full")
+
+	got := ResolvePostgresDSN("im_identity", "postgres://fallback")
+	want := "postgres://im_prod:s3cr3t-pg@pg.prod.internal:5432/im_identity?sslmode=verify-full"
+	if got != want {
+		t.Fatalf("ResolvePostgresDSN = %q, want %q", got, want)
+	}
+
+	type sampleCfg struct {
+		MongoURI string `env:"MONGO_URI"`
+	}
+	var sc sampleCfg
+	t.Setenv("MONGO_URI_FILE", mongoFile)
+	if err := Load("", &sc, WithAllowMissingFile(true)); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if sc.MongoURI != "mongodb://prod:27017/im_message" {
+		t.Fatalf("expected MONGO_URI_FILE override, got %q", sc.MongoURI)
+	}
+}

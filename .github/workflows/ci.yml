@@ -35,7 +35,7 @@ jobs:
       - name: Go unit tests & architecture guards (race)
         run: go test -race -count=1 ./...
 
-      - name: Build all 12 service binaries and cli-bench
+      - name: Build all service binaries, ops tools, and Go SDK example
         run: |
           mkdir -p bin
           go build -o bin/identity-svc     ./services/identity/cmd
@@ -50,7 +50,40 @@ jobs:
           go build -o bin/delivery-svc     ./services/delivery/cmd/server
           go build -o bin/gateway-svc      ./services/gateway/cmd/server
           go build -o bin/api-gateway      ./services/api-gateway/cmd/server
+          go build -o bin/ops-admin        ./services/ops-admin/cmd/server
           go build -o bin/cli-bench        ./clients/cli-bench
+          go build -o bin/cli-dlq          ./clients/cli-dlq
+          go build -o bin/cli-ops          ./clients/cli-ops
+          go build -o bin/go-sdk-chat      ./sdk/go/examples/chat
+
+  ts-sdk-test-and-build:
+    name: TypeScript SDK (@im-ddd/sdk) Typecheck, Vitest & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/ts
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdk/ts/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        run: npm test
+
+      - name: Build ESM bundle & types
+        run: npm run build
 
   web-test-and-build:
     name: Web Typecheck, Vitest & Build
@@ -110,14 +143,15 @@ jobs:
             end
           '
 
-      - name: Validate Prometheus and Grafana provisioning YAML syntax
+      - name: Validate Prometheus, Grafana, and Helm YAML syntax
         run: |
           ruby -ryaml -e '
             files = (
               Dir.glob("deployments/prometheus/*.{yml,yaml}") +
-              Dir.glob("deployments/grafana/provisioning/**/*.{yml,yaml}")
+              Dir.glob("deployments/grafana/provisioning/**/*.{yml,yaml}") +
+              Dir.glob("deployments/helm/im-ddd/{Chart,values*}.yaml")
             ).sort
-            abort("No Prometheus/Grafana YAML files found") if files.empty?
+            abort("No YAML files found") if files.empty?
             files.each do |f|
               YAML.load_file(f)
               puts "OK YAML: #{f}"
@@ -125,11 +159,14 @@ jobs:
           '
 
       - name: Validate shell scripts syntax
-        run: bash -n scripts/dev-m1.sh scripts/migrate.sh
+        run: bash -n scripts/dev-m1.sh scripts/migrate.sh scripts/m8-ha-drills.sh scripts/m9-sdk-interop.sh scripts/security-check.sh scripts/m10-release-drill.sh
+
+      - name: SECURITY.md production hardening & Helm audit
+        run: ./scripts/security-check.sh
 
   docker-build-smoke:
     name: Docker Build Smoke Test
-    needs: [go-test-and-arch, web-test-and-build]
+    needs: [go-test-and-arch, ts-sdk-test-and-build, web-test-and-build]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
