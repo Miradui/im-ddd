@@ -133,7 +133,7 @@ services:
     restart: unless-stopped
 
   minio:
-    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: cgr.dev/chainguard/minio:latest
     container_name: im-minio
     command: server /data --console-address ":9001"
     environment:
@@ -145,10 +145,10 @@ services:
       - "9001:9001"
     volumes:
       - minio-data:/data
-    # Note: minio/minio:RELEASE.2025-04-22T22-12-26Z is a scratch/distroless image containing
-    # only /usr/local/bin/minio (no /bin/sh, curl, or mc), so use exec-form binary check.
+    # Note: cgr.dev/chainguard/minio:latest is a distroless image containing
+    # /usr/bin/minio (no /bin/sh, curl, or mc), so use exec-form binary check.
     healthcheck:
-      test: ["CMD", "/usr/local/bin/minio", "--version"]
+      test: ["CMD", "/usr/bin/minio", "--version"]
       interval: 10s
       timeout: 5s
       retries: 5
