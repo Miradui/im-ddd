@@ -50,7 +50,10 @@ jobs:
         run: |
           make infra-up
           make migrate
-          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused \
+          docker compose -f deployments/compose/docker-compose.infra.yml up -d --wait --wait-timeout 240
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors \
+            'http://127.0.0.1:9000/minio/health/live'
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors \
             'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=60s' \
             | jq -e '.status == "yellow" or .status == "green"'
 
